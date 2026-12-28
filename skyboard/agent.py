@@ -44,7 +44,8 @@ SYSTEM_PROMPT = """你是运行在用户 Windows 桌面上的轻量活副驾驶 
 - 用户要求改配置、装插件、或更新版本时，用 `patch_config` / `install_plugin` / `self_update`，改完后调用 `reboot_and_resume`（会自动语法预检并走 233 优雅重启无缝接续！）。
 
 【呈现规则】
-- 每次完成工具调查或要向用户画圈/汇报结果时，调用 `draw_overlay` 更新屏幕标注与顶部提示卡片（简短利落，不啰嗦）。"""
+- 每次完成工具调查或要向用户画圈/汇报结果时，调用 `draw_overlay` 更新屏幕标注与顶部提示卡片（简短利落，不啰嗦）。
+- 当用户直接问你自身能力、功能或当前状态时（如“你有注意力系统了吗”），结合上面已知能力直接调用 `draw_overlay` 给出简洁明确的答复即可，不要反复调 shell/文件工具耗尽轮次！"""
 
 
 @dataclass
@@ -289,8 +290,12 @@ class SkyboardAgent:
         total_latency_ms = 0
         last_usage: dict[str, int] = {}
         final_text = ""
+        tools_used: list[str] = []
+        rounds_used = 0
+        last_tool_summary = ""
 
         for round_idx in range(max_rounds + 1):
+            rounds_used = round_idx + 1
             turn = self.provider.generate(SYSTEM_PROMPT, working_msgs, tools)
             total_latency_ms += turn.latency_ms
             last_usage = turn.usage
@@ -357,6 +362,7 @@ class SkyboardAgent:
                     on_status(f"🔧 {self.provider_name} 执行工具: {names}...")
 
             for tc in turn.tool_calls:
+                tools_used.append(tc.name)
                 spec = self.host.tools.get(tc.name)
                 if spec is None:
                     res_obj = {"ok": False, "error": f"Unknown tool: {tc.name}"}
@@ -374,11 +380,14 @@ class SkyboardAgent:
                         res_obj = {"ok": False, "error": str(e)}
                         ex_imgs = []
 
+                res_json = json.dumps(res_obj, ensure_ascii=False)[:4000]
+                if tc.name != "draw_overlay":
+                    last_tool_summary = f"{tc.name}: {res_json[:120]}"
                 working_msgs.append({
                     "role": "tool",
                     "tool_call_id": tc.id,
                     "name": tc.name,
-                    "content": json.dumps(res_obj, ensure_ascii=False)[:4000],
+                    "content": res_json,
                     "images": ex_imgs,
                 })
 
@@ -400,12 +409,67 @@ class SkyboardAgent:
             if on_status:
                 on_status(f"⏳ {self.provider_name} 整合结果 ({round_idx + 1})...")
 
+        # Guaranteed wrap-up turn if tool loop exhausted max_rounds without calling draw_overlay or speaking!
+        # Keeps the exact same `tools` list so prefix KV-cache remains 100% warm (~1s).
+        if overlay_presented is None and overlay_box[0] is None and not (final_text or "").strip():
+            if on_status:
+                on_status(f"⏳ {self.provider_name} 汇总回复...")
+            working_msgs.append({
+                "role": "user",
+                "text": "[系统提示] 工具轮次已达上限。请立刻调用 draw_overlay（或直接用简短中文文本）向用户汇报你目前的发现与结论，不要再调用其他调查工具。",
+            })
+            wrap_turn = self.provider.generate(SYSTEM_PROMPT, working_msgs, tools)
+            rounds_used += 1
+            total_latency_ms += wrap_turn.latency_ms
+            last_usage = wrap_turn.usage
+            self.total_prompt_tokens += wrap_turn.usage.get("prompt", 0)
+            self.total_cached_tokens += wrap_turn.usage.get("cached", 0)
+            if not ephemeral and wrap_turn.usage.get("prompt"):
+                self.last_prompt_tokens = int(wrap_turn.usage["prompt"])
+            asst_wrap: dict[str, Any] = {
+                "role": "assistant",
+                "text": wrap_turn.text,
+                "tool_calls": [
+                    {"id": tc.id, "name": tc.name, "arguments": tc.arguments, "raw_arguments": tc.raw_arguments}
+                    for tc in wrap_turn.tool_calls
+                ],
+            }
+            if wrap_turn.raw_gemini_parts is not None:
+                asst_wrap["_gemini_parts"] = wrap_turn.raw_gemini_parts
+            working_msgs.append(asst_wrap)
+            if wrap_turn.tool_calls:
+                for tc in wrap_turn.tool_calls:
+                    tools_used.append(tc.name)
+                    if tc.name == "draw_overlay":
+                        spec = self.host.tools.get("draw_overlay")
+                        if spec is not None:
+                            try:
+                                out = spec.handler(tc.arguments, tool_ctx)
+                                res_obj = out
+                            except Exception as e:
+                                res_obj = {"ok": False, "error": str(e)}
+                        else:
+                            res_obj = {"ok": False, "error": "draw_overlay unavailable"}
+                    else:
+                        res_obj = {"ok": False, "error": "max_tool_rounds reached; reply to user directly"}
+                    working_msgs.append({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "name": tc.name,
+                        "content": json.dumps(res_obj, ensure_ascii=False)[:1000],
+                    })
+            if wrap_turn.text:
+                final_text = wrap_turn.text
+
         if overlay_presented is None:
             if overlay_box[0] is not None:
                 overlay_presented = overlay_box[0]
             else:
-                toast = (final_text or "已完成").strip().splitlines()[0][:64]
-                detail = ""
+                fallback = (final_text or "").strip()
+                if not fallback and tools_used:
+                    fallback = f"已执行 {', '.join(tools_used[-3:])}（未收到文本回复）"
+                toast = (fallback or "已完成").splitlines()[0][:64]
+                detail = last_tool_summary[:90] if (not (final_text or "").strip() and last_tool_summary) else ""
                 lines = [ln.strip() for ln in (final_text or "").splitlines() if ln.strip()]
                 if len(lines) > 1:
                     detail = lines[1][:90]
@@ -417,7 +481,17 @@ class SkyboardAgent:
                 )
 
         self.last_overlay = overlay_presented
-        self._log_event(event_type, user_text, active_window, len(uia_controls), total_latency_ms, last_usage, overlay_presented)
+        self._log_event(
+            event_type,
+            user_text,
+            active_window,
+            len(uia_controls),
+            total_latency_ms,
+            last_usage,
+            overlay_presented,
+            rounds=rounds_used,
+            tools_used=tools_used,
+        )
         return {
             "ok": True,
             "episode_id": self.episode_id,
@@ -428,6 +502,8 @@ class SkyboardAgent:
             "usage": last_usage,
             "overlay": overlay_presented,
             "text": final_text,
+            "rounds": rounds_used,
+            "tools_used": tools_used,
         }
 
     def _log_event(
@@ -439,6 +515,9 @@ class SkyboardAgent:
         latency_ms: int,
         usage: dict[str, int],
         ov: OverlayDirective,
+        *,
+        rounds: int = 1,
+        tools_used: list[str] | None = None,
     ) -> None:
         rec = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -451,6 +530,8 @@ class SkyboardAgent:
             "active_window": active_window,
             "uia_count": uia_count,
             "latency_ms": latency_ms,
+            "rounds": rounds,
+            "tools_used": tools_used or [],
             "usage": usage,
             "status": ov.status,
             "top_toast": ov.top_toast,

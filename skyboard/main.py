@@ -232,6 +232,8 @@ class SkyboardController:
         self.catcher = SketchCatcher()
         self.palette = CommandPalette()
         self.palette.set_hotkey_labels(self.overlay.summon_label)
+        self._schema_fields: list[dict[str, Any]] = self._load_schema_fields()
+        self.palette.set_completer(self._complete_slash_command)
 
         # Plugins & Agent
         self.tool_ctx = _ToolRuntimeContext(self)
@@ -279,6 +281,171 @@ class SkyboardController:
         self.sig.busy_changed.connect(self.on_busy_changed)
         self.sig.reboot_requested.connect(self.on_reboot_requested)
         self.sig.transient_toast.connect(lambda t, d: self.overlay.show_transient_toast(t, d))
+
+    def _load_schema_fields(self) -> list[dict[str, Any]]:
+        try:
+            p = self.root / "skyboard" / "config_schema.json"
+            if p.exists():
+                data = json.loads(p.read_text(encoding="utf-8"))
+                return list(data.get("fields") or [])
+        except Exception:
+            pass
+        return []
+
+    def _cfg_get_dotted(self, dotted: str) -> Any:
+        cur: Any = self.cfg
+        for part in dotted.split("."):
+            if isinstance(cur, dict) and part in cur:
+                cur = cur[part]
+            else:
+                return None
+        return cur
+
+    def _complete_slash_command(self, text: str) -> list[dict[str, Any]]:
+        """Multi-level slash command completer (commands -> /set keys -> presets/values)."""
+        if not text.startswith("/"):
+            return []
+        raw_after = text[1:]
+        has_space = " " in raw_after
+
+        builtin_cmds: list[tuple[str, str, bool]] = [
+            ("/ui", "打开本地 Schema 可视化配置台（保存即热更）", True),
+            ("/status", "查看模型、KV 缓存命中、感知流与门控学习状态", True),
+            ("/set ", "热改任意配置键：/set <键> <值>", False),
+            ("/probe ", "开关 L1 静默主动探针：on / off", False),
+            ("/provider ", "秒切模型服务商（无需重启）", False),
+            ("/auto ", "开关收集流自动跟进：on / off", False),
+            ("/toml", "打开 skyboard.toml（Ctrl+S 自动热更新）", True),
+            ("/new", "开启全新对话并清空标注", True),
+            ("/reboot", "233 优雅自我重启", True),
+            ("/handoff ", "同步摘要到 DSH session-bus（可附备注）", False),
+            ("/plugins", "查看已加载插件与工具数", True),
+            ("/shot", "隐身截屏验证（cloak_check.png）", True),
+            ("/quit", "退出 Skyboard", True),
+        ]
+        # Append any plugin-registered slash commands
+        seen_cmds = {c[0].strip() for c in builtin_cmds}
+        for pcmd in sorted(self.host.commands.keys()):
+            c = pcmd if pcmd.startswith("/") else f"/{pcmd}"
+            if c not in seen_cmds:
+                builtin_cmds.append((c, "插件命令", True))
+
+        # Level 1: command name completion
+        if not has_space:
+            q = text.lower()
+            prefix_hits: list[dict[str, Any]] = []
+            sub_hits: list[dict[str, Any]] = []
+            for ins, desc, submit in builtin_cmds:
+                cand = ins.strip().lower()
+                item = {"insert": ins, "label": ins.strip(), "desc": desc, "submit": submit}
+                if cand.startswith(q):
+                    prefix_hits.append(item)
+                elif q[1:] and q[1:] in cand:
+                    sub_hits.append(item)
+            return prefix_hits + sub_hits
+
+        cmd_head, rest = text.split(" ", 1)
+        cmd_low = cmd_head.lower()
+
+        # Level 2: /probe & /auto
+        if cmd_low in ("/probe", "/auto"):
+            arg_q = rest.strip().lower()
+            opts = (
+                [("on", "开启 L1 静默主动探针"), ("off", "关闭 L1 静默主动探针")]
+                if cmd_low == "/probe"
+                else [("on", "开启收集流自动跟进"), ("off", "关闭自动跟进")]
+            )
+            return [
+                {"insert": f"{cmd_low} {o}", "label": f"{cmd_low} {o}", "desc": d, "submit": True}
+                for o, d in opts
+                if not arg_q or o.startswith(arg_q)
+            ]
+
+        # Level 2: /provider
+        if cmd_low == "/provider":
+            arg_q = rest.strip().lower()
+            provs = self.cfg.get("providers") or {}
+            out: list[dict[str, Any]] = []
+            for pname, pcfg in provs.items():
+                if arg_q and arg_q not in pname.lower():
+                    continue
+                model = str((pcfg or {}).get("model") or "")
+                cur_tag = " [当前]" if pname == self.agent.provider_name else ""
+                out.append({
+                    "insert": f"/provider {pname}",
+                    "label": f"/provider {pname}",
+                    "desc": f"{model}{cur_tag}",
+                    "submit": True,
+                })
+            return out
+
+        # Level 2 & 3: /set <key> [value]
+        if cmd_low == "/set":
+            parts = rest.split(" ", 1)
+            key_q = parts[0].strip()
+            has_val_space = len(parts) == 2
+
+            if not has_val_space:
+                kq = key_q.lower()
+                p_hits: list[dict[str, Any]] = []
+                s_hits: list[dict[str, Any]] = []
+                for fld in self._schema_fields:
+                    k = str(fld.get("key") or "")
+                    lbl = str(fld.get("label") or "")
+                    cur_v = self._cfg_get_dotted(k)
+                    cur_str = json.dumps(cur_v, ensure_ascii=False) if cur_v is not None else "—"
+                    item = {
+                        "insert": f"/set {k} ",
+                        "label": k,
+                        "desc": f"{lbl} [当前: {cur_str}]",
+                        "submit": False,
+                    }
+                    if not kq or k.lower().startswith(kq):
+                        p_hits.append(item)
+                    elif kq in k.lower() or kq in lbl.lower():
+                        s_hits.append(item)
+                return p_hits + s_hits
+
+            # Level 3: value suggestions for known schema key
+            val_q = parts[1].strip().lower()
+            fld = next((f for f in self._schema_fields if f.get("key") == key_q), None)
+            if fld is None:
+                return []
+            ftype = str(fld.get("type") or "")
+            cur_v = self._cfg_get_dotted(key_q)
+            cands: list[tuple[str, str]] = []
+            if ftype == "bool":
+                cands = [("true", "开启"), ("false", "关闭")]
+            elif ftype == "provider_select":
+                for pname, pcfg in (self.cfg.get("providers") or {}).items():
+                    cands.append((pname, str((pcfg or {}).get("model") or "")))
+            elif fld.get("presets"):
+                for pr in fld["presets"]:
+                    cands.append((str(pr.get("value")), str(pr.get("label") or "")))
+            elif fld.get("options"):
+                for op in fld["options"]:
+                    cands.append((str(op.get("value")), str(op.get("label") or "")))
+            elif "default" in fld:
+                dval = str(fld["default"])
+                rng = f" (范围 {fld['min']}..{fld['max']})" if ("min" in fld and "max" in fld) else ""
+                cands.append((dval, f"默认值{rng}"))
+                if cur_v is not None and str(cur_v) != dval:
+                    cands.append((str(cur_v), "当前值"))
+
+            out_v: list[dict[str, Any]] = []
+            for v_str, v_desc in cands:
+                if val_q and val_q not in v_str.lower() and val_q not in v_desc.lower():
+                    continue
+                cur_mark = " ✓" if str(cur_v).lower() == v_str.lower() else ""
+                out_v.append({
+                    "insert": f"/set {key_q} {v_str}",
+                    "label": v_str,
+                    "desc": f"{v_desc}{cur_mark}",
+                    "submit": True,
+                })
+            return out_v
+
+        return []
 
     def _runtime_stats(self) -> dict[str, Any]:
         gen = self.cfg.get("general") or {}

@@ -19,9 +19,21 @@ import ctypes.wintypes as wt
 import math
 import time
 
-from PyQt6.QtCore import QAbstractNativeEventFilter, QPointF, QRectF, Qt, QTimer, pyqtSignal
+from typing import Any, Callable
+
+from PyQt6.QtCore import QAbstractNativeEventFilter, QEvent, QPointF, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QFont, QPainter, QPen
-from PyQt6.QtWidgets import QApplication, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import (
+    QApplication,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 if hasattr(ctypes, "windll"):
     import win32con
@@ -659,17 +671,23 @@ class ColorKeyOverlay(QWidget):
 
 
 class CommandPalette(QWidget):
-    """Floating cloaked summon bar supporting typing + sketch toggle + Enter/2nd Double-RCtrl submit."""
+    """Floating cloaked summon bar supporting typing + embedded slash autocomplete + sketch toggle."""
 
     submitted = pyqtSignal(str)
     cancelled = pyqtSignal()
     sketch_toggled = pyqtSignal(bool)
     clear_strokes_clicked = pyqtSignal()
 
+    BASE_HEIGHT = 108
+    ITEM_HEIGHT = 30
+    MAX_VISIBLE_ITEMS = 8
+
     def __init__(self):
         super().__init__()
         self._cloaked = False
         self.sketch_enabled = True
+        self._completer_fn: Callable[[str], list[dict[str, Any]]] | None = None
+        self._suppress_complete = False
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -677,7 +695,7 @@ class CommandPalette(QWidget):
             | Qt.WindowType.Tool
         )
         self.setStyleSheet("CommandPalette { background: #0F172A; border: 2px solid #00EBFF; }")
-        self.setFixedSize(760, 108)
+        self.setFixedSize(760, self.BASE_HEIGHT)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 10, 14, 8)
@@ -686,12 +704,13 @@ class CommandPalette(QWidget):
         top_row = QHBoxLayout()
         top_row.setSpacing(8)
         self.input = QLineEdit(self)
-        self.input.setPlaceholderText("输入指令，或直接左键圈画屏幕 → 回车 / 再双击右Ctrl 触发（Esc取消）")
+        self.input.setPlaceholderText("输入指令，或直接左键圈画屏幕 → 回车 / 再双击右Ctrl 触发（/ 开头支持命令补全）")
         self.input.setFont(QFont("Microsoft YaHei UI", 11))
         self.input.setStyleSheet(
             "QLineEdit { background: #1E293B; color: #F8FAFC; border: 1px solid #38BDF8; padding: 6px 10px; }"
         )
-        self.input.returnPressed.connect(self.trigger_submit)
+        self.input.installEventFilter(self)
+        self.input.textChanged.connect(self._on_text_changed)
         top_row.addWidget(self.input, 1)
 
         self.btn_mode = QPushButton("✏ 画笔中", self)
@@ -716,6 +735,125 @@ class CommandPalette(QWidget):
         self.status_label.setStyleSheet("color: #94A3B8; background: transparent;")
         layout.addWidget(self.status_label)
 
+        # Embedded cloaked completion list (child widget -> inherits WDA_EXCLUDEFROMCAPTURE 100%)
+        self.comp_list = QListWidget(self)
+        self.comp_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.comp_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.comp_list.setFont(QFont("Consolas", 10))
+        self.comp_list.setStyleSheet(
+            "QListWidget { background: #111C33; color: #E2E8F0; border: 1px solid #1E3A5F; outline: none; }"
+            "QListWidget::item { padding: 4px 10px; border-bottom: 1px solid #172542; }"
+            "QListWidget::item:selected { background: #0E7490; color: #ECFEFF; }"
+            "QListWidget::item:hover:!selected { background: #1E293B; }"
+        )
+        self.comp_list.hide()
+        self.comp_list.itemClicked.connect(self._on_completion_clicked)
+        layout.addWidget(self.comp_list)
+
+    def set_completer(self, fn: Callable[[str], list[dict[str, Any]]]) -> None:
+        self._completer_fn = fn
+
+    def _hide_completions(self) -> None:
+        if self.comp_list.isVisible():
+            self.comp_list.hide()
+            self.comp_list.clear()
+            self.setFixedSize(760, self.BASE_HEIGHT)
+
+    def _on_text_changed(self, text: str) -> None:
+        if self._suppress_complete:
+            return
+        if not text.startswith("/") or self._completer_fn is None:
+            self._hide_completions()
+            return
+        try:
+            items = self._completer_fn(text) or []
+        except Exception:
+            items = []
+        if not items:
+            self._hide_completions()
+            return
+
+        self.comp_list.clear()
+        shown = items[:24]
+        pad = max(14, min(38, max(len(str(it.get("label") or it.get("insert") or "")) for it in shown) + 2))
+        for it in shown:
+            lbl = str(it.get("label") or it.get("insert") or "")
+            desc = str(it.get("desc") or "")
+            line = f"{lbl:<{pad}}  {desc}" if desc else lbl
+            li = QListWidgetItem(line)
+            li.setData(Qt.ItemDataRole.UserRole, dict(it))
+            self.comp_list.addItem(li)
+        self.comp_list.setCurrentRow(0)
+
+        vis_rows = min(len(items), self.MAX_VISIBLE_ITEMS)
+        list_h = vis_rows * self.ITEM_HEIGHT + 8
+        self.comp_list.setFixedHeight(list_h)
+        self.comp_list.show()
+        self.setFixedSize(760, self.BASE_HEIGHT + list_h + 6)
+
+    def _apply_completion_item(self, item: QListWidgetItem | None, *, allow_submit: bool) -> bool:
+        if item is None:
+            return False
+        data = item.data(Qt.ItemDataRole.UserRole) or {}
+        ins = str(data.get("insert") or "")
+        if not ins:
+            return False
+        should_submit = bool(allow_submit and data.get("submit"))
+        self._suppress_complete = True
+        self.input.setText(ins)
+        self.input.setCursorPosition(len(ins))
+        self._suppress_complete = False
+        if should_submit:
+            self.trigger_submit()
+        else:
+            self._on_text_changed(ins)
+            self.input.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+        return True
+
+    def _on_completion_clicked(self, item: QListWidgetItem) -> None:
+        self._apply_completion_item(item, allow_submit=True)
+
+    def eventFilter(self, obj, ev):
+        if obj is self.input and ev.type() == QEvent.Type.KeyPress:
+            key = ev.key()
+            if key == Qt.Key.Key_Escape:
+                self.cancel()
+                return True
+            if key == Qt.Key.Key_F2:
+                self.toggle_sketch_mode()
+                return True
+            if self.comp_list.isVisible() and self.comp_list.count() > 0:
+                if key == Qt.Key.Key_Down:
+                    row = (self.comp_list.currentRow() + 1) % self.comp_list.count()
+                    self.comp_list.setCurrentRow(row)
+                    return True
+                if key == Qt.Key.Key_Up:
+                    row = (self.comp_list.currentRow() - 1) % self.comp_list.count()
+                    self.comp_list.setCurrentRow(row)
+                    return True
+                if key == Qt.Key.Key_Tab:
+                    self._apply_completion_item(self.comp_list.currentItem(), allow_submit=False)
+                    return True
+                if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                    cur = self.comp_list.currentItem()
+                    data = cur.data(Qt.ItemDataRole.UserRole) if cur else None
+                    # If user already typed the exact complete command or an argument-bearing command
+                    # beyond what this item inserts, execute directly; otherwise apply completion!
+                    raw = self.input.text()
+                    ins = str((data or {}).get("insert") or "")
+                    if data and raw.strip() != ins.strip():
+                        self._apply_completion_item(cur, allow_submit=True)
+                        return True
+                    if data and not data.get("submit") and raw == ins:
+                        self._on_text_changed(raw)
+                        return True
+                    self.trigger_submit()
+                    return True
+            elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self.trigger_submit()
+                return True
+        return super().eventFilter(obj, ev)
+
     def _refresh_mode_btn(self):
         if self.sketch_enabled:
             self.btn_mode.setText("✏ 画笔中 (Alt透传)")
@@ -735,7 +873,7 @@ class CommandPalette(QWidget):
 
     def set_hotkey_labels(self, summon_label: str) -> None:
         self.input.setPlaceholderText(
-            f"输入指令，或直接左键圈画屏幕 → 回车 / 再{summon_label} 触发（Esc取消 · /ui 可视化配置）"
+            f"输入指令或 / 命令（Tab/↑↓补全），或直接圈画 → 回车 / 再{summon_label} 触发"
         )
 
     def ensure_focus(self):
@@ -748,6 +886,7 @@ class CommandPalette(QWidget):
     def summon(self, status_text: str):
         self.sketch_enabled = True
         self._refresh_mode_btn()
+        self._hide_completions()
         self.status_label.setText(status_text)
         geo = QApplication.primaryScreen().geometry()
         self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + 14)
@@ -763,12 +902,18 @@ class CommandPalette(QWidget):
 
     def trigger_submit(self):
         text = self.input.text().strip()
+        self._suppress_complete = True
         self.input.clear()
+        self._suppress_complete = False
+        self._hide_completions()
         self.hide()
         self.submitted.emit(text)
 
     def cancel(self):
+        self._suppress_complete = True
         self.input.clear()
+        self._suppress_complete = False
+        self._hide_completions()
         self.hide()
         self.cancelled.emit()
 
