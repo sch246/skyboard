@@ -19,6 +19,7 @@ kind = "openai_compat"
 base_url = "https://api.deepseek.com/v1"
 api_key_env = "DEEPSEEK_API_KEY"
 model = "deepseek-flash"       # native vision + automatic prefix KV cache (or "deepseek-v4-pro")
+thinking = "disabled"          # "disabled" for fast copilot latency; "enabled" for deep reasoning
 supports_vision = true
 proxy = ""
 temperature = 0.1

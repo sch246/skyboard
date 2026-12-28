@@ -31,6 +31,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "base_url": "https://api.deepseek.com/v1",
             "api_key_env": "DEEPSEEK_API_KEY",
             "model": "deepseek-flash",
+            "thinking": "disabled",
             "supports_vision": True,
             "proxy": "",
             "temperature": 0.1,
@@ -201,10 +202,6 @@ def resolve_api_key(prov: dict[str, Any], root: Path | None = None) -> str:
     if direct:
         return direct
     env_name = str(prov.get("api_key_env") or "").strip()
-    if env_name:
-        val = os.environ.get(env_name, "").strip()
-        if val:
-            return val
     key_file = str(prov.get("api_key_file") or "").strip()
     candidates: list[Path] = []
     if key_file:
@@ -217,17 +214,25 @@ def resolve_api_key(prov: dict[str, Any], root: Path | None = None) -> str:
     for p in candidates:
         if not p.exists():
             continue
-        for ln in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+        for ln in p.read_text(encoding="utf-8-sig", errors="ignore").splitlines():
             s = ln.strip()
             if not s or s.startswith("#"):
                 continue
+            if s.startswith("export "):
+                s = s[7:].strip()
             if "=" in s:
                 k, v = s.split("=", 1)
                 if env_name and k.strip() == env_name:
-                    return v.strip().strip('"').strip("'")
+                    val = v.strip().strip('"').strip("'")
+                    if val:
+                        return val
             elif not env_name or "GEMINI" in env_name.upper():
                 if s.startswith("AIza"):
                     return s
+    if env_name:
+        val = os.environ.get(env_name, "").strip()
+        if val:
+            return val
     return ""
 
 

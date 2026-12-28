@@ -187,6 +187,9 @@ class OpenAICompatProvider(BaseProvider):
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
         }
+        thinking = str(self.cfg.get("thinking") or "").strip().lower()
+        if thinking in ("disabled", "enabled"):
+            body["thinking"] = {"type": thinking}
         if oai_tools:
             body["tools"] = oai_tools
             body["tool_choice"] = "auto"
