@@ -18,6 +18,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "auto_watch": True,
         "context_soft_limit_tokens": 65536,
         "context_compact_target_ratio": 0.65,
+        "reply_linger_sec": 0,
         "toast_fade_ms": 1800,
         "max_tool_rounds": 4,
         "max_history_turns": 64,

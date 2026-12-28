@@ -105,6 +105,17 @@
       "step": 0.05
     },
     {
+      "key": "general.reply_linger_sec",
+      "group": "general",
+      "type": "number",
+      "label": "聊完后消息停留时长 (秒)",
+      "description": "设为 0 表示一直常驻显示（直到下一轮回复或清屏）；设为正数（如 15、30）则在停留对应秒数后自动平滑渐隐。",
+      "default": 0,
+      "min": 0,
+      "max": 600,
+      "step": 5
+    },
+    {
       "key": "general.toast_fade_ms",
       "group": "general",
       "type": "int",

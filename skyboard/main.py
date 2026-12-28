@@ -233,7 +233,12 @@ class SkyboardController:
         self.palette = CommandPalette()
         self.palette.set_hotkey_labels(self.overlay.summon_label)
         self._schema_fields: list[dict[str, Any]] = self._load_schema_fields()
+        self._history_path: Path = self.state_dir / "input_history.json"
+        self._input_history: list[str] = self._load_input_history()
+        self._last_reply_title: str = ""
+        self._last_reply_detail: str = ""
         self.palette.set_completer(self._complete_slash_command)
+        self.palette.set_history_provider(lambda: list(self._input_history))
 
         # Plugins & Agent
         self.tool_ctx = _ToolRuntimeContext(self)
@@ -281,6 +286,30 @@ class SkyboardController:
         self.sig.busy_changed.connect(self.on_busy_changed)
         self.sig.reboot_requested.connect(self.on_reboot_requested)
         self.sig.transient_toast.connect(lambda t, d: self.overlay.show_transient_toast(t, d))
+
+    def _load_input_history(self) -> list[str]:
+        try:
+            if self._history_path.exists():
+                data = json.loads(self._history_path.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    return [str(x) for x in data if str(x).strip()][-100:]
+        except Exception:
+            pass
+        return []
+
+    def _record_input_history(self, text: str) -> None:
+        s = (text or "").strip()
+        if not s:
+            return
+        if self._input_history and self._input_history[-1] == s:
+            return
+        self._input_history.append(s)
+        if len(self._input_history) > 100:
+            self._input_history = self._input_history[-100:]
+        try:
+            self._history_path.write_text(json.dumps(self._input_history, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
 
     def _load_schema_fields(self) -> list[dict[str, Any]]:
         try:
@@ -595,10 +624,16 @@ class SkyboardController:
             f"清屏:{self.overlay.panic_label} · /ui /set /toml /status /probe /new /reboot /quit"
         )
         self.catcher.activate_catcher()
-        self.palette.summon(st)
+        self.palette.summon(
+            st,
+            last_reply_title=self._last_reply_title,
+            last_reply_detail=self._last_reply_detail,
+        )
 
     def cancel_summon(self) -> None:
         if not self.summon_open:
+            return
+        if self.palette.dismiss_popup_if_open():
             return
         self.summon_open = False
         self.av.set_summon_open(False)
@@ -664,6 +699,8 @@ class SkyboardController:
         self.catcher.deactivate_catcher()
         strokes = [list(s) for s in self.overlay.user_strokes]
         self.overlay.set_summon_active(False)
+        if text.strip():
+            self._record_input_history(text)
 
         low = text.lower().strip()
         if low in ("/ui", "/config"):
@@ -736,6 +773,8 @@ class SkyboardController:
             self.av.disarm_watch()
             self.av.cancel_wait_sentinel()
             self.agent.reset_episode()
+            self._last_reply_title = ""
+            self._last_reply_detail = ""
             self.overlay.show_transient_toast("已开启全新对话 ✓", f"{self.overlay.summon_label} 说出新目标或圈画", clear_annotations=True)
             return
         if low == "/auto on":
@@ -935,12 +974,18 @@ class SkyboardController:
 
         sub = f"{detail} | {hint}" if detail else hint
         banner = f"{ms/1000:.1f}s{cache_tag} · {ov.top_toast}"
+        self._last_reply_title = ov.top_toast
+        self._last_reply_detail = detail
         print(
             f"[Turn #{res.get('step')}] {ms}ms tok={usage.get('prompt',0)}(c={usage.get('cached',0)})/{usage.get('output',0)} "
             f"st={ov.status} ann={len(ov.annotations)} toast={ov.top_toast!r}",
             flush=True,
         )
-        self.overlay.set_present(ov.annotations, banner, sub, transient=ov.transient)
+        linger_sec = float((self.cfg.get("general") or {}).get("reply_linger_sec", 0) or 0)
+        if linger_sec > 0:
+            self.overlay.set_present(ov.annotations, banner, sub, transient=True, fade_sec=linger_sec)
+        else:
+            self.overlay.set_present(ov.annotations, banner, sub, transient=False)
 
     def on_step_error(self, gen: int, err: str) -> None:
         if gen != self.req_gen:

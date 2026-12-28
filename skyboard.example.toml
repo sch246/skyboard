@@ -6,7 +6,8 @@ default_provider = "deepseek"
 authority = "full"                  # "full" = autonomous local tools allowed; "guide" = highlight-only unless asked
 context_soft_limit_tokens = 65536   # real prompt_tokens hysteresis watermark (90% -> 65% block compaction, keeps KV cache hot!)
 context_compact_target_ratio = 0.65
-toast_fade_ms = 1800                # auto-fade transient toasts to 100% transparent
+reply_linger_sec = 0                # 0 = keep AI reply visible indefinitely until next turn or panic clear; >0 = fade after N sec
+toast_fade_ms = 1800                # auto-fade system transient toasts (e.g. cleared/reloaded) to 100% transparent
 max_tool_rounds = 4                 # max autonomous tool rounds per user trigger
 cua_helper_path = ""                # optional path to official dsh-cua-windows.exe
 
