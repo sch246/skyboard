@@ -185,20 +185,28 @@ def register(host) -> None:
 
     host.register_tool(
         name="cua_type",
-        description="通过剪贴板向当前焦点输入框粘贴文本（可选回车）。",
+        description="向当前焦点输入框粘贴文本（可选回车，默认贴完自动还原用户原剪贴板）。大段文本/代码修改请优先用 clipboard_read + clipboard_edit。",
         parameters={
             "type": "object",
-            "properties": {"text": {"type": "string"}, "enter": {"type": "boolean"}},
+            "properties": {
+                "text": {"type": "string"},
+                "enter": {"type": "boolean"},
+                "restore_clipboard": {"type": "boolean", "description": "是否贴完自动还原用户原剪贴板（默认 true）"},
+            },
             "required": ["text"],
         },
-        handler=lambda args, ctx: ctx.cua_type(str(args.get("text") or ""), bool(args.get("enter", False))),
+        handler=lambda args, ctx: ctx.cua_type(
+            str(args.get("text") or ""),
+            bool(args.get("enter", False)),
+            bool(args.get("restore_clipboard", True)),
+        ),
         plugin_id="desktop_tools",
         modifies_desktop=True,
     )
 
     host.register_tool(
         name="cua_key",
-        description="发送按键或快捷键组合（如 enter/escape/tab/r/f5 + ctrl/alt/shift/win）。",
+        description="发送单个按键或快捷键组合（如 enter/escape/tab/r/f5 + ctrl/alt/shift/win）。高频编辑快捷键优先用 cua_shortcut，连续多步用 cua_keys。",
         parameters={
             "type": "object",
             "properties": {
@@ -208,6 +216,137 @@ def register(host) -> None:
             "required": ["key"],
         },
         handler=lambda args, ctx: ctx.cua_key(str(args.get("key") or "enter"), list(args.get("modifiers") or [])),
+        plugin_id="desktop_tools",
+        modifies_desktop=True,
+    )
+
+    host.register_tool(
+        name="cua_shortcut",
+        description=(
+            "执行语义级高频编辑/浏览器快捷键：select_all/copy/paste/cut/undo/redo/redo_shift/save/find/replace/"
+            "line_start/line_end/doc_top/doc_bottom/select_line_start/select_line_end/delete_word/delete_line/"
+            "new_tab/close_tab/reopen_tab/next_tab/prev_tab/refresh/hard_refresh/back/forward/address_bar/switch_window。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "description": "语义快捷键名称，如 select_all / copy / paste / undo / redo / save / find"},
+                "repeat": {"type": "integer", "description": "重复次数（默认 1，如 undo x3）"},
+            },
+            "required": ["action"],
+        },
+        handler=lambda args, ctx: ctx.cua_shortcut(str(args.get("action") or ""), int(args.get("repeat") or 1)),
+        plugin_id="desktop_tools",
+        modifies_desktop=True,
+    )
+
+    host.register_tool(
+        name="cua_keys",
+        description=(
+            "单次调用按顺序执行一串键鼠步骤（大幅减少工具轮次！）。每项可写："
+            "语义快捷键(select_all/copy/paste/undo/redo/find/save)、组合键(ctrl+f/alt+f4/down*5)、"
+            "文本输入(type:关键词)、点击(click:500,300)、滚轮(scroll:-3)、等待(sleep:150)。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "steps": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "步骤数组，例如 [\"ctrl+f\", \"type:ap-northeast\", \"enter\"]",
+                }
+            },
+            "required": ["steps"],
+        },
+        handler=lambda args, ctx: ctx.cua_keys(list(args.get("steps") or [])),
+        plugin_id="desktop_tools",
+        modifies_desktop=True,
+    )
+
+    host.register_tool(
+        name="cua_scroll",
+        description="在当前鼠标处或指定 0..1000 坐标 [x, y] 滚动鼠标滚轮（正数向上滚，负数向下滚）。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "notches": {"type": "integer", "description": "滚轮格数：正数向上、负数向下（如 -5 向下翻页）"},
+                "x": {"type": "integer", "description": "可选 0..1000 坐标 X"},
+                "y": {"type": "integer", "description": "可选 0..1000 坐标 Y"},
+            },
+            "required": ["notches"],
+        },
+        handler=lambda args, ctx: ctx.cua_scroll(
+            int(args.get("notches", -3)),
+            int(args["x"]) if args.get("x") is not None else None,
+            int(args["y"]) if args.get("y") is not None else None,
+        ),
+        plugin_id="desktop_tools",
+        modifies_desktop=True,
+    )
+
+    host.register_tool(
+        name="clipboard_read",
+        description=(
+            "把系统剪贴板当作工作文档读取（文本自动带行号并支持分页/关键字搜行；图片直接返回图像让你看见；文件返回路径列表）。"
+            "设 pull_from_focus=true 时自动执行 Ctrl+A -> Ctrl+C 把当前焦点输入框/网页代码编辑器的全部内容（含滚出屏幕外的部分）一次无损拉进来！"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "pull_from_focus": {"type": "boolean", "description": "true 时先自动执行 Ctrl+A -> Ctrl+C 从当前焦点编辑器全文拉取（默认 false，仅读现有剪贴板）"},
+                "start_line": {"type": "integer", "description": "起始行号（默认 1）"},
+                "max_lines": {"type": "integer", "description": "最多返回行数（默认 120，最大 300）"},
+                "query": {"type": "string", "description": "可选关键词，只返回包含该关键词的带行号行"},
+            },
+        },
+        handler=lambda args, ctx: ctx.clipboard_read(
+            pull_from_focus=bool(args.get("pull_from_focus", False)),
+            start_line=int(args.get("start_line") or 1),
+            max_lines=int(args.get("max_lines") or 120),
+            query=str(args.get("query") or ""),
+        ),
+        plugin_id="desktop_tools",
+        modifies_desktop=False,
+    )
+
+    host.register_tool(
+        name="clipboard_edit",
+        description=(
+            "像编辑代码文件一样精确修改剪贴板工作缓冲并写回系统剪贴板！支持 edits=[{old_text, new_text}] 多处精确替换、"
+            "行号区间替换(start_line/end_line+content)或整段覆写(content)。"
+            "强烈建议改 JSON 时传 validate='json' 先做语法校验（防多逗号/缺括号），再配 push_to_focus=true 一键 Ctrl+A -> Ctrl+V 原子写回编辑器！"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "edits": {
+                    "type": "array",
+                    "description": "精确替换列表（推荐），每项含 old_text 和 new_text（可选 replace_all）",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "old_text": {"type": "string"},
+                            "new_text": {"type": "string"},
+                            "replace_all": {"type": "boolean"},
+                        },
+                        "required": ["old_text", "new_text"],
+                    },
+                },
+                "content": {"type": "string", "description": "整段写入新文本，或配合 start_line/end_line 替换指定行区间"},
+                "start_line": {"type": "integer", "description": "可选 1-based 起始行（配合 content）"},
+                "end_line": {"type": "integer", "description": "可选 1-based 结束行（含，配合 content）"},
+                "validate": {"type": "string", "enum": ["none", "json"], "description": "写回前语法预检：json 校验失败会拦截并报精确行号"},
+                "push_to_focus": {"type": "boolean", "description": "true 时写回剪贴板后立刻自动执行 Ctrl+A -> Ctrl+V 覆盖当前焦点编辑器（默认 false）"},
+            },
+        },
+        handler=lambda args, ctx: ctx.clipboard_edit(
+            edits=args.get("edits"),
+            content=args.get("content"),
+            start_line=args.get("start_line"),
+            end_line=args.get("end_line"),
+            validate=str(args.get("validate") or "none"),
+            push_to_focus=bool(args.get("push_to_focus", False)),
+        ),
         plugin_id="desktop_tools",
         modifies_desktop=True,
     )

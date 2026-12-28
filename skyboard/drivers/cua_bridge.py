@@ -35,12 +35,54 @@ else:
 
 _VK_MAP = {
     "enter": 0x0D, "return": 0x0D, "esc": 0x1B, "escape": 0x1B, "tab": 0x09,
-    "space": 0x20, "backspace": 0x08, "delete": 0x2E, "up": 0x26, "down": 0x28,
-    "left": 0x25, "right": 0x27, "home": 0x24, "end": 0x23, "pageup": 0x21,
-    "pagedown": 0x22, "f1": 0x70, "f2": 0x71, "f3": 0x72, "f4": 0x73,
-    "f5": 0x74, "f11": 0x7A, "f12": 0x7B,
+    "space": 0x20, "backspace": 0x08, "bs": 0x08, "delete": 0x2E, "del": 0x2E,
+    "insert": 0x2D, "ins": 0x2D,
+    "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
+    "home": 0x24, "end": 0x23, "pageup": 0x21, "pgup": 0x21,
+    "pagedown": 0x22, "pgdn": 0x22,
+    "f1": 0x70, "f2": 0x71, "f3": 0x72, "f4": 0x73, "f5": 0x74, "f6": 0x75,
+    "f7": 0x76, "f8": 0x77, "f9": 0x78, "f10": 0x79, "f11": 0x7A, "f12": 0x7B,
+    "pause": 0x13, "printscreen": 0x2C, "capslock": 0x14, "numlock": 0x90,
+    "minus": 0xBD, "-": 0xBD, "equal": 0xBB, "=": 0xBB, "plus": 0xBB,
+    "bracketleft": 0xDB, "[": 0xDB, "bracketright": 0xDD, "]": 0xDD,
+    "backslash": 0xDC, "\\": 0xDC, "semicolon": 0xBA, ";": 0xBA,
+    "quote": 0xDE, "'": 0xDE, "comma": 0xBC, ",": 0xBC,
+    "period": 0xBE, ".": 0xBE, "slash": 0xBF, "/": 0xBF, "grave": 0xC0, "`": 0xC0,
 }
-_MOD_VK = {"ctrl": 0x11, "control": 0x11, "alt": 0x12, "shift": 0x10, "win": 0x5B}
+_MOD_VK = {"ctrl": 0x11, "control": 0x11, "alt": 0x12, "shift": 0x10, "win": 0x5B, "meta": 0x5B}
+
+SHORTCUT_MAP: dict[str, tuple[str, list[str]]] = {
+    "select_all": ("a", ["ctrl"]),
+    "copy": ("c", ["ctrl"]),
+    "paste": ("v", ["ctrl"]),
+    "cut": ("x", ["ctrl"]),
+    "undo": ("z", ["ctrl"]),
+    "redo": ("y", ["ctrl"]),
+    "redo_shift": ("z", ["ctrl", "shift"]),
+    "save": ("s", ["ctrl"]),
+    "find": ("f", ["ctrl"]),
+    "replace": ("h", ["ctrl"]),
+    "new_tab": ("t", ["ctrl"]),
+    "close_tab": ("w", ["ctrl"]),
+    "reopen_tab": ("t", ["ctrl", "shift"]),
+    "next_tab": ("tab", ["ctrl"]),
+    "prev_tab": ("tab", ["ctrl", "shift"]),
+    "refresh": ("f5", []),
+    "hard_refresh": ("r", ["ctrl", "shift"]),
+    "back": ("left", ["alt"]),
+    "forward": ("right", ["alt"]),
+    "address_bar": ("l", ["ctrl"]),
+    "line_start": ("home", []),
+    "line_end": ("end", []),
+    "doc_top": ("home", ["ctrl"]),
+    "doc_bottom": ("end", ["ctrl"]),
+    "select_line_start": ("home", ["shift"]),
+    "select_line_end": ("end", ["shift"]),
+    "delete_word": ("backspace", ["ctrl"]),
+    "delete_line": ("k", ["ctrl", "shift"]),
+    "switch_window": ("tab", ["alt"]),
+    "minimize_all": ("d", ["win"]),
+}
 
 
 def send_system_click(nx: int, ny: int, *, double: bool = False, right: bool = False) -> None:
@@ -60,15 +102,31 @@ def send_system_click(nx: int, ny: int, *, double: bool = False, right: bool = F
             time.sleep(0.05)
 
 
-def send_key_combo(key: str, modifiers: list[str] | None = None) -> None:
+def send_mouse_scroll(notches: int, nx: int | None = None, ny: int | None = None) -> None:
+    """Scroll mouse wheel (+notches = up, -notches = down), optionally moving cursor to 0..1000 [nx, ny] first."""
     if _user32 is None:
         return
+    if nx is not None and ny is not None:
+        sw, sh = get_screen_size()
+        px = max(0, min(sw - 1, int(nx * sw / 1000)))
+        py = max(0, min(sh - 1, int(ny * sh / 1000)))
+        _user32.SetCursorPos(px, py)
+        time.sleep(0.02)
+    step = 120 if notches >= 0 else -120
+    for _ in range(min(30, abs(int(notches)))):
+        _user32.mouse_event(0x0800, 0, 0, step, 0)
+        time.sleep(0.02)
+
+
+def send_key_combo(key: str, modifiers: list[str] | None = None) -> bool:
+    if _user32 is None:
+        return False
     k = key.strip().lower()
     vk = _VK_MAP.get(k)
-    if vk is None and len(k) == 1:
+    if vk is None and len(k) == 1 and k.isalnum():
         vk = ord(k.upper())
     if vk is None:
-        return
+        return False
     mods = [_MOD_VK[m.lower()] for m in (modifiers or []) if m.lower() in _MOD_VK]
     for mv in mods:
         _user32.keybd_event(mv, 0, 0, 0)
@@ -77,6 +135,94 @@ def send_key_combo(key: str, modifiers: list[str] | None = None) -> None:
     _user32.keybd_event(vk, 0, 0x0002, 0)
     for mv in reversed(mods):
         _user32.keybd_event(mv, 0, 0x0002, 0)
+    return True
+
+
+def send_shortcut(action: str, repeat: int = 1) -> tuple[bool, str]:
+    act = (action or "").strip().lower()
+    if act not in SHORTCUT_MAP:
+        return False, f"Unknown shortcut '{action}'. Supported: {', '.join(sorted(SHORTCUT_MAP.keys()))}"
+    key, mods = SHORTCUT_MAP[act]
+    n = max(1, min(20, int(repeat)))
+    for i in range(n):
+        send_key_combo(key, mods)
+        if i + 1 < n:
+            time.sleep(0.04)
+    return True, f"{act} x{n}"
+
+
+def send_key_sequence(
+    steps: list[str],
+    *,
+    paste_text_cb=None,
+) -> dict[str, Any]:
+    """
+    Execute a compact sequence of desktop keyboard/mouse steps in ONE tool call:
+    - Shortcut names: "select_all", "copy", "paste", "undo", "redo", "save", "find"
+    - Combos: "ctrl+a", "ctrl+shift+k", "alt+f4", "enter", "down*5"
+    - Actions: "type:hello world", "sleep:150", "click:500,300", "scroll:-3"
+    """
+    executed: list[str] = []
+    for raw in steps[:40]:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        low = s.lower()
+        if low.startswith("sleep:"):
+            ms = max(10, min(3000, int(float(s.split(":", 1)[1]))))
+            time.sleep(ms / 1000.0)
+            executed.append(f"sleep:{ms}ms")
+            continue
+        if low.startswith("type:"):
+            txt = s.split(":", 1)[1]
+            if paste_text_cb is not None:
+                paste_text_cb(txt)
+            executed.append(f"type({len(txt)})")
+            time.sleep(0.05)
+            continue
+        if low.startswith("click:"):
+            coords = s.split(":", 1)[1].split(",")
+            if len(coords) >= 2:
+                send_system_click(int(coords[0].strip()), int(coords[1].strip()))
+                executed.append(s)
+                time.sleep(0.05)
+            continue
+        if low.startswith("scroll:"):
+            notches = int(float(s.split(":", 1)[1]))
+            send_mouse_scroll(notches)
+            executed.append(f"scroll:{notches}")
+            time.sleep(0.04)
+            continue
+
+        # Optional repeat suffix e.g. "down*5" or "undo*3"
+        rep = 1
+        token = low
+        if "*" in low:
+            head, tail = low.rsplit("*", 1)
+            if tail.strip().isdigit():
+                token = head.strip()
+                rep = max(1, min(30, int(tail.strip())))
+
+        if token in SHORTCUT_MAP:
+            send_shortcut(token, rep)
+            executed.append(f"{token}*{rep}" if rep > 1 else token)
+        elif "+" in token:
+            parts = [p.strip() for p in token.split("+") if p.strip()]
+            mods = [p for p in parts[:-1] if p in _MOD_VK]
+            key = parts[-1]
+            for i in range(rep):
+                send_key_combo(key, mods)
+                if i + 1 < rep:
+                    time.sleep(0.035)
+            executed.append(f"{token}*{rep}" if rep > 1 else token)
+        else:
+            for i in range(rep):
+                send_key_combo(token, [])
+                if i + 1 < rep:
+                    time.sleep(0.035)
+            executed.append(f"{token}*{rep}" if rep > 1 else token)
+        time.sleep(0.045)
+    return {"ok": True, "executed": executed, "count": len(executed)}
 
 
 class CuaBridge:

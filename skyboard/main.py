@@ -27,8 +27,16 @@ from skyboard.agent import OverlayDirective, SkyboardAgent
 from skyboard.config import load_config, patch_config_key, save_config, snapshot_last_good, validate_config
 from skyboard.config_ui import OnDemandConfigServer
 from skyboard.drivers.av_ring import AVRingWatcher, DeltaBundle
-from skyboard.drivers.cua_bridge import CuaBridge, send_key_combo, send_system_click
+from skyboard.drivers.cua_bridge import (
+    CuaBridge,
+    send_key_combo,
+    send_key_sequence,
+    send_mouse_scroll,
+    send_shortcut,
+    send_system_click,
+)
 from skyboard.drivers.screen import (
+    ClipboardDocumentBuffer,
     crop_zoom_with_ruler,
     encode_model_frame,
     get_screen_size,
@@ -48,6 +56,7 @@ from skyboard.drivers.win_overlay import (
     VK_SPACE,
     hotkey_display_name,
 )
+from skyboard.peer_link import PeerLinkServer
 from skyboard.plugins import PluginHost, load_enabled_plugins
 from skyboard.state import consume_reboot_envelope, consume_recovery_notice, write_reboot_envelope
 from skyboard.telemetry import TelemetryLogger
@@ -82,6 +91,8 @@ class _Signals(QObject):
     config_reloaded = pyqtSignal(dict)
     reboot_requested = pyqtSignal(int)
     transient_toast = pyqtSignal(str, str)
+    peer_present = pyqtSignal(list, str, str, bool)
+    peer_command = pyqtSignal(str, dict, object)
 
 
 class _ToolRuntimeContext:
@@ -125,21 +136,126 @@ class _ToolRuntimeContext:
         send_system_click(x, y, double=double, right=right)
         return {"ok": True, "clicked": [x, y]}
 
-    def cua_type(self, text: str, enter: bool) -> dict[str, Any]:
+    def cua_type(self, text: str, enter: bool, restore_clipboard: bool = True) -> dict[str, Any]:
         if (self.cfg.get("general") or {}).get("authority") != "full":
             return {"ok": False, "error": "authority is 'guide'; use draw_overlay + clipboard_text"}
+        prev = self.ctrl.clip_buf.backup_user_clipboard() if restore_clipboard else None
         set_clipboard_text(text)
+        time.sleep(0.03)
         send_key_combo("v", ["ctrl"])
         if enter:
             time.sleep(0.06)
             send_key_combo("enter")
-        return {"ok": True, "typed_len": len(text)}
+        if restore_clipboard and prev is not None:
+            time.sleep(0.08)
+            set_clipboard_text(prev)
+        return {"ok": True, "typed_len": len(text), "restored_clipboard": bool(restore_clipboard and prev is not None)}
 
     def cua_key(self, key: str, modifiers: list[str]) -> dict[str, Any]:
         if (self.cfg.get("general") or {}).get("authority") != "full":
             return {"ok": False, "error": "authority is 'guide'"}
-        send_key_combo(key, modifiers)
-        return {"ok": True, "key": key, "modifiers": modifiers}
+        ok = send_key_combo(key, modifiers)
+        return {"ok": ok, "key": key, "modifiers": modifiers}
+
+    def cua_shortcut(self, action: str, repeat: int = 1) -> dict[str, Any]:
+        if (self.cfg.get("general") or {}).get("authority") != "full":
+            return {"ok": False, "error": "authority is 'guide'"}
+        ok, info = send_shortcut(action, repeat)
+        return {"ok": ok, "action": info} if ok else {"ok": False, "error": info}
+
+    def cua_keys(self, steps: list[str]) -> dict[str, Any]:
+        if (self.cfg.get("general") or {}).get("authority") != "full":
+            return {"ok": False, "error": "authority is 'guide'"}
+
+        def _paste_step(txt: str) -> None:
+            prev = self.ctrl.clip_buf.backup_user_clipboard()
+            set_clipboard_text(txt)
+            time.sleep(0.03)
+            send_key_combo("v", ["ctrl"])
+            if prev is not None:
+                time.sleep(0.07)
+                set_clipboard_text(prev)
+
+        return send_key_sequence(steps, paste_text_cb=_paste_step)
+
+    def cua_scroll(self, notches: int, x: int | None = None, y: int | None = None) -> dict[str, Any]:
+        if (self.cfg.get("general") or {}).get("authority") != "full":
+            return {"ok": False, "error": "authority is 'guide'"}
+        send_mouse_scroll(notches, x, y)
+        return {"ok": True, "notches": notches, "pos": [x, y] if (x is not None and y is not None) else None}
+
+    def clipboard_read(
+        self,
+        *,
+        pull_from_focus: bool = False,
+        start_line: int = 1,
+        max_lines: int = 120,
+        query: str = "",
+    ) -> dict[str, Any]:
+        if pull_from_focus:
+            if (self.cfg.get("general") or {}).get("authority") != "full":
+                return {"ok": False, "error": "authority is 'guide'; cannot send Ctrl+A/Ctrl+C"}
+            self.mark_self_action()
+            self.ctrl.clip_buf.backup_user_clipboard()
+            send_shortcut("select_all", 1)
+            time.sleep(0.05)
+            send_shortcut("copy", 1)
+            time.sleep(0.11)
+        snap = self.ctrl.clip_buf.sync_from_system()
+        if not snap.get("ok", True):
+            return snap
+        kind = snap.get("kind")
+        if kind == "text":
+            view = self.ctrl.clip_buf.format_view(
+                str(snap.get("text") or ""),
+                start_line=start_line,
+                max_lines=max_lines,
+                query=query,
+            )
+            view["pulled_from_focus"] = bool(pull_from_focus)
+            return view
+        if kind == "image" and snap.get("image_b64"):
+            b64 = str(snap["image_b64"])
+            return {
+                "ok": True,
+                "kind": "image",
+                "width": snap.get("width"),
+                "height": snap.get("height"),
+                "_extra_images": [{"label": f"clipboard_image ({snap.get('width')}x{snap.get('height')})", "b64": b64}],
+            }
+        return snap
+
+    def clipboard_edit(
+        self,
+        *,
+        edits: list[dict[str, Any]] | None = None,
+        content: str | None = None,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        validate: str = "none",
+        push_to_focus: bool = False,
+    ) -> dict[str, Any]:
+        if push_to_focus and (self.cfg.get("general") or {}).get("authority") != "full":
+            return {"ok": False, "error": "authority is 'guide'; cannot push via Ctrl+A/Ctrl+V"}
+        res = self.ctrl.clip_buf.edit_and_write(
+            edits=edits,
+            content=content,
+            start_line=start_line,
+            end_line=end_line,
+            validate=validate,
+            write_system=True,
+        )
+        if not res.get("ok"):
+            return res
+        if push_to_focus:
+            self.mark_self_action()
+            time.sleep(0.04)
+            send_shortcut("select_all", 1)
+            time.sleep(0.05)
+            send_shortcut("paste", 1)
+            time.sleep(0.06)
+            res["pushed_to_focus"] = True
+        return res
 
     def grab_av_recent(self, seconds: int) -> dict[str, Any]:
         kfs = self.ctrl.av.get_recent_keyframes(seconds)
@@ -216,6 +332,9 @@ class SkyboardController:
         self.prev_hwnd = 0
         self.prev_title = ""
         self._cfg_mtime = config_path.stat().st_mtime if config_path.exists() else 0.0
+        self._agent_lock = threading.Lock()
+        self.clip_buf = ClipboardDocumentBuffer(self.state_dir)
+        self._dsh_sessions_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
 
         # Telemetry & Multi-Timescale Fast/Slow Gate Learner
         self.telemetry = TelemetryLogger(root, self.cfg)
@@ -262,6 +381,19 @@ class SkyboardController:
             get_runtime_stats=self._runtime_stats,
         )
 
+        # Authenticated bidirectional Peer-Link HTTP server (DSH slow-brain -> Skyboard fast-brain)
+        self.peer_link = PeerLinkServer(
+            root,
+            self.cfg,
+            get_status=self._peer_get_status,
+            get_history=self._peer_get_history,
+            get_screen=self._peer_get_screen,
+            get_clipboard=self._peer_get_clipboard,
+            handle_message=self._peer_handle_message,
+            handle_command=self._peer_handle_command,
+            handle_bind=self._peer_handle_bind,
+        )
+
         # Lightweight TOML mtime watcher for Ctrl+S hot-reload
         self._cfg_timer = QTimer()
         self._cfg_timer.timeout.connect(self._poll_config_file)
@@ -295,6 +427,8 @@ class SkyboardController:
         self.sig.busy_changed.connect(self.on_busy_changed)
         self.sig.reboot_requested.connect(self.on_reboot_requested)
         self.sig.transient_toast.connect(lambda t, d: self.overlay.show_transient_toast(t, d))
+        self.sig.peer_present.connect(self._on_peer_present)
+        self.sig.peer_command.connect(self._on_peer_command_qt)
 
     def _load_input_history(self) -> list[dict[str, Any]]:
         """Load append-only JSONL rich command/prompt history (auto-migrating legacy JSON if present)."""
@@ -573,7 +707,9 @@ class SkyboardController:
 
         builtin_cmds: list[tuple[str, str, bool]] = [
             ("/ui", "打开本地 Schema 可视化配置台（保存即热更）", True),
-            ("/status", "查看模型、KV 缓存命中、感知流与门控学习状态", True),
+            ("/dsh ", "直接发实时消息唤醒绑定的主控 DSH 会话", False),
+            ("/bind ", "绑定或查看主控 DSH 慢脑会话", False),
+            ("/status", "查看模型、KV 缓存命中、感知流与双脑绑定状态", True),
             ("/set ", "热改任意配置键：/set <键> <值>", False),
             ("/probe ", "开关 L1 静默主动探针：on / off", False),
             ("/provider ", "秒切模型服务商（无需重启）", False),
@@ -581,7 +717,7 @@ class SkyboardController:
             ("/toml", "打开 skyboard.toml（Ctrl+S 自动热更新）", True),
             ("/new", "开启全新对话并清空标注", True),
             ("/reboot", "233 优雅自我重启", True),
-            ("/handoff ", "同步摘要到 DSH session-bus（可附备注）", False),
+            ("/handoff ", "归档摘要到 DSH session-bus（可附备注）", False),
             ("/plugins", "查看已加载插件与工具数", True),
             ("/shot", "隐身截屏验证（cloak_check.png）", True),
             ("/quit", "退出 Skyboard", True),
@@ -623,6 +759,39 @@ class SkyboardController:
                 for o, d in opts
                 if not arg_q or o.startswith(arg_q)
             ]
+
+        # Level 2: /bind -> list live DSH sessions (cached 6s so typing stays instant)
+        if cmd_low == "/bind":
+            arg_q = rest.strip().lower()
+            now = time.monotonic()
+            cached_ts, cached_items = self._dsh_sessions_cache
+            if (now - cached_ts) > 6.0 and self.host.memory is not None and hasattr(self.host.memory, "list_dsh_sessions"):
+                try:
+                    res = self.host.memory.list_dsh_sessions(limit=15)
+                    cached_items = list(res.get("sessions") or res.get("items") or [])
+                    self._dsh_sessions_cache = (now, cached_items)
+                except Exception:
+                    pass
+            cur_sid = str((self.cfg.get("dsh_bridge") or {}).get("session_id") or "")
+            out_b: list[dict[str, Any]] = []
+            for s in cached_items:
+                sid = str(s.get("sessionId") or s.get("id") or "")
+                title = str(s.get("title") or "").strip()
+                ws = str(s.get("workspaceTitle") or s.get("workspacePath") or "").strip()
+                if not sid:
+                    continue
+                if arg_q and arg_q not in sid.lower() and arg_q not in title.lower() and arg_q not in ws.lower():
+                    continue
+                mark = " [已绑定]" if sid == cur_sid else ""
+                out_b.append({
+                    "insert": f"/bind {sid}",
+                    "label": sid[:14],
+                    "desc": f"{title[:34] or '(无标题)'}{mark}",
+                    "submit": True,
+                })
+            if not out_b:
+                out_b.append({"insert": "/bind ", "label": "/bind <session_id>", "desc": "输入目标 DSH Session ID", "submit": False})
+            return out_b
 
         # Level 2: /provider
         if cmd_low == "/provider":
@@ -761,6 +930,9 @@ class SkyboardController:
         self.auto_watch = bool(perc.get("auto_watch", gen.get("auto_watch", True)))
         self.telemetry.apply_config(new_cfg)
         self.av.apply_config(new_cfg)
+        if self.host.memory is not None and hasattr(self.host.memory, "apply_config"):
+            self.host.memory.apply_config(new_cfg)
+        self.peer_link.apply_config(new_cfg)
         self.overlay.apply_hotkey_config(
             summon_key=str(hk.get("summon") or "double_rctrl"),
             panic_key=str(hk.get("panic") or "double_rshift"),
@@ -791,6 +963,7 @@ class SkyboardController:
         self.overlay.show_and_cloak()
         threading.Thread(target=self.cua.start, daemon=True).start()
         self.av.start()
+        self.peer_link.start(self.cfg)
         self._cfg_timer.start(1500)
 
         # Snapshot last_good config after successful boot
@@ -1043,6 +1216,50 @@ class SkyboardController:
                 except Exception as e:
                     self.overlay.show_transient_toast(f"切换失败: {str(e)[:50]}", "")
             return
+        if low.startswith("/dsh"):
+            msg = text[4:].strip()
+            if not msg:
+                bi = self.host.memory.bridge_info() if (self.host.memory and hasattr(self.host.memory, "bridge_info")) else {}
+                self.overlay.show_transient_toast(
+                    "用法: /dsh <发给主控 DSH 会话的消息>",
+                    f"当前绑定: {bi.get('session_title') or bi.get('session_id') or '未绑定（先 /bind）'}",
+                )
+                return
+            if self.host.memory is None or not hasattr(self.host.memory, "send_to_dsh"):
+                self.overlay.show_transient_toast("未启用记忆/DSH 联动插件", "")
+                return
+            self.overlay.set_busy("📡 正在发送给绑定的主控 DSH 会话...")
+
+            def _bg_dsh():
+                r = self.host.memory.send_to_dsh(msg)
+                if r.get("ok"):
+                    self.sig.transient_toast.emit("✓ 已发给绑定的 DSH 慢脑会话", msg[:68])
+                else:
+                    self.sig.transient_toast.emit(f"发送失败: {str(r.get('error') or '')[:60]}", "请检查 /bind 与 dsh_bridge 配置")
+
+            threading.Thread(target=_bg_dsh, daemon=True).start()
+            return
+        if low.startswith("/bind"):
+            arg = text[5:].strip()
+            if self.host.memory is None or not hasattr(self.host.memory, "bridge_info"):
+                self.overlay.show_transient_toast("未启用记忆/DSH 联动插件", "")
+                return
+            if not arg:
+                bi = self.host.memory.bridge_info()
+                st_txt = f"已绑定: {bi.get('session_title') or '(无标题)'} ({bi.get('session_id')})" if bi.get("session_id") else "当前未绑定 DSH 会话"
+                self.overlay.show_transient_toast(st_txt, f"总线: {bi.get('bus_url') or '未配置'} · 用法: /bind <session_id>")
+                return
+            title_found = ""
+            for s in self._dsh_sessions_cache[1]:
+                if str(s.get("sessionId") or s.get("id") or "") == arg:
+                    title_found = str(s.get("title") or "")
+                    break
+            res = self._peer_handle_bind({"session_id": arg, "session_title": title_found, "enabled": True})
+            if res.get("ok"):
+                self.overlay.show_transient_toast(f"✓ 已绑定 DSH 会话: {title_found or arg[:16]}", f"ID: {arg} · 现在可用 /dsh 实时通信")
+            else:
+                self.overlay.show_transient_toast(f"绑定失败: {str(res.get('error') or '')[:60]}", "")
+            return
         if low.startswith("/handoff"):
             note = text[len("/handoff"):].strip()
             if self.host.memory is None:
@@ -1150,22 +1367,23 @@ class SkyboardController:
                     nb64, _ = encode_model_frame(nb, active_rect=nr)
                     return nb64, nt, nr, nu
 
-                res = self.agent.run_turn(
-                    event_type=event_type,
-                    user_text=user_text,
-                    image_b64=img_b64,
-                    active_window=title,
-                    active_win_rect=win_rect,
-                    screen_size=get_screen_size(),
-                    uia_controls=uia,
-                    av_summary=self.av.snapshot_summary(),
-                    user_stroke_boxes=stroke_boxes,
-                    delta_timeline=delta_timeline,
-                    storyboard_b64=storyboard_b64,
-                    tool_ctx=self.tool_ctx,
-                    on_status=None if silent_busy else (lambda s: self.sig.busy_changed.emit(gen, s)),
-                    refresh_screen_cb=_refresh,
-                )
+                with self._agent_lock:
+                    res = self.agent.run_turn(
+                        event_type=event_type,
+                        user_text=user_text,
+                        image_b64=img_b64,
+                        active_window=title,
+                        active_win_rect=win_rect,
+                        screen_size=get_screen_size(),
+                        uia_controls=uia,
+                        av_summary=self.av.snapshot_summary(),
+                        user_stroke_boxes=stroke_boxes,
+                        delta_timeline=delta_timeline,
+                        storyboard_b64=storyboard_b64,
+                        tool_ctx=self.tool_ctx,
+                        on_status=None if silent_busy else (lambda s: self.sig.busy_changed.emit(gen, s)),
+                        refresh_screen_cb=_refresh,
+                    )
                 res["_source_event_id"] = source_event_id
                 res["_event_type"] = event_type
                 res["_user_text"] = user_text
@@ -1234,8 +1452,239 @@ class SkyboardController:
         print(f"[Error] {err}", flush=True)
         self.overlay.show_transient_toast(f"调用出错: {err[:64]}", f"可 {self.overlay.summon_label} 重试或 /provider 切换模型")
 
+    # --- Peer-Link Server Handlers (Slow-Brain DSH -> Fast-Brain Skyboard) ---
+
+    def _on_peer_present(self, annotations: list, title: str, detail: str, transient: bool) -> None:
+        self._last_banner_title = title
+        self._last_banner_detail = detail
+        if transient:
+            self.overlay.show_transient_toast(title, detail)
+        else:
+            linger_sec = float((self.cfg.get("general") or {}).get("reply_linger_sec", 0) or 0)
+            if linger_sec > 0:
+                self.overlay.set_present(annotations, title, detail, transient=True, fade_sec=linger_sec)
+            else:
+                self.overlay.set_present(annotations, title, detail, transient=False)
+
+    def _on_peer_command_qt(self, cmd: str, args: dict, box: dict) -> None:
+        try:
+            if cmd == "reboot":
+                reason = str(args.get("reason") or "remote peer_link reboot")
+                resume = bool(args.get("resume", False))
+                pending = str(args.get("pending_prompt") or "")
+                self.tool_ctx.schedule_reboot_233(reason=reason, resume=resume, pending_prompt=pending)
+                box["result"] = {"ok": True, "rebooting": True, "exit_code": 233, "resume": resume, "reason": reason}
+            elif cmd == "reload":
+                new_cfg = load_config(self.config_path)
+                self.apply_live_config(new_cfg, notify=True)
+                box["result"] = {"ok": True, "reloaded": True}
+            elif cmd == "new":
+                self.req_gen += 1
+                self.av.disarm_watch()
+                self.av.cancel_wait_sentinel()
+                old = self.agent.reset_episode()
+                self._last_banner_title = ""
+                self._last_banner_detail = ""
+                self.overlay.show_transient_toast("已由主控 DSH 开启新对话 ✓", "", clear_annotations=True)
+                box["result"] = {"ok": True, "old_episode": old, "new_episode": self.agent.episode_id}
+            elif cmd == "provider":
+                name = str(args.get("name") or args.get("provider") or "").strip()
+                info = self.agent.switch_provider(name)
+                self.overlay.show_transient_toast(f"主控切换模型: {info}", "")
+                box["result"] = {"ok": True, "provider": info}
+            elif cmd == "set":
+                key = str(args.get("key") or "").strip()
+                val = args.get("value")
+                new_cfg = patch_config_key(self.cfg, key, val)
+                save_config(self.config_path, new_cfg)
+                self.apply_live_config(load_config(self.config_path), notify=False)
+                box["result"] = {"ok": True, "key": key, "value": val}
+            elif cmd == "probe":
+                en = bool(args.get("enabled", True))
+                new_cfg = patch_config_key(self.cfg, "perception.proactive_probe", en)
+                save_config(self.config_path, new_cfg)
+                self.apply_live_config(load_config(self.config_path), notify=False)
+                box["result"] = {"ok": True, "proactive_probe": en}
+            elif cmd == "panic":
+                self.on_panic()
+                self.overlay.show_transient_toast("主控已清屏 ✓", "", clear_annotations=True)
+                box["result"] = {"ok": True, "cleared": True}
+            else:
+                box["result"] = {"ok": False, "error": f"Unknown command: {cmd}"}
+        except Exception as e:
+            box["result"] = {"ok": False, "error": str(e)}
+        finally:
+            ev = box.get("event")
+            if ev is not None:
+                ev.set()
+
+    def _peer_get_status(self) -> dict[str, Any]:
+        hwnd = win32gui.GetForegroundWindow() if hasattr(ctypes, "windll") else 0
+        title = win32gui.GetWindowText(hwnd) if hwnd else ""
+        st = self._runtime_stats()
+        st["episode_id"] = self.agent.episode_id
+        st["active_window"] = title
+        st["last_reply"] = {"title": self._last_banner_title, "detail": self._last_banner_detail}
+        st["dsh_bridge"] = (
+            self.host.memory.bridge_info()
+            if (self.host.memory is not None and hasattr(self.host.memory, "bridge_info"))
+            else {}
+        )
+        return st
+
+    def _peer_get_history(self, limit: int) -> dict[str, Any]:
+        return {
+            "replies": self._reply_history[-limit:],
+            "inputs": self._input_history[-limit:],
+        }
+
+    def _peer_get_screen(self) -> dict[str, Any]:
+        hwnd = win32gui.GetForegroundWindow() if hasattr(ctypes, "windll") else 0
+        title = win32gui.GetWindowText(hwnd) if hwnd else ""
+        bgr = grab_screen_bgr()
+        win_rect = get_window_norm_rect(hwnd)
+        b64, nbytes = encode_model_frame(bgr, active_rect=win_rect)
+        return {
+            "ok": True,
+            "active_window": title,
+            "active_win_rect": win_rect,
+            "screen_size": list(get_screen_size()),
+            "bytes": nbytes,
+            "image_b64": b64,
+        }
+
+    def _peer_get_clipboard(self, start_line: int, max_lines: int, query: str) -> dict[str, Any]:
+        return self.tool_ctx.clipboard_read(
+            pull_from_focus=False,
+            start_line=start_line,
+            max_lines=max_lines,
+            query=query,
+        )
+
+    def _peer_handle_bind(self, body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            new_cfg = load_config(self.config_path) if self.config_path.exists() else dict(self.cfg)
+            if "bus_url" in body and body["bus_url"] is not None:
+                new_cfg = patch_config_key(new_cfg, "dsh_bridge.bus_url", str(body["bus_url"]).strip())
+            if "session_id" in body and body["session_id"] is not None:
+                new_cfg = patch_config_key(new_cfg, "dsh_bridge.session_id", str(body["session_id"]).strip())
+            if "session_title" in body and body["session_title"] is not None:
+                new_cfg = patch_config_key(new_cfg, "dsh_bridge.session_title", str(body["session_title"]).strip())
+            if "peer_label" in body and body["peer_label"] is not None:
+                new_cfg = patch_config_key(new_cfg, "dsh_bridge.peer_label", str(body["peer_label"]).strip())
+            if "enabled" in body:
+                new_cfg = patch_config_key(new_cfg, "dsh_bridge.enabled", bool(body["enabled"]))
+            save_config(self.config_path, new_cfg)
+            loaded = load_config(self.config_path)
+            if self.host.memory is not None and hasattr(self.host.memory, "apply_config"):
+                self.host.memory.apply_config(loaded)
+            self.cfg = loaded
+            self.tool_ctx.cfg = loaded
+            self.agent.cfg = loaded
+            if self.config_path.exists():
+                try:
+                    self._cfg_mtime = self.config_path.stat().st_mtime
+                except Exception:
+                    pass
+            return {"ok": True, "dsh_bridge": dict(loaded.get("dsh_bridge") or {})}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def _peer_handle_command(self, cmd: str, args: dict[str, Any]) -> dict[str, Any]:
+        ev = threading.Event()
+        box: dict[str, Any] = {"event": ev, "result": {"ok": False, "error": "timeout"}}
+        self.sig.peer_command.emit(cmd, args, box)
+        ev.wait(timeout=8.0)
+        return dict(box.get("result") or {"ok": False, "error": "no result"})
+
+    def _peer_handle_message(self, body: dict[str, Any]) -> dict[str, Any]:
+        text = str(body.get("text") or body.get("message") or "").strip()
+        if not text:
+            return {"ok": False, "error": "Empty message text"}
+        mode = str(body.get("mode") or "chat").strip().lower()
+        sender = str(body.get("from") or "dsh").strip() or "dsh"
+        silent = bool(body.get("silent", False))
+        sync = bool(body.get("sync", True))
+        reply_to_dsh = bool(body.get("reply_to_dsh", not sync))
+
+        if mode == "notify":
+            detail = str(body.get("detail") or "").strip()
+            self.sig.peer_present.emit([], f"📡 {sender} · {text}", detail, bool(body.get("transient", False)))
+            return {"ok": True, "mode": "notify", "shown": True}
+
+        def _run_peer_turn() -> dict[str, Any]:
+            self.av.set_reactor_busy(True)
+            try:
+                hwnd = win32gui.GetForegroundWindow() if hasattr(ctypes, "windll") else 0
+                title = win32gui.GetWindowText(hwnd) if hwnd else ""
+                bgr = grab_screen_bgr()
+                self.tool_ctx.set_frame(bgr, hwnd)
+                win_rect = get_window_norm_rect(hwnd)
+                uia = self.cua.get_foreground_uia_compact(hwnd) if self.cua.ready else []
+                img_b64, _ = encode_model_frame(bgr, active_rect=win_rect)
+
+                def _refresh():
+                    nb = grab_screen_bgr()
+                    nh = win32gui.GetForegroundWindow() if hasattr(ctypes, "windll") else 0
+                    nt = win32gui.GetWindowText(nh) if nh else ""
+                    self.tool_ctx.set_frame(nb, nh)
+                    nr = get_window_norm_rect(nh)
+                    nu = self.cua.get_foreground_uia_compact(nh) if self.cua.ready else []
+                    nb64, _ = encode_model_frame(nb, active_rect=nr)
+                    return nb64, nt, nr, nu
+
+                with self._agent_lock:
+                    res = self.agent.run_turn(
+                        event_type="dsh_message",
+                        user_text=f"[来自主控 {sender}] {text}",
+                        image_b64=img_b64,
+                        active_window=title,
+                        active_win_rect=win_rect,
+                        screen_size=get_screen_size(),
+                        uia_controls=uia,
+                        av_summary=self.av.snapshot_summary(),
+                        user_stroke_boxes=[],
+                        tool_ctx=self.tool_ctx,
+                        on_status=None,
+                        refresh_screen_cb=_refresh,
+                    )
+                ov: OverlayDirective = res["overlay"]
+                ms = int(res.get("latency_ms") or 0)
+                banner = f"📡 {ms / 1000:.1f}s · {ov.top_toast}"
+                self._record_reply_history(user_text=f"[{sender}] {text}", reply=ov.top_toast, detail=ov.detail_line)
+                if not silent or ov.annotations:
+                    self.sig.peer_present.emit(ov.annotations, banner, ov.detail_line, False)
+                out = {
+                    "ok": True,
+                    "episode_id": res.get("episode_id"),
+                    "step": res.get("step"),
+                    "provider": res.get("provider"),
+                    "model": res.get("model"),
+                    "latency_ms": ms,
+                    "status": ov.status,
+                    "top_toast": ov.top_toast,
+                    "detail_line": ov.detail_line,
+                    "text": res.get("text") or "",
+                    "annotations": ov.annotations,
+                    "tools_used": res.get("tools_used") or [],
+                }
+                if reply_to_dsh and self.host.memory is not None and hasattr(self.host.memory, "send_to_dsh"):
+                    rep_body = f"{ov.top_toast}\n{ov.detail_line}".strip() if ov.detail_line else ov.top_toast
+                    out["dsh_callback"] = self.host.memory.send_to_dsh(rep_body, reply_to=str(body.get("reply_to") or ""))
+                return out
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+            finally:
+                self.av.set_reactor_busy(False)
+
+        if sync:
+            return _run_peer_turn()
+        threading.Thread(target=_run_peer_turn, daemon=True).start()
+        return {"ok": True, "queued": True, "reply_to_dsh": reply_to_dsh}
+
     def shutdown(self) -> None:
         self._cfg_timer.stop()
+        self.peer_link.stop()
         self.config_ui.stop()
         self.av.stop()
         self.telemetry.close()

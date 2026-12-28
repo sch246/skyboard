@@ -5,6 +5,10 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import json
+import struct
+import time
+from pathlib import Path
 from typing import Any
 
 import cv2
@@ -30,18 +34,292 @@ def get_screen_size() -> tuple[int, int]:
 def set_clipboard_text(text: str) -> bool:
     if _user32 is None:
         return False
-    try:
-        win32clipboard.OpenClipboard()
-        win32clipboard.EmptyClipboard()
-        win32clipboard.SetClipboardText(text, win32clipboard.CF_UNICODETEXT)
-        win32clipboard.CloseClipboard()
-        return True
-    except Exception:
+    for attempt in range(4):
         try:
-            win32clipboard.CloseClipboard()
+            win32clipboard.OpenClipboard()
+            try:
+                win32clipboard.EmptyClipboard()
+                win32clipboard.SetClipboardText(text, win32clipboard.CF_UNICODETEXT)
+            finally:
+                win32clipboard.CloseClipboard()
+            return True
+        except Exception:
+            try:
+                win32clipboard.CloseClipboard()
+            except Exception:
+                pass
+            if attempt < 3:
+                time.sleep(0.025)
+    return False
+
+
+def get_clipboard_text() -> str | None:
+    """Read plain UTF-16 text from Windows clipboard (with brief lock retry)."""
+    if _user32 is None:
+        return None
+    for attempt in range(4):
+        try:
+            win32clipboard.OpenClipboard()
+            try:
+                if win32clipboard.IsClipboardFormatAvailable(win32clipboard.CF_UNICODETEXT):
+                    data = win32clipboard.GetClipboardData(win32clipboard.CF_UNICODETEXT)
+                    return str(data) if data is not None else ""
+                return None
+            finally:
+                win32clipboard.CloseClipboard()
+        except Exception:
+            try:
+                win32clipboard.CloseClipboard()
+            except Exception:
+                pass
+            if attempt < 3:
+                time.sleep(0.025)
+    return None
+
+
+def _dib_bytes_to_jpeg_b64(dib: bytes, max_width: int = 1280) -> tuple[str, tuple[int, int]] | None:
+    """Decode raw Win32 CF_DIB bytes into a base64 JPEG cleanly from any thread."""
+    if not dib or len(dib) < 40:
+        return None
+    try:
+        hdr_size = struct.unpack_from("<I", dib, 0)[0]
+        if hdr_size < 40 or hdr_size > len(dib):
+            return None
+        w, h, _planes, bpp, comp = struct.unpack_from("<iiHHI", dib, 4)
+        # Reconstruct minimal 14-byte BITMAPFILEHEADER so cv2.imdecode handles 24/32bpp & bitfields natively
+        extra_masks = 12 if (hdr_size == 40 and comp == 3) else 0
+        clr_used = struct.unpack_from("<I", dib, 32)[0]
+        palette_bytes = (clr_used * 4) if clr_used else ((1 << bpp) * 4 if bpp <= 8 else 0)
+        pixel_offset = 14 + hdr_size + extra_masks + palette_bytes
+        bf = struct.pack("<2sIHHI", b"BM", 14 + len(dib), 0, 0, pixel_offset)
+        arr = np.frombuffer(bf + dib, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None or img.size == 0:
+            return None
+        ih, iw = img.shape[:2]
+        if iw > max_width:
+            img = cv2.resize(img, (max_width, int(ih * max_width / iw)), interpolation=cv2.INTER_AREA)
+        ok, enc = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        if not ok:
+            return None
+        return base64.b64encode(enc.tobytes()).decode("ascii"), (iw, ih)
+    except Exception:
+        return None
+
+
+def get_clipboard_snapshot() -> dict[str, Any]:
+    """Inspect Windows clipboard: supports text, file paths (CF_HDROP), and bitmap images (CF_DIB)."""
+    if _user32 is None:
+        return {"ok": True, "kind": "empty"}
+    for attempt in range(4):
+        try:
+            win32clipboard.OpenClipboard()
+            try:
+                if win32clipboard.IsClipboardFormatAvailable(win32clipboard.CF_UNICODETEXT):
+                    txt = str(win32clipboard.GetClipboardData(win32clipboard.CF_UNICODETEXT) or "")
+                    return {"ok": True, "kind": "text", "text": txt}
+                if win32clipboard.IsClipboardFormatAvailable(win32clipboard.CF_HDROP):
+                    files = list(win32clipboard.GetClipboardData(win32clipboard.CF_HDROP) or [])
+                    return {"ok": True, "kind": "files", "files": [str(f) for f in files]}
+                if win32clipboard.IsClipboardFormatAvailable(win32clipboard.CF_DIB):
+                    dib = bytes(win32clipboard.GetClipboardData(win32clipboard.CF_DIB))
+                    dec = _dib_bytes_to_jpeg_b64(dib)
+                    if dec:
+                        b64, (iw, ih) = dec
+                        return {"ok": True, "kind": "image", "width": iw, "height": ih, "image_b64": b64}
+                    return {"ok": True, "kind": "image", "note": "clipboard contains image (unsupported DIB format)"}
+                return {"ok": True, "kind": "empty"}
+            finally:
+                win32clipboard.CloseClipboard()
+        except Exception as e:
+            try:
+                win32clipboard.CloseClipboard()
+            except Exception:
+                pass
+            if attempt < 3:
+                time.sleep(0.025)
+            else:
+                return {"ok": False, "kind": "error", "error": str(e)}
+    return {"ok": True, "kind": "empty"}
+
+
+class ClipboardDocumentBuffer:
+    """
+    Clipboard-as-a-Document working buffer (`state/clipboard_buf.txt`):
+    - Explicit snapshot pull/read/edit/push avoids background race conditions with user copies.
+    - Keeps a 1-slot saved user clipboard so automated `cua_type` / pull ops never destroy user's copy.
+    - Supports numbered line views, keyword grep, exact `old_text -> new_text` edits, line-range edits,
+      and optional syntax validation (e.g. JSON) BEFORE writing back to system clipboard!
+    """
+
+    def __init__(self, state_dir: Path):
+        self.state_dir = state_dir
+        self.buf_path = state_dir / "clipboard_buf.txt"
+        self.saved_user_text: str | None = None
+        self.last_text: str = ""
+        self.updated_at: float = 0.0
+
+    def backup_user_clipboard(self) -> str | None:
+        cur = get_clipboard_text()
+        if cur is not None:
+            self.saved_user_text = cur
+        return cur
+
+    def restore_user_clipboard(self) -> bool:
+        if self.saved_user_text is None:
+            return False
+        return set_clipboard_text(self.saved_user_text)
+
+    def _save_buf(self, text: str) -> None:
+        self.last_text = text
+        self.updated_at = time.time()
+        try:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            self.buf_path.write_text(text, encoding="utf-8")
         except Exception:
             pass
-        return False
+
+    def sync_from_system(self) -> dict[str, Any]:
+        snap = get_clipboard_snapshot()
+        if snap.get("kind") == "text":
+            self._save_buf(str(snap.get("text") or ""))
+        return snap
+
+    def format_view(
+        self,
+        text: str,
+        *,
+        start_line: int = 1,
+        max_lines: int = 120,
+        query: str = "",
+    ) -> dict[str, Any]:
+        lines = text.splitlines()
+        total_lines = len(lines)
+        start = max(1, int(start_line))
+        limit = max(1, min(300, int(max_lines)))
+        q = (query or "").strip().lower()
+
+        if q:
+            matched: list[str] = []
+            for idx, ln in enumerate(lines, 1):
+                if q in ln.lower():
+                    matched.append(f"{idx:>4} | {ln}")
+                    if len(matched) >= limit:
+                        break
+            return {
+                "ok": True,
+                "kind": "text",
+                "buffer_path": str(self.buf_path),
+                "total_chars": len(text),
+                "total_lines": total_lines,
+                "query": query,
+                "matched_count": len(matched),
+                "content": "\n".join(matched) if matched else "(未匹配到包含关键字的行)",
+            }
+
+        end = min(total_lines, start + limit - 1)
+        numbered = [f"{i:>4} | {lines[i - 1]}" for i in range(start, end + 1)]
+        view = "\n".join(numbered)
+        if len(view) > 12000:
+            view = view[:12000] + "\n... [当前片段超过 12000 字已截断，请用 start_line / query 分段查看]"
+        return {
+            "ok": True,
+            "kind": "text",
+            "buffer_path": str(self.buf_path),
+            "total_chars": len(text),
+            "total_lines": total_lines,
+            "showing_lines": [start, end] if total_lines else [0, 0],
+            "has_more": end < total_lines,
+            "content": view,
+        }
+
+    def edit_and_write(
+        self,
+        *,
+        edits: list[dict[str, Any]] | None = None,
+        content: str | None = None,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        validate: str = "none",
+        write_system: bool = True,
+    ) -> dict[str, Any]:
+        # Load latest buffer (falling back to live system clipboard or disk buffer)
+        base = get_clipboard_text()
+        if base is None:
+            if self.buf_path.exists():
+                base = self.buf_path.read_text(encoding="utf-8", errors="replace")
+            else:
+                base = self.last_text
+
+        updated = base
+        applied_ops = 0
+        if content is not None and start_line is None and not edits:
+            updated = str(content)
+            applied_ops = 1
+        elif start_line is not None and content is not None:
+            lines = base.splitlines(keepends=True)
+            s_idx = max(0, int(start_line) - 1)
+            e_idx = int(end_line) if end_line is not None else (s_idx + 1)
+            e_idx = max(s_idx, min(len(lines), e_idx))
+            rep = str(content)
+            if rep and not rep.endswith("\n") and e_idx < len(lines):
+                rep += "\n"
+            lines[s_idx:e_idx] = [rep]
+            updated = "".join(lines)
+            applied_ops = 1
+        elif edits:
+            for idx, ed in enumerate(edits):
+                if not isinstance(ed, dict):
+                    continue
+                old_t = str(ed.get("old_text") if "old_text" in ed else ed.get("old", ""))
+                new_t = str(ed.get("new_text") if "new_text" in ed else ed.get("new", ""))
+                replace_all = bool(ed.get("replace_all", False))
+                if not old_t:
+                    return {"ok": False, "error": f"edit #{idx + 1} missing non-empty old_text"}
+                cnt = updated.count(old_t)
+                if cnt == 0:
+                    return {
+                        "ok": False,
+                        "error": f"edit #{idx + 1} old_text not found in clipboard buffer",
+                        "snippet": old_t[:80],
+                    }
+                if cnt > 1 and not replace_all:
+                    return {
+                        "ok": False,
+                        "error": f"edit #{idx + 1} old_text matched {cnt} times; include more surrounding context or set replace_all=true",
+                    }
+                updated = updated.replace(old_t, new_t) if replace_all else updated.replace(old_t, new_t, 1)
+                applied_ops += 1
+        else:
+            return {"ok": False, "error": "Provide either edits=[{old_text,new_text}], content=..., or start_line+content"}
+
+        val_mode = (validate or "none").strip().lower()
+        if val_mode == "json":
+            try:
+                json.loads(updated)
+            except json.JSONDecodeError as e:
+                err_lines = updated.splitlines()
+                lo = max(0, e.lineno - 3)
+                hi = min(len(err_lines), e.lineno + 2)
+                ctx_lines = "\n".join(f"{i + 1:>4} | {err_lines[i]}" for i in range(lo, hi))
+                return {
+                    "ok": False,
+                    "error": f"JSON syntax error at line {e.lineno} col {e.colno}: {e.msg}",
+                    "around_error": ctx_lines,
+                    "note": "System clipboard was NOT overwritten; fix the edit and retry.",
+                }
+
+        self._save_buf(updated)
+        written = set_clipboard_text(updated) if write_system else False
+        return {
+            "ok": True,
+            "applied_ops": applied_ops,
+            "validated": val_mode,
+            "written_to_clipboard": written,
+            "total_chars": len(updated),
+            "total_lines": len(updated.splitlines()),
+            "buffer_path": str(self.buf_path),
+        }
 
 
 def get_window_norm_rect(hwnd: int) -> list[int] | None:

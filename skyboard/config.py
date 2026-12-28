@@ -79,7 +79,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "enabled": False,
         "bus_url": "",
         "session_id": "",
+        "session_title": "",
         "auth_token_env": "",
+        "peer_label": "skyboard",
+    },
+    "peer_link": {
+        "enabled": True,
+        "host": "127.0.0.1",
+        "port": 18765,
+        "auth_token_env": "SKYBOARD_PEER_TOKEN",
     },
     "plugins": {
         "enabled": ["memory_intent", "desktop_tools", "self_ops"],
@@ -223,6 +231,27 @@ def patch_config_key(cfg: dict[str, Any], dotted_key: str, value: Any) -> dict[s
     if errs:
         raise ValueError("; ".join(errs))
     return new_cfg
+
+
+def resolve_env_secret(env_name: str, root: Path | None = None) -> str:
+    """Resolve an API key or auth token from project `.env` first, then process environment."""
+    name = (env_name or "").strip()
+    if not name:
+        return ""
+    if root and (root / ".env").exists():
+        for ln in (root / ".env").read_text(encoding="utf-8-sig", errors="ignore").splitlines():
+            s = ln.strip()
+            if not s or s.startswith("#"):
+                continue
+            if s.startswith("export "):
+                s = s[7:].strip()
+            if "=" in s:
+                k, v = s.split("=", 1)
+                if k.strip() == name:
+                    val = v.strip().strip('"').strip("'")
+                    if val:
+                        return val
+    return os.environ.get(name, "").strip()
 
 
 def resolve_api_key(prov: dict[str, Any], root: Path | None = None) -> str:

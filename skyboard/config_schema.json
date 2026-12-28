@@ -5,7 +5,8 @@
     { "id": "general", "title": "核心与上下文", "description": "默认模型、权限边界、64K KV-Cache 软上限与渐隐时长。" },
     { "id": "perception", "title": "收集流与反应流感知", "description": "Collector + 高斯波注意力场 + DeltaBuffer + Gate (DROP/HOLD/FIRE) 与可选 L1 影子语义探测。" },
     { "id": "telemetry", "title": "多时间尺度日志与在线学习", "description": "记录脱敏特征帧、隐式用户反馈与快/慢双权门控网络，用于跨周演进与离线训练。" },
-    { "id": "dsh_bridge", "title": "DSH 远程桥接", "description": "可选连接本机或远端 DeepSeek Harness session-bus 同步意图与摘要。" }
+    { "id": "dsh_bridge", "title": "DSH 慢脑双向绑定", "description": "绑定本机或远端 DeepSeek Harness 会话：快脑可随时 dsh_send / /dsh 唤醒慢脑，慢脑也可经 Peer-Link 实时对话与操控。" },
+    { "id": "peer_link", "title": "Peer-Link 双向通信服务", "description": "Skyboard 内建的零依赖鉴权 HTTP 服务，供主控 DSH 会话实时发消息、读屏/剪贴板与远程优雅 233 重启。" }
   ],
   "fields": [
     {
@@ -266,8 +267,8 @@
       "key": "dsh_bridge.enabled",
       "group": "dsh_bridge",
       "type": "bool",
-      "label": "启用 DSH session-bus 联动",
-      "description": "开启后可通过 /handoff 或 dsh_handoff 工具与远端/本机 DSH 会话同步上下文。",
+      "label": "启用 DSH 慢脑双向联动",
+      "description": "开启后可通过 dsh_send / /dsh / /bind 与本机或远端 DSH 会话实时双向通信。",
       "default": false
     },
     {
@@ -275,16 +276,59 @@
       "group": "dsh_bridge",
       "type": "string",
       "label": "DSH Session Bus URL",
-      "description": "例如 http://127.0.0.1:3082/api/session-bus",
+      "description": "例如 http://127.0.0.1:3082/api/session-bus 或 Tailscale HTTPS 网关地址",
       "default": ""
     },
     {
       "key": "dsh_bridge.session_id",
       "group": "dsh_bridge",
       "type": "string",
-      "label": "目标 DSH Session ID",
-      "description": "留空则按总线默认路由。",
+      "label": "绑定的 DSH Session ID",
+      "description": "支持随时在召唤栏用 /bind 切换；留空时发送会提示先绑定。",
       "default": ""
+    },
+    {
+      "key": "dsh_bridge.peer_label",
+      "group": "dsh_bridge",
+      "type": "string",
+      "label": "本机快脑名称标签",
+      "description": "发消息到 DSH 会话时显示的来源名（如 skyboard-win6）。",
+      "default": "skyboard"
+    },
+    {
+      "key": "peer_link.enabled",
+      "group": "peer_link",
+      "type": "bool",
+      "label": "启用 Peer-Link 入站通信服务",
+      "description": "让绑定的 DSH 会话或本机脚本能直接与 Skyboard 双向对话、看屏与触发 233 优雅重启。",
+      "default": true
+    },
+    {
+      "key": "peer_link.host",
+      "group": "peer_link",
+      "type": "string",
+      "label": "监听地址",
+      "description": "仅本机填 127.0.0.1；跨机走 Tailscale 填 0.0.0.0（非本机绑定必须配置 SKYBOARD_PEER_TOKEN）。",
+      "default": "127.0.0.1"
+    },
+    {
+      "key": "peer_link.port",
+      "group": "peer_link",
+      "type": "int",
+      "label": "监听端口",
+      "description": "默认 18765。",
+      "default": 18765,
+      "min": 1024,
+      "max": 65535,
+      "step": 1
+    },
+    {
+      "key": "peer_link.auth_token_env",
+      "group": "peer_link",
+      "type": "string",
+      "label": "鉴权 Token 环境变量名 (.env)",
+      "description": "默认读取 .env 中的 SKYBOARD_PEER_TOKEN，绝不把明文 token 写进 skyboard.toml。",
+      "default": "SKYBOARD_PEER_TOKEN"
     }
   ]
 }
