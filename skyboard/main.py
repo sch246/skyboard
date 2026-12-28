@@ -181,6 +181,7 @@ class SkyboardController:
 
         self.catcher.stroke_started.connect(self.overlay.add_stroke_start)
         self.catcher.stroke_moved.connect(self.overlay.add_stroke_point)
+        self.catcher.stroke_ended.connect(self.palette.ensure_focus)
         self.catcher.undo_requested.connect(self.on_undo_stroke)
 
         self.palette.submitted.connect(self.on_command_submitted)

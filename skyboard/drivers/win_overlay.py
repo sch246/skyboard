@@ -35,6 +35,22 @@ if hasattr(ctypes, "windll"):
     user32.GetWindowDisplayAffinity.restype = wt.BOOL
     user32.SetLayeredWindowAttributes.argtypes = [wt.HWND, wt.COLORREF, wt.BYTE, wt.DWORD]
     user32.SetLayeredWindowAttributes.restype = wt.BOOL
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wt.HWND
+    user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wt.DWORD
+    user32.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
+    user32.AttachThreadInput.restype = wt.BOOL
+    user32.SetForegroundWindow.argtypes = [wt.HWND]
+    user32.SetForegroundWindow.restype = wt.BOOL
+    user32.BringWindowToTop.argtypes = [wt.HWND]
+    user32.BringWindowToTop.restype = wt.BOOL
+    user32.SetActiveWindow.argtypes = [wt.HWND]
+    user32.SetActiveWindow.restype = wt.HWND
+    user32.keybd_event.argtypes = [wt.BYTE, wt.BYTE, wt.DWORD, ctypes.c_size_t]
+    user32.keybd_event.restype = None
+    kernel32.GetCurrentThreadId.argtypes = []
+    kernel32.GetCurrentThreadId.restype = wt.DWORD
 else:
     user32 = None
     kernel32 = None
@@ -69,6 +85,39 @@ def cloak_window(widget: QWidget, name: str) -> tuple[bool, int]:
     user32.GetWindowDisplayAffinity(hwnd, ctypes.byref(got))
     print(f"[Cloak] {name} hwnd=0x{hwnd:x} ok={ok} err={err} readback=0x{got.value:x}", flush=True)
     return ok, hwnd
+
+
+def force_foreground(widget: QWidget) -> bool:
+    """Bypass Windows background foreground-lock reliably when summoned via GetAsyncKeyState polling."""
+    hwnd = int(widget.winId()) & 0xFFFFFFFF
+    ok = False
+    if user32 is not None and hwnd:
+        try:
+            fg = user32.GetForegroundWindow()
+            cur_tid = kernel32.GetCurrentThreadId()
+            fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+            attached = False
+            if fg_tid and fg_tid != cur_tid:
+                attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
+            try:
+                user32.BringWindowToTop(hwnd)
+                ok = bool(user32.SetForegroundWindow(hwnd))
+                user32.SetActiveWindow(hwnd)
+            finally:
+                if attached:
+                    user32.AttachThreadInput(fg_tid, cur_tid, False)
+
+            if (int(user32.GetForegroundWindow() or 0) & 0xFFFFFFFF) != hwnd:
+                # Fallback when previous foreground window is elevated (UIPI blocks AttachThreadInput)
+                user32.keybd_event(0, 0, 0, 0)
+                user32.BringWindowToTop(hwnd)
+                ok = bool(user32.SetForegroundWindow(hwnd))
+                user32.SetActiveWindow(hwnd)
+        except Exception:
+            pass
+    widget.raise_()
+    widget.activateWindow()
+    return ok
 
 
 class SketchCatcher(QWidget):
@@ -577,6 +626,13 @@ class CommandPalette(QWidget):
         self._refresh_mode_btn()
         self.sketch_toggled.emit(self.sketch_enabled)
 
+    def ensure_focus(self):
+        if not self.isVisible():
+            return
+        force_foreground(self)
+        self.input.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+        self.input.setCursorPosition(len(self.input.text()))
+
     def summon(self, status_text: str):
         self.sketch_enabled = True
         self._refresh_mode_btn()
@@ -588,10 +644,10 @@ class CommandPalette(QWidget):
             QApplication.processEvents()
             cloak_window(self, "CommandPalette")
             self._cloaked = True
-        self.activateWindow()
-        self.raise_()
-        self.input.setFocus()
+        self.ensure_focus()
         self.input.selectAll()
+        # Reinforce after first-show Win32/Qt window activation settles
+        QTimer.singleShot(40, self.ensure_focus)
 
     def trigger_submit(self):
         text = self.input.text().strip()
