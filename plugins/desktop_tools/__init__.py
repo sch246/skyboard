@@ -248,23 +248,74 @@ def register(host) -> None:
     )
 
     host.register_tool(
-        name="wait_screen",
+        name="watch_focus",
         description=(
-            "挂起一个非阻塞收集流哨兵：等待屏幕发生新变化(change)、变化后停稳(settle)、"
-            "或前台窗口标题出现指定关键字(window)时自动唤醒你，绝不死等轮询。"
+            "向屏幕投入 1~4 个高斯波空间注意力焦点（连续正态分布，无硬边框），重新分配守恒的总注意力预算并随半衰期自然衰减。"
+            "也可传负权重（-1.0..-0.05）对视频区做平滑抑制；传空数组 clear=true 恢复全屏均匀待机。"
         ),
         parameters={
             "type": "object",
             "properties": {
-                "mode": {"type": "string", "enum": ["change", "settle", "window"], "description": "等待条件"},
+                "foci": {
+                    "type": "array",
+                    "description": "1~4 个高斯焦点波列表",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "x": {"type": "integer", "description": "中心 X (0..1000)"},
+                            "y": {"type": "integer", "description": "中心 Y (0..1000)"},
+                            "radius": {"type": "integer", "description": "高斯平滑半径 sigma (35..450，越小越聚焦越灵敏)"},
+                            "weight": {"type": "number", "description": "正权重 0.05..1.0 聚焦（总和自动守恒<=1）；负权重 -1.0..-0.05 平滑抑制噪点"},
+                            "half_life_sec": {"type": "number", "description": "注意力半衰期秒数（默认 90）"},
+                            "label": {"type": "string", "description": "可选标签（如 状态栏/锁附进度）"},
+                        },
+                        "required": ["x", "y"],
+                    },
+                },
+                "clear": {"type": "boolean", "description": "是否先清空旧焦点（默认 true）"},
+            },
+        },
+        handler=lambda args, ctx: ctx.watch_focus(list(args.get("foci") or []), clear=bool(args.get("clear", True))),
+        plugin_id="desktop_tools",
+    )
+
+    host.register_tool(
+        name="find_text",
+        description="使用本机 Windows 离线中英文 OCR 识别屏幕上或局部区域的文字及 0..1000 坐标（图片/监控大屏/游戏无 UIA 时特别好用）。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "要查找的关键词，留空列出全部识别行"},
+                "region": {"type": "array", "items": {"type": "integer"}, "description": "可选 [x1,y1,x2,y2] 0..1000 裁切区域"},
+            },
+        },
+        handler=lambda args, ctx: ctx.find_text(str(args.get("query") or ""), args.get("region")),
+        plugin_id="desktop_tools",
+    )
+
+    host.register_tool(
+        name="wait_screen",
+        description=(
+            "挂起非阻塞收集流哨兵：支持等待特定字样出现(text='完成')或消失(text='加载中', gone=true，带双帧防抖与第0拍预检)、"
+            "等待画面变化(change)、停稳(settle)、或窗口标题出现关键字(window)。绝不死等轮询！"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["change", "settle", "window", "text"], "description": "等待条件（传了 text 时自动按 text 模式）"},
+                "text": {"type": "string", "description": "要等待出现或消失的文字（离线 WinRT 中英文 OCR，支持模糊匹配）"},
+                "gone": {"type": "boolean", "description": "仅 text 模式有效：false=等出现(默认)，true=等消失（连续2拍确认防闪烁）"},
+                "region": {"type": "array", "items": {"type": "integer"}, "description": "可选 [x1,y1,x2,y2] 0..1000 限定检测区域；留空时优先复用当前 watch_focus 焦点范围"},
                 "window_contains": {"type": "string", "description": "mode=window 时要匹配的窗口标题关键字"},
                 "timeout_sec": {"type": "number", "description": "最长等待秒数（默认 30，最大 180）"},
             },
-            "required": ["mode"],
         },
         handler=lambda args, ctx: ctx.wait_screen(
             mode=str(args.get("mode") or "change"),
             window_contains=str(args.get("window_contains") or ""),
+            text=str(args.get("text") or ""),
+            gone=bool(args.get("gone", False)),
+            region=args.get("region"),
             timeout_sec=float(args.get("timeout_sec") or 30.0),
         ),
         plugin_id="desktop_tools",

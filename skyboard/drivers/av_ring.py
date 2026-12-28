@@ -37,9 +37,159 @@ import cv2
 import numpy as np
 
 from skyboard.drivers.screen import grab_screen_bgr
+from skyboard.drivers.win_ocr import WinOcrClient, match_ocr_text
 
 if hasattr(ctypes, "windll"):
     import win32gui
+
+
+@dataclass
+class FocusWave:
+    """Single smooth 2D Gaussian attention wave (positive = focus, negative = soft inhibit)."""
+
+    x: float          # center X in 0..1000
+    y: float          # center Y in 0..1000
+    radius: float     # Gaussian sigma in 0..1000 (35..450)
+    weight: float     # initial weight: +0.05..+1.0 (focus) or -1.0..-0.05 (soft mute)
+    half_life_sec: float = 90.0
+    created_ts: float = field(default_factory=time.monotonic)
+    label: str = ""
+
+
+class GaussianAttentionField:
+    """
+    Conserved-budget, exponentially decaying 2D Gaussian spatial attention field (1~4 foci).
+
+    Instead of discontinuous hard boxes, Gaussian waves redistribute a conserved total
+    attention mass across the 9x16 spatial grid:
+      W(x,y,t) = (1 - alpha(t)) * 1.0 + alpha(t) * N * sum_i(w_i(t) * G_i_norm(x,y)) / sum(w_i)
+    where alpha(t) = min(0.85, sum_{w_i>0} w_i(t)) decays smoothly over time back to uniform
+    peripheral vigilance, while tighter radii concentrate sharper local sensitivity and multiple
+    foci compete fairly for the bounded total budget.
+    """
+
+    ROWS = 9
+    COLS = 16
+    MAX_POSITIVE_FOCI = 4
+    MAX_NEGATIVE_FOCI = 2
+    MAX_ALPHA = 0.85
+
+    def __init__(self):
+        self._waves: list[FocusWave] = []
+        # Precompute normalized 0..1000 cell center coordinates (9, 16)
+        xs = (np.arange(self.COLS, dtype=np.float32) + 0.5) * (1000.0 / self.COLS)
+        ys = (np.arange(self.ROWS, dtype=np.float32) + 0.5) * (1000.0 / self.ROWS)
+        self._gx, self._gy = np.meshgrid(xs, ys)
+
+    def clear(self) -> None:
+        self._waves.clear()
+
+    def set_foci(self, foci: list[dict[str, Any]], *, clear: bool = True, now: float | None = None) -> list[dict[str, Any]]:
+        t = time.monotonic() if now is None else float(now)
+        if clear:
+            self._waves.clear()
+        for item in foci or []:
+            if not isinstance(item, dict):
+                continue
+            x = max(0.0, min(1000.0, float(item.get("x", 500.0))))
+            y = max(0.0, min(1000.0, float(item.get("y", 500.0))))
+            rad = max(35.0, min(450.0, float(item.get("radius", 140.0))))
+            w = float(item.get("weight", 0.6))
+            if abs(w) < 0.05:
+                continue
+            w = max(-1.0, min(1.0, w))
+            hl = max(10.0, min(1800.0, float(item.get("half_life_sec", 90.0))))
+            lbl = str(item.get("label") or "")[:32]
+            self._waves.append(FocusWave(x=x, y=y, radius=rad, weight=w, half_life_sec=hl, created_ts=t, label=lbl))
+
+        # Enforce caps (max 4 positive foci, max 2 inhibitory waves)
+        pos = [w for w in self._waves if w.weight > 0][-self.MAX_POSITIVE_FOCI :]
+        neg = [w for w in self._waves if w.weight < 0][-self.MAX_NEGATIVE_FOCI :]
+        # Conserve total positive attention budget <= 1.0
+        pos_sum = sum(w.weight for w in pos)
+        if pos_sum > 1.0:
+            scale = 1.0 / pos_sum
+            for w in pos:
+                w.weight *= scale
+        self._waves = pos + neg
+        return self.describe(now=t)
+
+    def compute(self, now: float | None = None) -> tuple[np.ndarray, float, list[dict[str, Any]]]:
+        t = time.monotonic() if now is None else float(now)
+        alive: list[FocusWave] = []
+        pos_active: list[tuple[FocusWave, float]] = []
+        neg_active: list[tuple[FocusWave, float]] = []
+
+        for w in self._waves:
+            dt = max(0.0, t - w.created_ts)
+            eff = w.weight * (0.5 ** (dt / w.half_life_sec))
+            if abs(eff) >= 0.03:
+                alive.append(w)
+                if eff > 0:
+                    pos_active.append((w, eff))
+                else:
+                    neg_active.append((w, -eff))
+        self._waves = alive
+
+        n_cells = float(self.ROWS * self.COLS)
+        grid = np.ones((self.ROWS, self.COLS), dtype=np.float32)
+
+        alpha = 0.0
+        if pos_active:
+            total_w = sum(eff for _, eff in pos_active)
+            alpha = min(self.MAX_ALPHA, total_w)
+            mix = np.zeros((self.ROWS, self.COLS), dtype=np.float32)
+            for w, eff in pos_active:
+                dx = self._gx - w.x
+                dy = self._gy - w.y
+                # Smooth 2D Gaussian PDF normalized over grid so tight radius concentrates sensitivity
+                g = np.exp(-0.5 * (dx * dx + dy * dy) / (w.radius * w.radius)).astype(np.float32)
+                g_sum = float(g.sum())
+                if g_sum > 1e-6:
+                    mix += (eff / max(1e-6, total_w)) * (g / g_sum)
+            m_sum = float(mix.sum())
+            if m_sum > 1e-6:
+                prob = (1.0 - alpha) * (1.0 / n_cells) + alpha * (mix / m_sum)
+                grid = (prob * n_cells).astype(np.float32)
+
+        for w, eff in neg_active:
+            dx = self._gx - w.x
+            dy = self._gy - w.y
+            g = np.exp(-0.5 * (dx * dx + dy * dy) / (w.radius * w.radius)).astype(np.float32)
+            grid *= np.clip(1.0 - min(0.92, eff) * g, 0.08, 1.0)
+
+        return grid, float(alpha), self.describe(now=t)
+
+    def focus_bounding_box(self, now: float | None = None) -> list[int] | None:
+        t = time.monotonic() if now is None else float(now)
+        xs1, ys1, xs2, ys2 = [], [], [], []
+        for w in self._waves:
+            eff = w.weight * (0.5 ** (max(0.0, t - w.created_ts) / w.half_life_sec))
+            if eff >= 0.05:
+                span = min(450.0, w.radius * 2.0)
+                xs1.append(max(0, int(w.x - span)))
+                ys1.append(max(0, int(w.y - span)))
+                xs2.append(min(1000, int(w.x + span)))
+                ys2.append(min(1000, int(w.y + span)))
+        if not xs1:
+            return None
+        return [min(xs1), min(ys1), max(xs2), max(ys2)]
+
+    def describe(self, now: float | None = None) -> list[dict[str, Any]]:
+        t = time.monotonic() if now is None else float(now)
+        out: list[dict[str, Any]] = []
+        for w in self._waves:
+            eff = w.weight * (0.5 ** (max(0.0, t - w.created_ts) / w.half_life_sec))
+            if abs(eff) >= 0.03:
+                out.append({
+                    "x": int(round(w.x)),
+                    "y": int(round(w.y)),
+                    "radius": int(round(w.radius)),
+                    "weight": round(eff, 3),
+                    "half_life_sec": round(w.half_life_sec, 1),
+                    "label": w.label,
+                })
+        return out
 
 
 class _GUID(ctypes.Structure):
@@ -156,7 +306,7 @@ class SurpriseDetector:
         if len(self._history) > self.HISTORY_MAX:
             self._history.pop(0)
 
-    def observe(self, gray_90x160: np.ndarray) -> dict[str, Any]:
+    def observe(self, gray_90x160: np.ndarray, attn_grid: np.ndarray | None = None) -> dict[str, Any]:
         g = gray_90x160.astype(np.float32)
         feat = self._feature(g)
         self._last_feat = feat
@@ -166,7 +316,22 @@ class SurpriseDetector:
             self._low = g.copy()
             self._high = g.copy()
             self._history = [feat.copy()]
-            return {"surprising": False, "moved": False, "scene_cut": False, "score": 0.0, "bbox": None, "dynamic_cells": 0}
+            return {
+                "surprising": False,
+                "moved": False,
+                "scene_cut": False,
+                "score": 0.0,
+                "bbox": None,
+                "dynamic_cells": 0,
+                "raw_max_excess": 0.0,
+                "raw_mean_excess": 0.0,
+                "raw_mean_pct": 0.0,
+                "attn_weighted_surprise": 0.0,
+                "focus_peak_excess": 0.0,
+                "edge_delta": 0.0,
+                "hist_known": 0.0,
+                "excess_grid": np.zeros((self.ROWS, self.COLS), dtype=np.float32),
+            }
 
         # Freefall-style [low, high] excursion catches slow fades & small typing edits
         exc = np.maximum(g - self._low, self._high - g)
@@ -174,6 +339,11 @@ class SurpriseDetector:
         combined = np.maximum(frame_diff, exc * 0.85)
         self._low = np.minimum(self._low, g)
         self._high = np.maximum(self._high, g)
+
+        # Edge-gradient change catches crisp small text transitions even if mean luminance barely shifts
+        prev_gx = np.abs(self._prev[:, 1:] - self._prev[:, :-1])
+        curr_gx = np.abs(g[:, 1:] - g[:, :-1])
+        edge_delta = float(np.abs(curr_gx - prev_gx).mean())
 
         blocks = combined.reshape(self.ROWS, 10, self.COLS, 10)
         cell_pct = (blocks > 18.0).mean(axis=(1, 3)) * 100.0
@@ -191,13 +361,22 @@ class SurpriseDetector:
             self._high = g.copy()
             self._remember(feat)
             self._prev = g
+            sc = round(changed_ratio * 100.0, 1)
             return {
                 "surprising": True,
                 "moved": True,
                 "scene_cut": True,
-                "score": round(changed_ratio * 100.0, 1),
+                "score": sc,
                 "bbox": [0, 0, 1000, 1000],
                 "dynamic_cells": 0,
+                "raw_max_excess": sc,
+                "raw_mean_excess": sc,
+                "raw_mean_pct": sc,
+                "attn_weighted_surprise": sc,
+                "focus_peak_excess": sc,
+                "edge_delta": round(edge_delta, 3),
+                "hist_known": 0.0,
+                "excess_grid": cell_pct.astype(np.float32),
             }
 
         cell_mask, feat_mask = self._masks()
@@ -211,19 +390,28 @@ class SurpriseDetector:
 
         baseline = self._ema_diff + 2.0 * self._ema_dev
         excess = np.maximum(0.0, cell_pct - baseline)
+        w_grid = attn_grid if (attn_grid is not None and attn_grid.shape == (self.ROWS, self.COLS)) else np.ones((self.ROWS, self.COLS), dtype=np.float32)
+        weighted_excess = excess * w_grid
+        weighted_pct = cell_pct * w_grid
         cell_floor = max(10.0, min(55.0, self.threshold * 3.5))
 
         if cell_mask.any():
-            max_excess = float(excess[cell_mask].max())
-            max_cell = float(cell_pct[cell_mask].max())
-            mean_pct = float(cell_pct[cell_mask].mean())
-            mean_excess = float(excess[cell_mask].mean())
+            raw_max_excess = float(excess[cell_mask].max())
+            raw_mean_excess = float(excess[cell_mask].mean())
+            raw_mean_pct = float(cell_pct[cell_mask].mean())
+            max_w_excess = float(weighted_excess[cell_mask].max())
+            max_w_cell = float(weighted_pct[cell_mask].max())
+            mean_w_pct = float(weighted_pct[cell_mask].mean())
+            mean_w_excess = float(weighted_excess[cell_mask].mean())
+            hi_attn = (w_grid >= 1.35) & cell_mask
+            focus_peak_excess = float(weighted_excess[hi_attn].max()) if hi_attn.any() else raw_max_excess
         else:
-            max_excess = max_cell = mean_pct = mean_excess = 0.0
+            raw_max_excess = raw_mean_excess = raw_mean_pct = 0.0
+            max_w_excess = max_w_cell = mean_w_pct = mean_w_excess = focus_peak_excess = 0.0
 
-        # Compute changed bbox (0..1000) from active surprising cells
+        # Compute changed bbox (0..1000) from active weighted surprising cells
         bbox = None
-        hot = (excess >= max(8.0, cell_floor * 0.65)) & cell_mask
+        hot = (weighted_excess >= max(8.0, cell_floor * 0.65)) & cell_mask
         if hot.any():
             ys, xs = np.where(hot)
             bbox = [
@@ -234,12 +422,14 @@ class SurpriseDetector:
             ]
 
         raw_surprise = (
-            (max_excess >= cell_floor and max_cell >= cell_floor)
-            or (mean_pct >= self.threshold and mean_excess >= self.threshold * 0.55)
+            (max_w_excess >= cell_floor and max_w_cell >= cell_floor)
+            or (mean_w_pct >= self.threshold and mean_w_excess >= self.threshold * 0.55)
         )
-        surprising = (not known) and raw_surprise
-        moved = (not known) and (
-            raw_surprise or mean_pct >= max(1.0, self.threshold * 0.35) or max_cell >= max(7.0, cell_floor * 0.45)
+        # Inside strong Gaussian focus (>1.6x weight), bypass full-screen history-bank suppression so small local changes fire!
+        focus_override = bool((w_grid >= 1.6).any() and focus_peak_excess >= cell_floor)
+        surprising = ((not known) or focus_override) and raw_surprise
+        moved = ((not known) or focus_override) and (
+            raw_surprise or mean_w_pct >= max(1.0, self.threshold * 0.35) or max_w_cell >= max(7.0, cell_floor * 0.45)
         )
 
         # Reset [low, high] on cells that crossed threshold so they don't stay latched forever
@@ -256,13 +446,22 @@ class SurpriseDetector:
         self._prev = g
 
         dyn_cells = int(np.sum((self._ema_diff + self._ema_dev) >= 10.0))
+        attn_score = round(max(max_w_excess, mean_w_pct), 1)
         return {
             "surprising": surprising,
             "moved": moved,
             "scene_cut": False,
-            "score": round(max(max_excess, mean_pct), 1),
+            "score": attn_score,
             "bbox": bbox,
             "dynamic_cells": dyn_cells,
+            "raw_max_excess": round(raw_max_excess, 2),
+            "raw_mean_excess": round(raw_mean_excess, 2),
+            "raw_mean_pct": round(raw_mean_pct, 2),
+            "attn_weighted_surprise": attn_score,
+            "focus_peak_excess": round(focus_peak_excess, 2),
+            "edge_delta": round(edge_delta, 3),
+            "hist_known": 1.0 if known else 0.0,
+            "excess_grid": excess.astype(np.float32),
         }
 
 
@@ -279,12 +478,14 @@ class DeltaEvent:
 
 @dataclass
 class DeltaBundle:
-    trigger_reason: str  # auto_advance | wait_matched | proactive_probe | manual_context
+    trigger_reason: str  # auto_advance | wait_matched | wait_timeout | proactive_probe | manual_context
     events: list[DeltaEvent] = field(default_factory=list)
     timeline_text: str = ""
     storyboard_b64: str = ""
     window_title: str = ""
     hwnd: int = 0
+    event_id: str = ""
+    extra_note: str = ""
 
 
 def pack_storyboard_2x2(events: list[DeltaEvent], now_ts: float) -> str:
@@ -326,12 +527,17 @@ class AVRingWatcher:
     Runs continuously without ever blocking on the Reactor LLM loop.
     """
 
-    def __init__(self, cfg: dict[str, Any] | None = None):
+    def __init__(self, cfg: dict[str, Any] | None = None, *, telemetry: Any = None, ocr: WinOcrClient | None = None):
         self.stop_evt = threading.Event()
         self.video_ring: collections.deque[tuple[float, bytes]] = collections.deque(maxlen=60)
         self.delta_buffer: collections.deque[DeltaEvent] = collections.deque(maxlen=24)
 
+        self.attention = GaussianAttentionField()
         self.detector = SurpriseDetector(threshold=5.0)
+        self.ocr = ocr if ocr is not None else WinOcrClient()
+        self.telemetry = telemetry
+        self._episode_id_fn: Callable[[], str] = lambda: ""
+
         self.buffer_ttl_sec = 18.0
         self.settle_sec = 0.65
         self.self_action_mute_sec = 1.2
@@ -354,6 +560,7 @@ class AVRingWatcher:
         self._self_mute_until = 0.0
         self._reactor_busy = False
         self._summon_open = False
+        self._prev_gray90: np.ndarray | None = None
 
         # Guiding watch & sentinel wait state
         self.watch_armed = False
@@ -362,6 +569,7 @@ class AVRingWatcher:
         # Telemetry
         self.dropped_count = 0
         self.fired_count = 0
+        self.last_gate_prob = 0.0
 
         # Callback: receives `DeltaBundle` on FIRE
         self.on_gate_fire: Callable[[DeltaBundle], None] | None = None
@@ -370,6 +578,9 @@ class AVRingWatcher:
         self._lock = threading.Lock()
         if cfg:
             self.apply_config(cfg)
+
+    def set_episode_provider(self, fn: Callable[[], str]) -> None:
+        self._episode_id_fn = fn
 
     def apply_config(self, cfg: dict[str, Any]) -> None:
         p = cfg.get("perception") or {}
@@ -391,6 +602,7 @@ class AVRingWatcher:
 
     def stop(self) -> None:
         self.stop_evt.set()
+        self.ocr.close()
 
     def notify_human_action(self) -> None:
         now = time.monotonic()
@@ -423,18 +635,127 @@ class AVRingWatcher:
         with self._lock:
             self.watch_armed = False
 
-    def set_wait_sentinel(self, *, mode: str = "change", window_contains: str = "", timeout_sec: float = 30.0) -> dict[str, Any]:
+    def set_focus_waves(self, foci: list[dict[str, Any]], *, clear: bool = True) -> dict[str, Any]:
+        with self._lock:
+            active = self.attention.set_foci(foci, clear=clear)
+            grid, alpha, _ = self.attention.compute()
+            return {
+                "ok": True,
+                "active_foci": active,
+                "focus_energy": round(alpha, 3),
+                "peak_gain": round(float(grid.max()), 2),
+                "peripheral_floor": round(float(grid.min()), 2),
+            }
+
+    def get_focus_status(self) -> dict[str, Any]:
+        with self._lock:
+            grid, alpha, active = self.attention.compute()
+            return {
+                "active_foci": active,
+                "focus_energy": round(alpha, 3),
+                "peak_gain": round(float(grid.max()), 2),
+            }
+
+    def find_text_now(self, query: str = "", region: list[int] | None = None, bgr: np.ndarray | None = None) -> dict[str, Any]:
+        frame = bgr if bgr is not None else (grab_screen_bgr() if hasattr(ctypes, "windll") else None)
+        if frame is None:
+            return {"ok": False, "error": "No desktop frame available"}
+        items = self.ocr.recognize_bgr(frame, region_norm=region)
+        matches = match_ocr_text(items, query) if query.strip() else items
+        return {
+            "ok": True,
+            "query": query,
+            "lang": self.ocr.lang,
+            "total_lines": len(items),
+            "matches": matches[:25],
+        }
+
+    @staticmethod
+    def _crop_gray90(gray90: np.ndarray, region_norm: list[int] | None) -> np.ndarray:
+        if not region_norm or len(region_norm) != 4:
+            return gray90
+        h, w = gray90.shape[:2]
+        x1, y1, x2, y2 = [max(0.0, min(1000.0, float(v))) for v in region_norm]
+        c1 = max(0, min(w - 1, int(min(x1, x2) * w / 1000.0)))
+        r1 = max(0, min(h - 1, int(min(y1, y2) * h / 1000.0)))
+        c2 = max(c1 + 1, min(w, int(math.ceil(max(x1, x2) * w / 1000.0))))
+        r2 = max(r1 + 1, min(h, int(math.ceil(max(y1, y2) * h / 1000.0))))
+        return gray90[r1:r2, c1:c2]
+
+    @staticmethod
+    def _roi_changed_for_ocr(prev_roi: np.ndarray | None, cur_roi: np.ndarray) -> bool:
+        if prev_roi is None or prev_roi.shape != cur_roi.shape:
+            return True
+        diff = np.abs(cur_roi.astype(np.float32) - prev_roi.astype(np.float32))
+        return float((diff > 14.0).mean()) >= 0.008 or float(diff.mean()) >= 1.8
+
+    def set_wait_sentinel(
+        self,
+        *,
+        mode: str = "change",
+        window_contains: str = "",
+        text: str = "",
+        gone: bool = False,
+        region: list[int] | None = None,
+        timeout_sec: float = 30.0,
+        cur_bgr: np.ndarray | None = None,
+    ) -> dict[str, Any]:
         now = time.monotonic()
+        target_text = (text or "").strip()
+        eff_mode = "text" if target_text else (mode if mode in ("change", "settle", "window", "text") else "change")
+
+        # Default OCR region to active Gaussian focus union if caller did not specify a box
+        eff_region = list(region[:4]) if (region and len(region) == 4) else None
+        if eff_region is None and eff_mode == "text":
+            with self._lock:
+                eff_region = self.attention.focus_bounding_box(now)
+
+        # Yuzu-style 0-tick synchronous precheck for text conditions!
+        if eff_mode == "text" and target_text:
+            frame = cur_bgr if cur_bgr is not None else (grab_screen_bgr() if hasattr(ctypes, "windll") else None)
+            if frame is not None and self.ocr.available:
+                items = self.ocr.recognize_bgr(frame, region_norm=eff_region)
+                matches = match_ocr_text(items, target_text)
+                satisfied = (not matches) if gone else bool(matches)
+                if satisfied:
+                    msg = f"画面里已经没有「{target_text}」" if gone else f"画面里已经出现「{target_text}」"
+                    return {
+                        "ok": True,
+                        "immediate": True,
+                        "reason": msg,
+                        "region": eff_region,
+                        "matches": [] if gone else matches[:8],
+                    }
+
         spec = {
-            "mode": mode if mode in ("change", "settle", "window") else "change",
+            "mode": eff_mode,
             "window_contains": window_contains.strip(),
+            "text": target_text,
+            "gone": bool(gone),
+            "region": eff_region,
             "started": now,
             "deadline": now + max(3.0, min(float(timeout_sec), 180.0)),
+            "ocr_checked": False,
+            "last_ocr_ts": 0.0,
+            "last_ocr_roi": None,
+            "gone_streak": 0,
+            "gone_first_ts": 0.0,
         }
         with self._lock:
             self.wait_spec = spec
             self.delta_buffer.clear()
-        return {"ok": True, "wait": {"mode": spec["mode"], "window_contains": spec["window_contains"], "timeout_sec": timeout_sec}}
+        return {
+            "ok": True,
+            "immediate": False,
+            "wait": {
+                "mode": spec["mode"],
+                "window_contains": spec["window_contains"],
+                "text": spec["text"],
+                "gone": spec["gone"],
+                "region": spec["region"],
+                "timeout_sec": timeout_sec,
+            },
+        }
 
     def cancel_wait_sentinel(self) -> bool:
         with self._lock:
@@ -467,8 +788,20 @@ class AVRingWatcher:
             return None
         return self._build_bundle(trigger_reason, evs, now, hwnd, title)
 
-    def _build_bundle(self, reason: str, evs: list[DeltaEvent], now: float, hwnd: int, title: str) -> DeltaBundle:
+    def _build_bundle(
+        self,
+        reason: str,
+        evs: list[DeltaEvent],
+        now: float,
+        hwnd: int,
+        title: str,
+        *,
+        event_id: str = "",
+        extra_note: str = "",
+    ) -> DeltaBundle:
         lines: list[str] = []
+        if extra_note:
+            lines.append(f"- [sentinel] {extra_note}")
         for e in evs[-8:]:
             dt = max(0.0, now - e.ts)
             b_s = f" area={e.bbox}" if e.bbox else ""
@@ -481,15 +814,49 @@ class AVRingWatcher:
             storyboard_b64=sb,
             window_title=title,
             hwnd=hwnd,
+            event_id=event_id,
+            extra_note=extra_note,
         )
+
+    def _build_feature_vec_locked(self, obs: dict[str, Any], win_changed: bool, focus_alpha: float, now: float) -> list[float]:
+        aud_active = 1.0 if (now - self.audio_active_ts < 2.5) else 0.0
+        dt_human = min(1.0, max(0.0, (now - self._human_acted_ts) / 15.0)) if self._human_acted_ts > 0 else 1.0
+        buf_n = min(1.0, len(self.delta_buffer) / 8.0)
+        buf_span = min(1.0, max(0.0, (now - self.delta_buffer[0].ts) / 15.0)) if self.delta_buffer else 0.0
+        return [
+            float(obs.get("attn_weighted_surprise") or 0.0) / 100.0,
+            float(obs.get("raw_max_excess") or 0.0) / 100.0,
+            float(obs.get("raw_mean_excess") or 0.0) / 100.0,
+            float(obs.get("raw_mean_pct") or 0.0) / 100.0,
+            float(obs.get("edge_delta") or 0.0) / 25.0,
+            1.0 if obs.get("scene_cut") else 0.0,
+            1.0 if win_changed else 0.0,
+            float(self.dynamic_cells) / 144.0,
+            float(focus_alpha),
+            float(obs.get("focus_peak_excess") or 0.0) / 100.0,
+            min(1.0, float(self.audio_rms_recent) * 10.0),
+            aud_active,
+            dt_human,
+            buf_n,
+            buf_span,
+            float(obs.get("hist_known") or 0.0),
+        ]
 
     def snapshot_summary(self) -> str:
         with self._lock:
             aud = "playing" if (time.monotonic() - self.audio_active_ts < 2.5) else "silent"
-            w_s = f", wait={self.wait_spec['mode']}" if self.wait_spec else ""
+            _, alpha, active_foci = self.attention.compute()
+            f_s = f", foci={len(active_foci)}(E={alpha:.2f})" if active_foci else ""
+            w_s = ""
+            if self.wait_spec:
+                ws = self.wait_spec
+                if ws["mode"] == "text":
+                    w_s = f", wait={'gone:' if ws['gone'] else 'text:'}{ws['text']}"
+                else:
+                    w_s = f", wait={ws['mode']}"
             return (
                 f"buf={len(self.delta_buffer)}ev, dyn_cells={self.dynamic_cells}/144, "
-                f"fired={self.fired_count}/drop={self.dropped_count}, audio={aud}({self.audio_rms_recent:.3f}){w_s}"
+                f"fired={self.fired_count}/drop={self.dropped_count}, audio={aud}({self.audio_rms_recent:.3f}){f_s}{w_s}"
             )
 
     def get_recent_keyframes(self, seconds: int = 8) -> list[dict[str, str]]:
@@ -530,9 +897,15 @@ class AVRingWatcher:
                 cur_title = win32gui.GetWindowText(cur_hwnd) if cur_hwnd else ""
 
                 fire_bundle: DeltaBundle | None = None
+                ocr_job: dict[str, Any] | None = None
+                log_args: dict[str, Any] | None = None
+
                 with self._lock:
                     self.video_ring.append((t0, enc.tobytes()))
-                    obs = self.detector.observe(gray90)
+                    attn_grid, focus_alpha, active_foci = self.attention.compute(t0)
+                    prev_gray = self._prev_gray90
+                    obs = self.detector.observe(gray90, attn_grid=attn_grid)
+                    self._prev_gray90 = gray90
                     self.dynamic_cells = int(obs.get("dynamic_cells") or 0)
 
                     # Expire old un-fired deltas cleanly (DROP)
@@ -568,6 +941,8 @@ class AVRingWatcher:
                         elif obs["moved"]:
                             self._last_change_ts = t0
 
+                    feat_vec = self._build_feature_vec_locked(obs, win_changed, focus_alpha, t0)
+
                     # 2. Gate arbiter (DROP / HOLD / FIRE) — never fires while Reactor or Summon is active
                     if not self._reactor_busy and not self._summon_open:
                         settled = (self._last_change_ts > 0.0) and ((t0 - self._last_change_ts) >= self.settle_sec)
@@ -581,13 +956,47 @@ class AVRingWatcher:
                                 self.delta_buffer.clear()
                                 self.wait_spec = None
                                 self.fired_count += 1
-                                fire_bundle = self._build_bundle("wait_timeout", evs, t0, cur_hwnd, cur_title)
+                                fire_bundle = self._build_bundle(
+                                    "wait_timeout", evs, t0, cur_hwnd, cur_title,
+                                    extra_note=f"等待超时 ({ws['mode']}: {ws.get('text') or ws.get('window_contains') or ''})",
+                                )
+                            elif ws["mode"] == "text" and ws.get("text"):
+                                cur_roi = self._crop_gray90(gray90, ws.get("region"))
+                                need_ocr = (
+                                    (not ws["ocr_checked"])
+                                    or self._roi_changed_for_ocr(ws["last_ocr_roi"], cur_roi)
+                                    or ((t0 - ws["last_ocr_ts"]) >= 2.2)
+                                )
+                                if need_ocr:
+                                    ocr_job = {
+                                        "text": ws["text"],
+                                        "gone": ws["gone"],
+                                        "region": ws.get("region"),
+                                        "roi_gray": cur_roi.copy(),
+                                        "feat_vec": feat_vec,
+                                        "foci": active_foci,
+                                        "attn_grid": attn_grid,
+                                        "obs": obs,
+                                        "prev_gray": prev_gray,
+                                    }
+                                elif ws["gone"] and ws["gone_streak"] == 1 and (t0 - ws["gone_first_ts"]) >= 0.75:
+                                    evs = list(self.delta_buffer)
+                                    self.delta_buffer.clear()
+                                    self.wait_spec = None
+                                    self.fired_count += 1
+                                    fire_bundle = self._build_bundle(
+                                        "wait_matched", evs, t0, cur_hwnd, cur_title,
+                                        extra_note=f"文字「{ws['text']}」已确认消失（双帧防抖）",
+                                    )
                             elif ws["mode"] == "window" and ws["window_contains"].lower() in cur_title.lower():
                                 evs = list(self.delta_buffer)
                                 self.delta_buffer.clear()
                                 self.wait_spec = None
                                 self.fired_count += 1
-                                fire_bundle = self._build_bundle("wait_matched", evs, t0, cur_hwnd, cur_title)
+                                fire_bundle = self._build_bundle(
+                                    "wait_matched", evs, t0, cur_hwnd, cur_title,
+                                    extra_note=f"前台窗口命中关键字「{ws['window_contains']}」",
+                                )
                             elif ws["mode"] == "change" and has_buf and settled:
                                 evs = list(self.delta_buffer)
                                 self.delta_buffer.clear()
@@ -621,6 +1030,99 @@ class AVRingWatcher:
                                 self.delta_buffer.clear()
                                 self.fired_count += 1
                                 fire_bundle = self._build_bundle("proactive_probe", evs, t0, cur_hwnd, cur_title)
+
+                    if fire_bundle is not None:
+                        log_args = {
+                            "decision": "WAIT_MATCHED" if fire_bundle.trigger_reason == "wait_matched" else "FIRE",
+                            "reason": fire_bundle.trigger_reason,
+                            "features": feat_vec,
+                            "foci": active_foci,
+                            "obs": obs,
+                            "prev_gray": prev_gray,
+                            "attn_grid": attn_grid,
+                        }
+                    elif (obs["surprising"] or obs["moved"] or win_changed) and not in_self_mute:
+                        log_args = {
+                            "decision": "HOLD" if len(self.delta_buffer) > 0 else "DROP",
+                            "reason": "collector_sample",
+                            "features": feat_vec,
+                            "foci": active_foci,
+                            "obs": obs,
+                            "prev_gray": prev_gray,
+                            "attn_grid": attn_grid,
+                        }
+
+                # Execute offline WinRT OCR outside the lock so collector latency stays smooth
+                if ocr_job is not None and fire_bundle is None and self.ocr.available:
+                    items = self.ocr.recognize_bgr(bgr, region_norm=ocr_job["region"])
+                    matches = match_ocr_text(items, ocr_job["text"])
+                    now_ocr = time.monotonic()
+                    with self._lock:
+                        ws = self.wait_spec
+                        if ws is not None and ws.get("mode") == "text" and ws.get("text") == ocr_job["text"]:
+                            ws["ocr_checked"] = True
+                            ws["last_ocr_ts"] = now_ocr
+                            ws["last_ocr_roi"] = ocr_job["roi_gray"]
+                            if not ws["gone"]:
+                                if matches:
+                                    evs = list(self.delta_buffer)
+                                    self.delta_buffer.clear()
+                                    self.wait_spec = None
+                                    self.fired_count += 1
+                                    top_m = matches[0]
+                                    note = f"画面出现「{ws['text']}」(匹配「{top_m['text']}」 box={top_m['box']} center={top_m['center']})"
+                                    fire_bundle = self._build_bundle("wait_matched", evs, now_ocr, cur_hwnd, cur_title, extra_note=note)
+                                    log_args = {
+                                        "decision": "WAIT_MATCHED",
+                                        "reason": "wait_text_appear",
+                                        "features": ocr_job["feat_vec"],
+                                        "foci": ocr_job["foci"],
+                                        "obs": ocr_job["obs"],
+                                        "prev_gray": ocr_job["prev_gray"],
+                                        "attn_grid": ocr_job["attn_grid"],
+                                    }
+                            else:
+                                if not matches:
+                                    if ws["gone_streak"] == 0:
+                                        ws["gone_streak"] = 1
+                                        ws["gone_first_ts"] = now_ocr
+                                    elif (now_ocr - ws["gone_first_ts"]) >= 0.70:
+                                        evs = list(self.delta_buffer)
+                                        self.delta_buffer.clear()
+                                        self.wait_spec = None
+                                        self.fired_count += 1
+                                        note = f"文字「{ws['text']}」已确认消失（双帧防抖）"
+                                        fire_bundle = self._build_bundle("wait_matched", evs, now_ocr, cur_hwnd, cur_title, extra_note=note)
+                                        log_args = {
+                                            "decision": "WAIT_MATCHED",
+                                            "reason": "wait_text_gone",
+                                            "features": ocr_job["feat_vec"],
+                                            "foci": ocr_job["foci"],
+                                            "obs": ocr_job["obs"],
+                                            "prev_gray": ocr_job["prev_gray"],
+                                            "attn_grid": ocr_job["attn_grid"],
+                                        }
+                                else:
+                                    ws["gone_streak"] = 0
+                                    ws["gone_first_ts"] = 0.0
+
+                # Record multi-timescale telemetry & gate net score outside the lock
+                if self.telemetry is not None and log_args is not None:
+                    ev_id = self.telemetry.log_perception(
+                        decision=log_args["decision"],
+                        reason=log_args["reason"],
+                        episode_id=self._episode_id_fn(),
+                        window_title=cur_title,
+                        features=log_args["features"],
+                        foci=log_args["foci"],
+                        changed_bbox=log_args["obs"].get("bbox"),
+                        prev_gray_90x160=log_args["prev_gray"],
+                        curr_gray_90x160=gray90,
+                        attn_map=log_args["attn_grid"],
+                        excess_grid=log_args["obs"].get("excess_grid"),
+                    )
+                    if fire_bundle is not None and ev_id:
+                        fire_bundle.event_id = ev_id
 
                 if fire_bundle is not None:
                     if self.on_gate_fire is not None:

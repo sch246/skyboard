@@ -25,6 +25,14 @@ buffer_ttl_sec = 18.0               # un-fired deltas expire cleanly (DROP)
 settle_ms = 650                     # wait after consecutive ops before draining & firing bundle
 self_action_mute_ms = 1200          # ignore self-caused screen diffs right after Skyboard clicks/types
 
+[telemetry]
+enabled = true                      # multi-timescale perception & implicit feedback logs
+save_lowres_keyframes = true        # compact 90x160 grayscale delta pairs (~3KB each)
+redact_sensitive_windows = false    # set true to skip saving keyframes on password/payment windows
+max_keyframe_mb = 200               # ring disk quota for low-res keyframes
+drop_sample_sec = 4.0               # minimum seconds between sampled DROP/HOLD feature logs
+fast_weight_half_life_sec = 180.0   # fast-adapter exponential decay half-life (slow MLP uses replay)
+
 [providers.deepseek]
 kind = "openai_compat"
 base_url = "https://api.deepseek.com/v1"

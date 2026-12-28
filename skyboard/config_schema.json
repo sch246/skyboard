@@ -3,7 +3,8 @@
   "groups": [
     { "id": "hotkey", "title": "快捷键", "description": "支持双击修饰键（右 Ctrl / 右 Shift / 右 Alt）与标准组合键，不与 uTools/DSH 冲突。" },
     { "id": "general", "title": "核心与上下文", "description": "默认模型、权限边界、64K KV-Cache 软上限与渐隐时长。" },
-    { "id": "perception", "title": "收集流与反应流感知", "description": "Collector + DeltaBuffer + Gate (DROP/HOLD/FIRE) 与可选 L1 影子语义探测。" },
+    { "id": "perception", "title": "收集流与反应流感知", "description": "Collector + 高斯波注意力场 + DeltaBuffer + Gate (DROP/HOLD/FIRE) 与可选 L1 影子语义探测。" },
+    { "id": "telemetry", "title": "多时间尺度日志与在线学习", "description": "记录脱敏特征帧、隐式用户反馈与快/慢双权门控网络，用于跨周演进与离线训练。" },
     { "id": "dsh_bridge", "title": "DSH 远程桥接", "description": "可选连接本机或远端 DeepSeek Harness session-bus 同步意图与摘要。" }
   ],
   "fields": [
@@ -203,6 +204,52 @@
       "min": 200,
       "max": 5000,
       "step": 100
+    },
+    {
+      "key": "telemetry.enabled",
+      "group": "telemetry",
+      "type": "bool",
+      "label": "启用多时间尺度感知与反馈日志",
+      "description": "记录特征决策流与隐式反馈（急停清屏=误报、漏报后手动召唤+画笔圈=正样本与空间注意力真值）。",
+      "default": true
+    },
+    {
+      "key": "telemetry.save_lowres_keyframes",
+      "group": "telemetry",
+      "type": "bool",
+      "label": "保存 90x160 低清关键帧张量",
+      "description": "仅存 90x160 灰度帧与注意力图（约 3KB/帧），供后续离线训练轻量时序视觉模型。",
+      "default": true
+    },
+    {
+      "key": "telemetry.redact_sensitive_windows",
+      "group": "telemetry",
+      "type": "bool",
+      "label": "敏感窗口自动脱敏",
+      "description": "默认关闭；开启后遇到含密码/支付等关键词的窗口时跳过关键帧保存并哈希窗口标题。",
+      "default": false
+    },
+    {
+      "key": "telemetry.max_keyframe_mb",
+      "group": "telemetry",
+      "type": "int",
+      "label": "关键帧环形磁盘上限 (MB)",
+      "description": "超出配额自动淘汰最早日期的压缩张量文件。",
+      "default": 200,
+      "min": 20,
+      "max": 2048,
+      "step": 20
+    },
+    {
+      "key": "telemetry.fast_weight_half_life_sec",
+      "group": "telemetry",
+      "type": "number",
+      "label": "快权重衰减半衰期 (s)",
+      "description": "快适应权重针对当前软件/视频快速学习，随该半衰期平滑回落；慢权重通过经验回放跨天保持。",
+      "default": 180.0,
+      "min": 30.0,
+      "max": 1800.0,
+      "step": 30.0
     },
     {
       "key": "dsh_bridge.enabled",

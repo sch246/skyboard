@@ -50,6 +50,7 @@ from skyboard.drivers.win_overlay import (
 )
 from skyboard.plugins import PluginHost, load_enabled_plugins
 from skyboard.state import consume_reboot_envelope, consume_recovery_notice, write_reboot_envelope
+from skyboard.telemetry import TelemetryLogger
 
 if hasattr(ctypes, "windll"):
     import win32gui
@@ -153,8 +154,31 @@ class _ToolRuntimeContext:
     def watch_mute(self, box: list[int] | None) -> dict[str, Any]:
         return self.ctrl.av.mute_region(box)
 
-    def wait_screen(self, *, mode: str = "change", window_contains: str = "", timeout_sec: float = 30.0) -> dict[str, Any]:
-        return self.ctrl.av.set_wait_sentinel(mode=mode, window_contains=window_contains, timeout_sec=timeout_sec)
+    def watch_focus(self, foci: list[dict[str, Any]], *, clear: bool = True) -> dict[str, Any]:
+        return self.ctrl.av.set_focus_waves(foci, clear=clear)
+
+    def find_text(self, query: str = "", region: list[int] | None = None) -> dict[str, Any]:
+        return self.ctrl.av.find_text_now(query=query, region=region, bgr=self.cur_bgr)
+
+    def wait_screen(
+        self,
+        *,
+        mode: str = "change",
+        window_contains: str = "",
+        text: str = "",
+        gone: bool = False,
+        region: list[int] | None = None,
+        timeout_sec: float = 30.0,
+    ) -> dict[str, Any]:
+        return self.ctrl.av.set_wait_sentinel(
+            mode=mode,
+            window_contains=window_contains,
+            text=text,
+            gone=gone,
+            region=region,
+            timeout_sec=timeout_sec,
+            cur_bgr=self.cur_bgr,
+        )
 
     def schedule_reboot_233(self, *, reason: str, resume: bool, pending_prompt: str = "") -> None:
         write_reboot_envelope(
@@ -193,9 +217,12 @@ class SkyboardController:
         self.prev_title = ""
         self._cfg_mtime = config_path.stat().st_mtime if config_path.exists() else 0.0
 
+        # Telemetry & Multi-Timescale Fast/Slow Gate Learner
+        self.telemetry = TelemetryLogger(root, self.cfg)
+
         # Drivers
         self.cua = CuaBridge(gen.get("cua_helper_path"))
-        self.av = AVRingWatcher(self.cfg)
+        self.av = AVRingWatcher(self.cfg, telemetry=self.telemetry)
         self.overlay = ColorKeyOverlay(
             summon_key=str(hk.get("summon") or "double_rctrl"),
             panic_key=str(hk.get("panic") or "double_rshift"),
@@ -211,6 +238,7 @@ class SkyboardController:
         self.host = PluginHost(root, self.cfg, self.tool_ctx)
         load_enabled_plugins(self.host)
         self.agent = SkyboardAgent(root, self.cfg, self.host)
+        self.av.set_episode_provider(lambda: self.agent.episode_id)
 
         # On-demand localhost Schema Config UI (`/ui`) — zero resident overhead
         self.config_ui = OnDemandConfigServer(
@@ -268,6 +296,7 @@ class SkyboardController:
             "cache_hit_pct": cache_pct,
             "collector": perc_s,
             "perception": perc_s,
+            "telemetry": self.telemetry.summary_stats(),
         }
 
     def _poll_config_file(self) -> None:
@@ -300,6 +329,7 @@ class SkyboardController:
         perc = new_cfg.get("perception") or {}
 
         self.auto_watch = bool(perc.get("auto_watch", gen.get("auto_watch", True)))
+        self.telemetry.apply_config(new_cfg)
         self.av.apply_config(new_cfg)
         self.overlay.apply_hotkey_config(
             summon_key=str(hk.get("summon") or "double_rctrl"),
@@ -449,6 +479,7 @@ class SkyboardController:
         self.overlay.set_summon_active(False)
         self.av.disarm_watch()
         self.av.cancel_wait_sentinel()
+        self.telemetry.record_panic_feedback()
         threading.Thread(target=self.cua.release_held_inputs, daemon=True).start()
 
     def on_busy_changed(self, gen: int, text: str) -> None:
@@ -484,9 +515,11 @@ class SkyboardController:
             return
         if low == "/status":
             st = self._runtime_stats()
+            tm = st.get("telemetry") or {}
+            gn = tm.get("gate_net") or {}
             self.overlay.show_transient_toast(
                 f"{st['provider']}({st['model']}) · tok {st['last_prompt_tokens']/1000:.1f}k/{st['soft_limit_tokens']/1000:.0f}k · 缓{st['cache_hit_pct']}% · 压缩{st['compactions']}次",
-                f"感知: {st['perception']} · 召唤:{self.overlay.summon_label} 清屏:{self.overlay.panic_label}",
+                f"感知: {st['perception']} | 日志:{tm.get('events',0)}ev/{tm.get('feedback',0)}fb 门控更新:{gn.get('n_updates',0)}",
             )
             return
         if low.startswith("/set"):
@@ -589,6 +622,9 @@ class SkyboardController:
         recent_bundle = self.av.drain_recent_bundle("manual_context", max_age_sec=10.0)
         delta_tl = recent_bundle.timeline_text if recent_bundle else ""
         sb_b64 = recent_bundle.storyboard_b64 if recent_bundle else ""
+        stroke_boxes = stroke_bounding_boxes(strokes)
+        # Implicit supervision: manual summon shortly after a DROP/HOLD -> FALSE_NEGATIVE + user sketch bbox as spatial attention GT!
+        self.telemetry.record_manual_summon_feedback(stroke_boxes=stroke_boxes, user_text=text)
 
         if not text and not strokes:
             self._start_turn("manual_next", "", bgr, cur_hwnd, cur_title, [], delta_timeline=delta_tl, storyboard_b64=sb_b64)
@@ -627,6 +663,7 @@ class SkyboardController:
             delta_timeline=bundle.timeline_text,
             storyboard_b64=bundle.storyboard_b64,
             silent_busy=(reason == "proactive_probe"),
+            source_event_id=bundle.event_id,
         )
 
     def _start_turn(
@@ -641,6 +678,7 @@ class SkyboardController:
         delta_timeline: str = "",
         storyboard_b64: str = "",
         silent_busy: bool = False,
+        source_event_id: str = "",
     ) -> None:
         self.req_gen += 1
         gen = self.req_gen
@@ -683,6 +721,8 @@ class SkyboardController:
                     on_status=None if silent_busy else (lambda s: self.sig.busy_changed.emit(gen, s)),
                     refresh_screen_cb=_refresh,
                 )
+                res["_source_event_id"] = source_event_id
+                res["_event_type"] = event_type
                 self.sig.step_done.emit(gen, res)
             except Exception as e:
                 if not silent_busy:
@@ -697,10 +737,14 @@ class SkyboardController:
     def on_step_done(self, gen: int, res: dict[str, Any]) -> None:
         if gen != self.req_gen:
             return
+        src_ev = str(res.get("_source_event_id") or "")
+        ev_type = str(res.get("_event_type") or "")
         if res.get("noop"):
+            self.telemetry.record_llm_outcome(src_ev, outcome="NOOP", reason=ev_type, latency_ms=int(res.get("latency_ms") or 0))
             print(f"[Probe] NOOP ({res.get('latency_ms', 0)}ms, 0 memory mutation)", flush=True)
             return
         ov: OverlayDirective = res["overlay"]
+        self.telemetry.record_llm_outcome(src_ev, outcome=ov.status, reason=ev_type, latency_ms=int(res.get("latency_ms") or 0))
         ms = int(res.get("latency_ms") or 0)
         usage = res.get("usage") or {}
         cache_tag = f"·缓{usage.get('cached',0)}" if usage.get("cached") else ""
@@ -741,6 +785,7 @@ class SkyboardController:
         self._cfg_timer.stop()
         self.config_ui.stop()
         self.av.stop()
+        self.telemetry.close()
         self.cua.close()
 
 

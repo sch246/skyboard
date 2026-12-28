@@ -38,6 +38,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "settle_ms": 650,
         "self_action_mute_ms": 1200,
     },
+    "telemetry": {
+        "enabled": True,
+        "save_lowres_keyframes": True,
+        "redact_sensitive_windows": False,
+        "max_keyframe_mb": 200,
+        "drop_sample_sec": 4.0,
+        "fast_weight_half_life_sec": 180.0,
+    },
     "providers": {
         "deepseek": {
             "kind": "openai_compat",
