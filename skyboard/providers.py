@@ -118,7 +118,7 @@ class OpenAICompatProvider(BaseProvider):
         for m in messages:
             role = m["role"]
             if role == "user":
-                imgs = m.get("images") or []
+                imgs = [im for im in (m.get("images") or []) if im.get("b64")]
                 if imgs and self.supports_vision:
                     parts: list[dict[str, Any]] = []
                     if m.get("text"):
@@ -157,7 +157,7 @@ class OpenAICompatProvider(BaseProvider):
                     "content": m.get("content") or "{}",
                 })
                 # Extra images returned by tools (e.g. zoom_crop / grab_av_recent) travel in a tiny follow-up user turn
-                extra_imgs = m.get("images") or []
+                extra_imgs = [im for im in (m.get("images") or []) if im.get("b64")]
                 if extra_imgs and self.supports_vision:
                     iparts: list[dict[str, Any]] = [{"type": "text", "text": "[工具附带放大/回放图]"}]
                     for im in extra_imgs:
@@ -282,6 +282,8 @@ class GeminiProvider(BaseProvider):
                     parts.append({"text": m["text"]})
                 if self.supports_vision:
                     for im in m.get("images") or []:
+                        if not im.get("b64"):
+                            continue
                         if im.get("label"):
                             parts.append({"text": f"[image: {im['label']}]"})
                         parts.append({"inline_data": {"mime_type": "image/jpeg", "data": im["b64"]}})

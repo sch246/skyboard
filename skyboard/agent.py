@@ -413,11 +413,14 @@ class SkyboardAgent:
                 time.sleep(0.50)
                 new_b64, new_win, new_rect, new_uia = refresh_screen_cb()
                 self._strip_older_images()
-                working_msgs.append({
+                post_msg: dict[str, Any] = {
                     "role": "user",
-                    "text": f"[操作后新画面] 前台窗口={new_win} rect={new_rect} UIA={len(new_uia)}项",
-                    "images": [{"label": "post_action_screen", "b64": new_b64}],
-                })
+                    "text": f"[操作后新画面] 前台窗口={new_win} rect={new_rect} UIA={len(new_uia)}项"
+                    + ("" if new_b64 else " (桌面当前无法截屏)"),
+                }
+                if new_b64:
+                    post_msg["images"] = [{"label": "post_action_screen", "b64": new_b64}]
+                working_msgs.append(post_msg)
 
             if on_status:
                 on_status(f"⏳ {self.provider_name} 整合结果 ({round_idx + 1})...")
