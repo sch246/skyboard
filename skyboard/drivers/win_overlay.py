@@ -21,15 +21,15 @@ import time
 
 from typing import Any, Callable
 
-from PyQt6.QtCore import QAbstractNativeEventFilter, QEvent, QPointF, QRectF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QBrush, QColor, QFont, QPainter, QPen
+from PyQt6.QtCore import QAbstractNativeEventFilter, QEvent, QPointF, QRect, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPen, QTextCursor
 from PyQt6.QtWidgets import (
     QApplication,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -480,14 +480,79 @@ class ColorKeyOverlay(QWidget):
         self._fade_deadline = time.monotonic() + self.default_fade_sec
         self.update()
 
+    def _compute_banner_layout(
+        self,
+    ) -> tuple[QRectF, QRectF, QRectF | None, QFont, QFont, int, int, int] | None:
+        """Compute dynamic word-wrapped top-center HUD banner geometry shared by paintEvent & banner_bottom_y."""
+        main_line = (self.busy_text or self.top_toast or "").strip()
+        if not main_line:
+            return None
+        sub_line = "" if self.busy_text else (self.detail_line or "").strip()
+
+        f1 = QFont("Microsoft YaHei UI", 10, QFont.Weight.Bold)
+        f2 = QFont("Microsoft YaHei UI", 9)
+        fm1 = QFontMetrics(f1)
+        fm2 = QFontMetrics(f2)
+
+        pad_x = 16
+        pad_y = 8
+        gap = 5
+        max_banner_w = max(360, min(self.width() - 80, 860))
+        max_text_w = max(240, max_banner_w - pad_x * 2)
+        max_banner_h = max(180, int(self.height() * 0.36))
+
+        def _measure(fm: QFontMetrics, text: str) -> tuple[QRect, int]:
+            base_flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap)
+            br = fm.boundingRect(QRect(0, 0, max_text_w, 2000), base_flags, text)
+            flags = base_flags
+            if br.width() > max_text_w:
+                flags = int(Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap | Qt.TextFlag.TextWrapAnywhere)
+                br = fm.boundingRect(QRect(0, 0, max_text_w, 2000), flags, text)
+            elif br.height() > fm.lineSpacing() * 2 + 4:
+                flags = int(Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap)
+                br = fm.boundingRect(QRect(0, 0, max_text_w, 2000), flags, text)
+            return br, flags
+
+        r1, flags1 = _measure(fm1, main_line)
+        h1 = max(fm1.lineSpacing(), r1.height() + 2)
+
+        r2 = QRect()
+        flags2 = 0
+        h2 = 0
+        if sub_line:
+            r2, flags2 = _measure(fm2, sub_line)
+            h2 = max(fm2.lineSpacing(), r2.height() + 2)
+
+        content_w = max(r1.width(), r2.width() if sub_line else 0)
+        tw = min(max_banner_w, max(160, content_w + pad_x * 2 + 12))
+
+        total_h = pad_y * 2 + h1 + ((gap + h2) if sub_line else 0)
+        if total_h > max_banner_h:
+            avail = max(48, max_banner_h - pad_y * 2 - (gap if sub_line else 0))
+            if sub_line:
+                h1 = min(h1, int(avail * 0.60))
+                h2 = max(fm2.lineSpacing(), avail - h1)
+            else:
+                h1 = avail
+            total_h = max_banner_h
+
+        th = max(34, total_h)
+        rx = (self.width() - tw) / 2.0
+        ry = 10.0
+        box_rect = QRectF(rx, ry, tw, th)
+        if sub_line:
+            main_rect = QRectF(rx + pad_x, ry + pad_y, tw - pad_x * 2, h1)
+            sub_rect: QRectF | None = QRectF(rx + pad_x, ry + pad_y + h1 + gap, tw - pad_x * 2, h2)
+        else:
+            main_rect = QRectF(rx + pad_x, ry + (th - h1) / 2.0, tw - pad_x * 2, h1)
+            sub_rect = None
+        bottom_y = int(math.ceil(ry + th)) + 6
+        return (box_rect, main_rect, sub_rect, f1, f2, flags1, flags2, bottom_y)
+
     def banner_bottom_y(self) -> int:
         """Return bottom pixel Y of the top-center HUD banner so CommandPalette docks right underneath."""
-        main_line = self.busy_text or self.top_toast
-        if not main_line:
-            return 14
-        sub_line = "" if self.busy_text else self.detail_line
-        th = 54 if sub_line else 34
-        return 10 + th + 6
+        layout = self._compute_banner_layout()
+        return layout[7] if layout is not None else 14
 
     def set_banner_text(self, top_toast: str, detail_line: str = "") -> None:
         """Update only the top-center banner text (used for seamless summon restore & reply-history live preview)."""
@@ -539,7 +604,7 @@ class ColorKeyOverlay(QWidget):
         if not (self._summon_active and self._panic_det.spec == "double_esc"):
             if self._panic_det.poll(now):
                 print(f"[Panic] {self._panic_det.spec} -> clear & auto-fade!", flush=True)
-                self.show_transient_toast("已清屏 ✓", f"{self.summon_label} 随时召唤", clear_annotations=True)
+                self.show_transient_toast("已清屏 ✓", "", clear_annotations=True)
                 self.panic_cleared.emit()
 
         # 4. Alt hold toggles temporary desktop passthrough while sketching
@@ -630,34 +695,24 @@ class ColorKeyOverlay(QWidget):
                 cy = pos.y() if it["pos"][1] < 860 else min(pos.y() - 70, self.height() - 140)
                 self._draw_callout(p, pos.x(), cy, lbl)
 
-        # 3. Top-center Win10-safe dual-line HUD banner — stays UNMOVED even while CommandPalette is open
+        # 3. Top-center Win10-safe auto-wrapping HUD banner — stays UNMOVED even while CommandPalette is open
         # so Double-RCtrl looks like an input bar sliding seamlessly right beneath Skyboard's reply!
-        main_line = self.busy_text or self.top_toast
-        sub_line = "" if self.busy_text else self.detail_line
-        if main_line:
-            f1 = QFont("Microsoft YaHei UI", 10, QFont.Weight.Bold)
-            f2 = QFont("Microsoft YaHei UI", 9)
-            p.setFont(f1)
-            w1 = p.fontMetrics().horizontalAdvance(main_line)
-            p.setFont(f2)
-            w2 = p.fontMetrics().horizontalAdvance(sub_line) if sub_line else 0
-            tw = min(self.width() - 60, max(w1, w2) + 40)
-            th = 54 if sub_line else 34
-            rx = (self.width() - tw) / 2.0
-            ry = 10.0
+        layout = self._compute_banner_layout()
+        if layout is not None:
+            box_rect, main_rect, sub_rect, f1, f2, flags1, flags2, _ = layout
+            main_line = (self.busy_text or self.top_toast or "").strip()
+            sub_line = "" if self.busy_text else (self.detail_line or "").strip()
             bd = QColor("#38BDF8") if self.busy_text else QColor("#22C55E")
             p.setPen(QPen(bd, 2))
             p.setBrush(QBrush(QColor(15, 23, 42)))
-            p.drawRect(QRectF(rx, ry, tw, th))
+            p.drawRect(box_rect)
             p.setFont(f1)
             p.setPen(QColor(248, 250, 252))
-            if sub_line:
-                p.drawText(QRectF(rx + 12, ry + 4, tw - 24, 24), Qt.AlignmentFlag.AlignCenter, main_line)
+            p.drawText(main_rect, flags1, main_line)
+            if sub_rect is not None and sub_line:
                 p.setFont(f2)
                 p.setPen(QColor(148, 163, 184))
-                p.drawText(QRectF(rx + 12, ry + 28, tw - 24, 22), Qt.AlignmentFlag.AlignCenter, sub_line)
-            else:
-                p.drawText(QRectF(rx + 12, ry, tw - 24, th), Qt.AlignmentFlag.AlignCenter, main_line)
+                p.drawText(sub_rect, flags2, sub_line)
         p.end()
 
     def _draw_tag(self, p: QPainter, x: float, y: float, text: str, bg: QColor):
@@ -690,7 +745,7 @@ class ColorKeyOverlay(QWidget):
 
 
 class CommandPalette(QWidget):
-    """Sleek cloaked summon bar docked right beneath the top HUD banner: slash completion + ↓ reply history + ↑ input recall."""
+    """Sleek cloaked summon bar docked right beneath the top HUD banner: auto-wrap input + slash completion + ↓ reply history + ↑ input recall."""
 
     submitted = pyqtSignal(str)
     cancelled = pyqtSignal()
@@ -699,7 +754,10 @@ class CommandPalette(QWidget):
     reply_previewed = pyqtSignal(str, str)   # (title, detail) while browsing ↓ reply history; ("","") restores latest
     reply_copied = pyqtSignal(str)           # full reply text copied on Enter in reply history
 
-    BASE_HEIGHT = 86
+    MIN_INPUT_HEIGHT = 36
+    MAX_INPUT_HEIGHT = 152
+    CHROME_HEIGHT = 46
+    BASE_HEIGHT = MIN_INPUT_HEIGHT + CHROME_HEIGHT
     ITEM_HEIGHT = 30
     MAX_VISIBLE_ITEMS = 8
 
@@ -732,14 +790,21 @@ class CommandPalette(QWidget):
 
         top_row = QHBoxLayout()
         top_row.setSpacing(8)
-        self.input = QLineEdit(self)
-        self.input.setPlaceholderText("输入回复、/ 命令补全、↓/Ctrl+R 展开对方回答历史、↑ 回填我的历史，或圈画屏幕")
+        self.input = QPlainTextEdit(self)
+        self.input.setPlaceholderText("输入回复（Shift+Enter 或 \\+Enter 换行）、/ 命令补全、↓ 回答历史、↑ 输入历史，或圈画")
         self.input.setFont(QFont("Microsoft YaHei UI", 11))
+        self.input.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.input.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.input.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.input.setTabChangesFocus(False)
+        self.input.document().setDocumentMargin(2)
+        self.input.setFixedHeight(self.MIN_INPUT_HEIGHT)
         self.input.setStyleSheet(
-            "QLineEdit { background: #1E293B; color: #F8FAFC; border: 1px solid #38BDF8; padding: 5px 10px; }"
+            "QPlainTextEdit { background: #1E293B; color: #F8FAFC; border: 1px solid #38BDF8; padding: 4px 8px; }"
         )
         self.input.installEventFilter(self)
         self.input.textChanged.connect(self._on_text_changed)
+        self.input.document().documentLayout().documentSizeChanged.connect(lambda _sz: self._sync_height())
         top_row.addWidget(self.input, 1)
 
         self.btn_mode = QPushButton("✏ 画笔中", self)
@@ -747,7 +812,7 @@ class CommandPalette(QWidget):
         self.btn_mode.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_mode.clicked.connect(self.toggle_sketch_mode)
         self._refresh_mode_btn()
-        top_row.addWidget(self.btn_mode)
+        top_row.addWidget(self.btn_mode, 0, Qt.AlignmentFlag.AlignTop)
 
         self.btn_clear = QPushButton("清空笔迹", self)
         self.btn_clear.setFont(QFont("Microsoft YaHei UI", 9))
@@ -756,7 +821,7 @@ class CommandPalette(QWidget):
             "QPushButton:hover { background: #475569; }"
         )
         self.btn_clear.clicked.connect(lambda: self.clear_strokes_clicked.emit())
-        top_row.addWidget(self.btn_clear)
+        top_row.addWidget(self.btn_clear, 0, Qt.AlignmentFlag.AlignTop)
         layout.addLayout(top_row)
 
         self.status_label = QLabel("", self)
@@ -789,11 +854,57 @@ class CommandPalette(QWidget):
     def set_reply_history_provider(self, fn: Callable[[str], list[dict[str, Any]]]) -> None:
         self._reply_history_fn = fn
 
+    def _get_input_text(self) -> str:
+        return self.input.toPlainText()
+
+    def _set_input_text(self, text: str) -> None:
+        self.input.setPlainText(text)
+        cur = self.input.textCursor()
+        cur.movePosition(QTextCursor.MoveOperation.End)
+        self.input.setTextCursor(cur)
+
+    def _calc_input_height(self) -> int:
+        doc = self.input.document()
+        visual_lines = 0
+        blk = doc.begin()
+        while blk.isValid():
+            lay = blk.layout()
+            lc = lay.lineCount() if lay is not None else 0
+            visual_lines += max(1, lc)
+            blk = blk.next()
+        if visual_lines <= 0:
+            visual_lines = max(1, doc.blockCount())
+        try:
+            doc_lines = int(math.ceil(doc.documentLayout().documentSize().height()))
+            if doc_lines > visual_lines:
+                visual_lines = doc_lines
+        except Exception:
+            pass
+        line_h = max(18, self.input.fontMetrics().lineSpacing())
+        desired = visual_lines * line_h + 14
+        return max(self.MIN_INPUT_HEIGHT, min(self.MAX_INPUT_HEIGHT, desired))
+
+    def _cursor_on_first_visual_line(self) -> bool:
+        c = self.input.textCursor()
+        before = c.position()
+        moved = c.movePosition(QTextCursor.MoveOperation.Up)
+        return (not moved) or (c.position() == before)
+
+    def _cursor_on_last_visual_line(self) -> bool:
+        c = self.input.textCursor()
+        before = c.position()
+        moved = c.movePosition(QTextCursor.MoveOperation.Down)
+        return (not moved) or (c.position() == before)
+
     def _sync_height(self) -> None:
-        h = self.BASE_HEIGHT
+        input_h = self._calc_input_height()
+        if self.input.height() != input_h:
+            self.input.setFixedHeight(input_h)
+        h = input_h + self.CHROME_HEIGHT
         if not self.comp_list.isHidden():
             h += self.comp_list.height() + 6
-        self.setFixedSize(760, h)
+        if self.height() != h or self.width() != 760:
+            self.setFixedSize(760, h)
 
     def _hide_completions(self) -> None:
         was_replies = self._list_mode == "replies"
@@ -838,17 +949,19 @@ class CommandPalette(QWidget):
         self.comp_list.setFont(QFont("Microsoft YaHei UI", 9))
         self.comp_list.clear()
         for idx, rec in enumerate(shown, 1):
-            reply = str(rec.get("reply") or "").replace("\n", " ")
-            detail = str(rec.get("detail") or "").replace("\n", " ")
-            user_q = str(rec.get("user") or "").replace("\n", " ")
+            reply_raw = str(rec.get("reply") or "")
+            detail_raw = str(rec.get("detail") or "")
+            user_raw = str(rec.get("user") or "")
+            reply_one = reply_raw.replace("\n", " ")
+            user_one = user_raw.replace("\n", " ")
             ts_short = str(rec.get("ts_short") or "")
-            r_prev = (reply[:40] + "…") if len(reply) > 41 else reply
-            q_tag = f"  ← {user_q[:16]}{'…' if len(user_q) > 16 else ''}" if user_q else ""
+            r_prev = (reply_one[:40] + "…") if len(reply_one) > 41 else reply_one
+            q_tag = f"  ← {user_one[:16]}{'…' if len(user_one) > 16 else ''}" if user_one else ""
             t_tag = f"  [{ts_short}]" if ts_short else ""
             li = QListWidgetItem(f"#{idx:<2} {r_prev}{q_tag}{t_tag}")
             li.setData(
                 Qt.ItemDataRole.UserRole,
-                {"reply": reply, "detail": detail, "user": user_q, "ts_short": ts_short, "mode": "replies"},
+                {"reply": reply_raw, "detail": detail_raw, "user": user_raw, "ts_short": ts_short, "mode": "replies"},
             )
             self.comp_list.addItem(li)
         self.comp_list.setCurrentRow(0)
@@ -868,7 +981,7 @@ class CommandPalette(QWidget):
             return False
         if direction > 0:  # Up -> older
             if self._hist_step_idx < 0:
-                self._hist_draft = self.input.text()
+                self._hist_draft = self._get_input_text()
                 recs = self._input_history_fn(self._hist_draft.strip()) or []
                 self._hist_step_items = [str(r.get("text") or "") for r in recs if str(r.get("text") or "").strip()]
                 if not self._hist_step_items:
@@ -886,16 +999,18 @@ class CommandPalette(QWidget):
             val = self._hist_draft if self._hist_step_idx < 0 else self._hist_step_items[self._hist_step_idx]
 
         self._suppress_complete = True
-        self.input.setText(val)
-        self.input.setCursorPosition(len(val))
+        self._set_input_text(val)
         self._suppress_complete = False
+        self._sync_height()
         return True
 
-    def _on_text_changed(self, text: str) -> None:
+    def _on_text_changed(self) -> None:
+        self._sync_height()
         if self._suppress_complete:
             return
+        text = self._get_input_text()
         self._hist_step_idx = -1
-        if text.startswith("/") and self._completer_fn is not None:
+        if text.startswith("/") and "\n" not in text and self._completer_fn is not None:
             try:
                 items = self._completer_fn(text) or []
             except Exception:
@@ -953,8 +1068,7 @@ class CommandPalette(QWidget):
             if orig_q:
                 self._hist_step_idx = -1
                 self._suppress_complete = True
-                self.input.setText(orig_q)
-                self.input.setCursorPosition(len(orig_q))
+                self._set_input_text(orig_q)
                 self._suppress_complete = False
                 self._hide_completions()
                 self.input.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
@@ -967,13 +1081,12 @@ class CommandPalette(QWidget):
         should_submit = bool(allow_submit and data.get("submit"))
         self._hist_step_idx = -1
         self._suppress_complete = True
-        self.input.setText(ins)
-        self.input.setCursorPosition(len(ins))
+        self._set_input_text(ins)
         self._suppress_complete = False
         if should_submit:
             self.trigger_submit()
         else:
-            self._on_text_changed(ins)
+            self._on_text_changed()
             self.input.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
         return True
 
@@ -990,6 +1103,18 @@ class CommandPalette(QWidget):
         if (now - self._last_popup_dismiss_ts) < 0.18:
             return True
         return False
+
+    def _insert_newline(self, *, strip_trailing_backslash: bool = False) -> None:
+        if self._list_mode == "slash":
+            self._hide_completions()
+        cur = self.input.textCursor()
+        cur.beginEditBlock()
+        if strip_trailing_backslash:
+            cur.deletePreviousChar()
+        cur.insertText("\n")
+        cur.endEditBlock()
+        self.input.setTextCursor(cur)
+        self._sync_height()
 
     def eventFilter(self, obj, ev):
         if obj is self.input and ev.type() == QEvent.Type.KeyPress:
@@ -1009,60 +1134,78 @@ class CommandPalette(QWidget):
                 if self._list_mode == "replies" and not self.comp_list.isHidden():
                     self._hide_completions()
                 else:
-                    self._open_reply_history(self.input.text())
+                    self._open_reply_history(self._get_input_text())
                 return True
+
+            # Shift+Enter -> always insert newline without submitting!
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and (mods & Qt.KeyboardModifier.ShiftModifier):
+                self._insert_newline(strip_trailing_backslash=False)
+                return True
+
+            # \ + Enter -> strip the trailing backslash and insert newline without submitting!
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self._list_mode != "replies":
+                cur = self.input.textCursor()
+                txt = self._get_input_text()
+                pos = cur.position()
+                if not cur.hasSelection() and pos > 0 and pos <= len(txt) and txt[pos - 1] == "\\":
+                    self._insert_newline(strip_trailing_backslash=True)
+                    return True
 
             # Dropdown list is currently open (slash autocomplete OR downward reply history)
             if not self.comp_list.isHidden() and self.comp_list.count() > 0:
                 if key == Qt.Key.Key_Down:
-                    cur = self.comp_list.currentRow()
+                    cur_row = self.comp_list.currentRow()
                     if self._list_mode == "replies":
-                        nxt = min(self.comp_list.count() - 1, cur + 1)
+                        nxt = min(self.comp_list.count() - 1, cur_row + 1)
                     else:
-                        nxt = (cur + 1) % self.comp_list.count()
+                        nxt = (cur_row + 1) % self.comp_list.count()
                     self.comp_list.setCurrentRow(nxt)
                     return True
                 if key == Qt.Key.Key_Up:
-                    cur = self.comp_list.currentRow()
+                    cur_row = self.comp_list.currentRow()
                     if self._list_mode == "replies":
-                        if cur <= 0:
+                        if cur_row <= 0:
                             # Physical symmetry: ↑ from top item rolls list back up into input box!
                             self._hide_completions()
                         else:
-                            self.comp_list.setCurrentRow(cur - 1)
+                            self.comp_list.setCurrentRow(cur_row - 1)
                     else:
-                        self.comp_list.setCurrentRow((cur - 1) % self.comp_list.count())
+                        self.comp_list.setCurrentRow((cur_row - 1) % self.comp_list.count())
                     return True
                 if key == Qt.Key.Key_Tab:
                     self._apply_completion_item(self.comp_list.currentItem(), allow_submit=False)
                     return True
                 if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                    cur = self.comp_list.currentItem()
+                    cur_item = self.comp_list.currentItem()
                     if self._list_mode == "replies":
-                        self._apply_completion_item(cur, allow_submit=True)
+                        self._apply_completion_item(cur_item, allow_submit=True)
                         return True
-                    data = cur.data(Qt.ItemDataRole.UserRole) if cur else None
-                    raw = self.input.text()
+                    data = cur_item.data(Qt.ItemDataRole.UserRole) if cur_item else None
+                    raw = self._get_input_text()
                     ins = str((data or {}).get("insert") or "")
                     if data and raw.strip() != ins.strip():
-                        self._apply_completion_item(cur, allow_submit=True)
+                        self._apply_completion_item(cur_item, allow_submit=True)
                         return True
                     if data and not data.get("submit") and raw == ins:
-                        self._on_text_changed(raw)
+                        self._on_text_changed()
                         return True
                     self.trigger_submit()
                     return True
 
             # Dropdown list is closed:
-            # - ↓: if mid-stepping via ↑, step newer back to draft; otherwise open downward REPLY history (filtered by typed text)!
-            # - ↑: pure terminal-style in-place step back through MY previous inputs/commands!
+            # Multi-line-safe ↑/↓: move text cursor normally across inner lines;
+            # trigger history ONLY when at the first visual line (↑) or last visual line (↓)!
             if key == Qt.Key.Key_Down:
+                if not self._cursor_on_last_visual_line():
+                    return False
                 if self._hist_step_idx >= 0:
                     self._step_history_inline(-1)
                 else:
-                    self._open_reply_history(self.input.text())
+                    self._open_reply_history(self._get_input_text())
                 return True
             if key == Qt.Key.Key_Up:
+                if not self._cursor_on_first_visual_line():
+                    return False
                 self._step_history_inline(+1)
                 return True
             if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
@@ -1089,7 +1232,7 @@ class CommandPalette(QWidget):
 
     def set_hotkey_labels(self, summon_label: str) -> None:
         self.input.setPlaceholderText(
-            f"输入回复、/ 命令补全、↓/Ctrl+R 查对方回答历史、↑ 回填历史命令，或直接圈画"
+            "输入回复（Shift+Enter 或 \\+Enter 换行）、/ 命令补全、↓ 回答历史、↑ 输入历史，或圈画"
         )
 
     def ensure_focus(self):
@@ -1097,7 +1240,9 @@ class CommandPalette(QWidget):
             return
         force_foreground(self)
         self.input.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
-        self.input.setCursorPosition(len(self.input.text()))
+        cur = self.input.textCursor()
+        cur.movePosition(QTextCursor.MoveOperation.End)
+        self.input.setTextCursor(cur)
 
     def summon(self, status_text: str, *, anchor_y: int = 14):
         self.sketch_enabled = True
@@ -1108,6 +1253,7 @@ class CommandPalette(QWidget):
         self._hist_draft = ""
         self._hide_completions()
         self.status_label.setText(status_text)
+        self._sync_height()
         geo = QApplication.primaryScreen().geometry()
         self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + max(10, int(anchor_y)))
         self.show()
@@ -1121,11 +1267,12 @@ class CommandPalette(QWidget):
         QTimer.singleShot(40, self.ensure_focus)
 
     def trigger_submit(self):
-        text = self.input.text().strip()
+        text = self._get_input_text().strip()
         self._suppress_complete = True
         self.input.clear()
         self._suppress_complete = False
         self._hide_completions()
+        self._sync_height()
         self.hide()
         self.submitted.emit(text)
 
@@ -1134,6 +1281,7 @@ class CommandPalette(QWidget):
         self.input.clear()
         self._suppress_complete = False
         self._hide_completions()
+        self._sync_height()
         self.hide()
         self.cancelled.emit()
 

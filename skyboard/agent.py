@@ -470,8 +470,8 @@ class SkyboardAgent:
                 if not fallback and tools_used:
                     fallback = f"已执行 {', '.join(tools_used[-3:])}（未收到文本回复）"
                 lines = [ln.strip() for ln in (final_text or "").splitlines() if ln.strip()]
-                toast = (lines[0] if lines else (fallback or "已完成"))[:72]
-                detail = last_tool_summary[:100] if (not lines and last_tool_summary) else (" · ".join(lines[1:])[:110] if len(lines) > 1 else "")
+                toast = (lines[0] if lines else (fallback or "已完成"))[:240]
+                detail = last_tool_summary[:180] if (not lines and last_tool_summary) else ("\n".join(lines[1:])[:500] if len(lines) > 1 else "")
                 overlay_presented = OverlayDirective(
                     annotations=[],
                     top_toast=toast,

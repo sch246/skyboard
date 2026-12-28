@@ -478,9 +478,9 @@ class SkyboardController:
             return
         rec: dict[str, Any] = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "user": (user_text or "").strip()[:160],
-            "reply": rep[:200],
-            "detail": (detail or "").strip()[:300],
+            "user": (user_text or "").strip()[:320],
+            "reply": rep[:400],
+            "detail": (detail or "").strip()[:600],
             "provider": self.agent.provider_name,
             "episode_id": self.agent.episode_id,
         }
@@ -539,13 +539,11 @@ class SkyboardController:
         if not title and not detail:
             if self._last_banner_title:
                 self.overlay.set_banner_text(self._last_banner_title, self._last_banner_detail)
-            return
-        self.overlay.set_banner_text(title, detail)
+        else:
+            self.overlay.set_banner_text(title, detail)
         if self.palette.isVisible():
             geo = QApplication.primaryScreen().geometry()
-            min_y = geo.y() + self.overlay.banner_bottom_y()
-            if self.palette.y() < min_y:
-                self.palette.move(self.palette.x(), min_y)
+            self.palette.move(self.palette.x(), geo.y() + self.overlay.banner_bottom_y())
 
     def _load_schema_fields(self) -> list[dict[str, Any]]:
         try:
@@ -817,13 +815,18 @@ class SkyboardController:
                 self.overlay.set_busy(f"🔄 233 重启完成 ({env.get('reason','')})，正在接续任务...")
                 QTimer.singleShot(900, lambda: self._continue_after_reboot(env))
             else:
-                self.overlay.show_transient_toast("Skyboard 重启完成 ✓", f"{self.overlay.summon_label} 召唤或圈画 · /ui 可视化配置")
+                welcome_title = "Skyboard 重启完成 ✓"
+                welcome_sub = f"{self.overlay.summon_label} 召唤/圈屏 · {self.overlay.panic_label} 清屏 · /ui 配置"
+                self._last_banner_title = welcome_title
+                self._last_banner_detail = welcome_sub
+                self.overlay.set_present([], welcome_title, welcome_sub, transient=False)
             return
 
-        self.overlay.show_transient_toast(
-            f"Skyboard 就绪 · {self.agent.provider_name} ({self.agent.provider.model})",
-            f"{self.overlay.summon_label} 召唤/圈屏 · {self.overlay.panic_label} 清屏 · /ui 配置",
-        )
+        welcome_title = f"Skyboard 就绪 · {self.agent.provider_name} ({self.agent.provider.model})"
+        welcome_sub = f"{self.overlay.summon_label} 召唤/圈屏 · {self.overlay.panic_label} 清屏 · /ui 配置"
+        self._last_banner_title = welcome_title
+        self._last_banner_detail = welcome_sub
+        self.overlay.set_present([], welcome_title, welcome_sub, transient=False)
 
     def _continue_after_reboot(self, env: dict[str, Any]) -> None:
         hwnd = win32gui.GetForegroundWindow() if hasattr(ctypes, "windll") else 0
@@ -861,7 +864,7 @@ class SkyboardController:
         )
         st = (
             f"{self.agent.provider_name}({self.agent.provider.model}) · {cua_s} · {tok_s} · "
-            f"↓回答历史 · ↑输入历史 · /命令补全 · {self.overlay.panic_label}清屏"
+            f"Shift+Enter / \\+Enter 换行 · ↓回答 ↑输入 · /命令"
         )
         self.catcher.activate_catcher()
         self.palette.summon(st, anchor_y=self.overlay.banner_bottom_y())
@@ -1201,15 +1204,11 @@ class SkyboardController:
             hwnd = win32gui.GetForegroundWindow() if hasattr(ctypes, "windll") else 0
             title = win32gui.GetWindowText(hwnd) if hwnd else ""
             self.av.arm_watch(hwnd, title)
-            hint = f"👀 操作后自动下一步 · {self.overlay.summon_label}插话/圈画 · {self.overlay.panic_label}清屏"
-        elif ov.status == "done":
-            self.av.disarm_watch()
-            hint = f"✓ 完成 · {self.overlay.summon_label}新任务 · {self.overlay.panic_label}清屏"
+            sub = f"👀 自动跟进 · {detail}" if detail else "👀 操作后自动下一步"
         else:
             self.av.disarm_watch()
-            hint = f"{self.overlay.summon_label}回复或圈画 · {self.overlay.panic_label}清屏"
+            sub = detail
 
-        sub = f"{detail} | {hint}" if detail else hint
         banner = f"{ms/1000:.1f}s{cache_tag} · {ov.top_toast}"
         self._last_banner_title = banner
         self._last_banner_detail = sub

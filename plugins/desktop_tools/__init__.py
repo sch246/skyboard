@@ -38,8 +38,8 @@ def register(host) -> None:
                     "enum": ["guiding", "done", "need_input"],
                     "description": "guiding=还有后续步骤需跟进; done=本步/任务完成; need_input=等待用户回答",
                 },
-                "top_toast": {"type": "string", "description": "顶部安全区主标题（<=48字，直说结论或行动）"},
-                "detail_line": {"type": "string", "description": "可选第二行补充（如完整路径/详细解释/下一步说明）"},
+                "top_toast": {"type": "string", "description": "顶部安全区主内容（支持自动换行，直说结论或行动）"},
+                "detail_line": {"type": "string", "description": "可选补充说明（支持多行自动换行，如完整路径/详细解释/下一步说明）"},
                 "clipboard_text": {"type": "string", "description": "可选，自动写入系统剪贴板的路径或命令"},
                 "transient": {"type": "boolean", "description": "仅用于极短暂的系统状态确认；普通对话回答请保持 false"},
                 "annotations": {
