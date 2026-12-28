@@ -687,11 +687,14 @@ class CommandPalette(QWidget):
         self._cloaked = False
         self.sketch_enabled = True
         self._completer_fn: Callable[[str], list[dict[str, Any]]] | None = None
-        self._history_fn: Callable[[], list[str]] | None = None
+        self._history_fn: Callable[[str], list[dict[str, Any]]] | None = None
         self._suppress_complete = False
         self._list_mode: str = ""  # "" | "slash" | "history"
         self._base_status_text: str = ""
         self._last_popup_dismiss_ts: float = 0.0
+        self._hist_step_idx: int = -1
+        self._hist_step_items: list[str] = []
+        self._hist_draft: str = ""
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -769,7 +772,7 @@ class CommandPalette(QWidget):
     def set_completer(self, fn: Callable[[str], list[dict[str, Any]]]) -> None:
         self._completer_fn = fn
 
-    def set_history_provider(self, fn: Callable[[], list[str]]) -> None:
+    def set_history_provider(self, fn: Callable[[str], list[dict[str, Any]]]) -> None:
         self._history_fn = fn
 
     def set_last_reply(self, title: str, detail: str = "") -> None:
@@ -805,64 +808,109 @@ class CommandPalette(QWidget):
                 self.status_label.setText(self._base_status_text)
             self._sync_height()
 
-    def _open_history(self) -> bool:
+    def _open_history(self, query: str = "") -> bool:
         if self._history_fn is None:
             return False
-        hist = [h for h in (self._history_fn() or []) if (h or "").strip()]
-        if not hist:
-            self.status_label.setText("🕒 暂无历史记录 · " + self._base_status_text)
+        q = (query or "").strip()
+        items = self._history_fn(q) or []
+        if not items:
+            if self._list_mode == "history":
+                self._hide_completions()
+            hint = f"🕒 未匹配到含「{q[:20]}」的历史" if q else "🕒 暂无历史记录"
+            self.status_label.setText(hint + " · " + self._base_status_text)
             return False
-        recent = list(reversed(hist))[:30]
+        shown = items[:30]
         self._list_mode = "history"
         self.comp_list.clear()
-        for idx, entry in enumerate(recent, 1):
-            preview = entry.replace("\n", " ")
-            if len(preview) > 76:
-                preview = preview[:75] + "…"
-            li = QListWidgetItem(f"#{idx:<2}  {preview}")
-            li.setData(Qt.ItemDataRole.UserRole, {"insert": entry, "submit": False, "mode": "history"})
+        for idx, rec in enumerate(shown, 1):
+            text = str(rec.get("text") or "")
+            ts_short = str(rec.get("ts_short") or "")
+            cnt = int(rec.get("count") or 1)
+            win_tag = str(rec.get("window_short") or "")
+            preview = text.replace("\n", " ")
+            if len(preview) > 54:
+                preview = preview[:53] + "…"
+            meta_parts = [p for p in (ts_short, f"×{cnt}" if cnt > 1 else "", win_tag) if p]
+            meta = f"  [{' · '.join(meta_parts)}]" if meta_parts else ""
+            li = QListWidgetItem(f"#{idx:<2} {preview}{meta}")
+            li.setData(Qt.ItemDataRole.UserRole, {"insert": text, "submit": False, "mode": "history"})
             self.comp_list.addItem(li)
         self.comp_list.setCurrentRow(0)
-        vis_rows = min(len(recent), self.MAX_VISIBLE_ITEMS)
+        vis_rows = min(len(shown), self.MAX_VISIBLE_ITEMS)
         list_h = vis_rows * self.ITEM_HEIGHT + 8
         self.comp_list.setFixedHeight(list_h)
         self.comp_list.show()
-        self.status_label.setText(f"🕒 历史记录 ({len(recent)}条) · ↑↓选择 · Enter/Tab 填入编辑 · Esc 关闭历史")
+        q_hint = f"搜索「{q[:18]}」命中 {len(shown)} 条" if q else f"最近历史 ({len(shown)}条)"
+        self.status_label.setText(f"🕒 {q_hint} · ↓继续下选 · ↑回顶关闭 · 打字实时过滤 · Enter/Tab 填入")
         self._sync_height()
+        return True
+
+    def _step_history_inline(self, direction: int) -> bool:
+        """Pure terminal-style ↑/↓ in-place history stepping (no inverted dropdown)."""
+        if self._history_fn is None:
+            return False
+        if direction > 0:  # Up -> older
+            if self._hist_step_idx < 0:
+                self._hist_draft = self.input.text()
+                recs = self._history_fn(self._hist_draft.strip()) or []
+                self._hist_step_items = [str(r.get("text") or "") for r in recs if str(r.get("text") or "").strip()]
+                if not self._hist_step_items:
+                    return False
+                self._hist_step_idx = 0
+            elif self._hist_step_idx + 1 < len(self._hist_step_items):
+                self._hist_step_idx += 1
+            else:
+                return True
+            val = self._hist_step_items[self._hist_step_idx]
+        else:  # Down -> newer back to draft
+            if self._hist_step_idx < 0:
+                return False
+            self._hist_step_idx -= 1
+            val = self._hist_draft if self._hist_step_idx < 0 else self._hist_step_items[self._hist_step_idx]
+
+        self._suppress_complete = True
+        self.input.setText(val)
+        self.input.setCursorPosition(len(val))
+        self._suppress_complete = False
         return True
 
     def _on_text_changed(self, text: str) -> None:
         if self._suppress_complete:
             return
-        if not text.startswith("/") or self._completer_fn is None:
-            self._hide_completions()
-            return
-        try:
-            items = self._completer_fn(text) or []
-        except Exception:
-            items = []
-        if not items:
-            self._hide_completions()
+        self._hist_step_idx = -1
+        if text.startswith("/") and self._completer_fn is not None:
+            try:
+                items = self._completer_fn(text) or []
+            except Exception:
+                items = []
+            if not items:
+                self._hide_completions()
+                return
+            self._list_mode = "slash"
+            self.comp_list.clear()
+            shown = items[:24]
+            pad = max(14, min(38, max(len(str(it.get("label") or it.get("insert") or "")) for it in shown) + 2))
+            for it in shown:
+                lbl = str(it.get("label") or it.get("insert") or "")
+                desc = str(it.get("desc") or "")
+                line = f"{lbl:<{pad}}  {desc}" if desc else lbl
+                li = QListWidgetItem(line)
+                li.setData(Qt.ItemDataRole.UserRole, {**dict(it), "mode": "slash"})
+                self.comp_list.addItem(li)
+            self.comp_list.setCurrentRow(0)
+            vis_rows = min(len(shown), self.MAX_VISIBLE_ITEMS)
+            list_h = vis_rows * self.ITEM_HEIGHT + 8
+            self.comp_list.setFixedHeight(list_h)
+            self.comp_list.show()
+            self._sync_height()
             return
 
-        self._list_mode = "slash"
-        self.comp_list.clear()
-        shown = items[:24]
-        pad = max(14, min(38, max(len(str(it.get("label") or it.get("insert") or "")) for it in shown) + 2))
-        for it in shown:
-            lbl = str(it.get("label") or it.get("insert") or "")
-            desc = str(it.get("desc") or "")
-            line = f"{lbl:<{pad}}  {desc}" if desc else lbl
-            li = QListWidgetItem(line)
-            li.setData(Qt.ItemDataRole.UserRole, {**dict(it), "mode": "slash"})
-            self.comp_list.addItem(li)
-        self.comp_list.setCurrentRow(0)
+        # If history dropdown is currently open, live-filter it as the user types!
+        if self._list_mode == "history":
+            self._open_history(text)
+            return
 
-        vis_rows = min(len(shown), self.MAX_VISIBLE_ITEMS)
-        list_h = vis_rows * self.ITEM_HEIGHT + 8
-        self.comp_list.setFixedHeight(list_h)
-        self.comp_list.show()
-        self._sync_height()
+        self._hide_completions()
 
     def _apply_completion_item(self, item: QListWidgetItem | None, *, allow_submit: bool) -> bool:
         if item is None:
@@ -873,6 +921,7 @@ class CommandPalette(QWidget):
             return False
         mode = str(data.get("mode") or self._list_mode)
         should_submit = bool(allow_submit and data.get("submit"))
+        self._hist_step_idx = -1
         self._suppress_complete = True
         self.input.setText(ins)
         self.input.setCursorPosition(len(ins))
@@ -905,6 +954,7 @@ class CommandPalette(QWidget):
     def eventFilter(self, obj, ev):
         if obj is self.input and ev.type() == QEvent.Type.KeyPress:
             key = ev.key()
+            mods = ev.modifiers()
             if key == Qt.Key.Key_Escape:
                 if self.dismiss_popup_if_open():
                     return True
@@ -914,19 +964,34 @@ class CommandPalette(QWidget):
                 self.toggle_sketch_mode()
                 return True
 
-            # Empty input box + Up arrow -> open embedded cloaked history picker!
-            if key == Qt.Key.Key_Up and not self.input.text() and self.comp_list.isHidden():
-                self._open_history()
+            # Ctrl+R -> toggle searchable downward history panel
+            if key == Qt.Key.Key_R and (mods & Qt.KeyboardModifier.ControlModifier):
+                if self._list_mode == "history" and not self.comp_list.isHidden():
+                    self._hide_completions()
+                else:
+                    self._open_history(self.input.text())
                 return True
 
+            # Dropdown list is currently open (slash autocomplete OR downward history)
             if not self.comp_list.isHidden() and self.comp_list.count() > 0:
                 if key == Qt.Key.Key_Down:
-                    row = (self.comp_list.currentRow() + 1) % self.comp_list.count()
-                    self.comp_list.setCurrentRow(row)
+                    cur = self.comp_list.currentRow()
+                    if self._list_mode == "history":
+                        nxt = min(self.comp_list.count() - 1, cur + 1)
+                    else:
+                        nxt = (cur + 1) % self.comp_list.count()
+                    self.comp_list.setCurrentRow(nxt)
                     return True
                 if key == Qt.Key.Key_Up:
-                    row = (self.comp_list.currentRow() - 1) % self.comp_list.count()
-                    self.comp_list.setCurrentRow(row)
+                    cur = self.comp_list.currentRow()
+                    if self._list_mode == "history":
+                        if cur <= 0:
+                            # Physical symmetry: ↑ from top item closes downward list back into input box!
+                            self._hide_completions()
+                        else:
+                            self.comp_list.setCurrentRow(cur - 1)
+                    else:
+                        self.comp_list.setCurrentRow((cur - 1) % self.comp_list.count())
                     return True
                 if key == Qt.Key.Key_Tab:
                     self._apply_completion_item(self.comp_list.currentItem(), allow_submit=False)
@@ -947,7 +1012,20 @@ class CommandPalette(QWidget):
                         return True
                     self.trigger_submit()
                     return True
-            elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+
+            # Dropdown list is closed:
+            # - ↓: if mid-stepping via ↑, step newer back to draft; otherwise open downward history filtered by current input!
+            # - ↑: pure terminal-style in-place step back through history!
+            if key == Qt.Key.Key_Down:
+                if self._hist_step_idx >= 0:
+                    self._step_history_inline(-1)
+                else:
+                    self._open_history(self.input.text())
+                return True
+            if key == Qt.Key.Key_Up:
+                self._step_history_inline(+1)
+                return True
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
                 self.trigger_submit()
                 return True
         return super().eventFilter(obj, ev)
@@ -971,7 +1049,7 @@ class CommandPalette(QWidget):
 
     def set_hotkey_labels(self, summon_label: str) -> None:
         self.input.setPlaceholderText(
-            f"输入指令、/ 命令补全、空框按 ↑ 历史，或圈画 → 回车 / 再{summon_label} 触发"
+            f"输入指令、/ 命令补全、↓/Ctrl+R 展开搜索历史、↑ 回填上一条，或直接圈画"
         )
 
     def ensure_focus(self):
@@ -985,6 +1063,9 @@ class CommandPalette(QWidget):
         self.sketch_enabled = True
         self._refresh_mode_btn()
         self._base_status_text = status_text
+        self._hist_step_idx = -1
+        self._hist_step_items = []
+        self._hist_draft = ""
         self._hide_completions()
         self.status_label.setText(status_text)
         self.set_last_reply(last_reply_title, last_reply_detail)

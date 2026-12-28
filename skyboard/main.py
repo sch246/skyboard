@@ -233,12 +233,12 @@ class SkyboardController:
         self.palette = CommandPalette()
         self.palette.set_hotkey_labels(self.overlay.summon_label)
         self._schema_fields: list[dict[str, Any]] = self._load_schema_fields()
-        self._history_path: Path = self.state_dir / "input_history.json"
-        self._input_history: list[str] = self._load_input_history()
+        self._history_path: Path = self.state_dir / "input_history.jsonl"
+        self._input_history: list[dict[str, Any]] = self._load_input_history()
         self._last_reply_title: str = ""
         self._last_reply_detail: str = ""
         self.palette.set_completer(self._complete_slash_command)
-        self.palette.set_history_provider(lambda: list(self._input_history))
+        self.palette.set_history_provider(self._search_input_history)
 
         # Plugins & Agent
         self.tool_ctx = _ToolRuntimeContext(self)
@@ -287,29 +287,144 @@ class SkyboardController:
         self.sig.reboot_requested.connect(self.on_reboot_requested)
         self.sig.transient_toast.connect(lambda t, d: self.overlay.show_transient_toast(t, d))
 
-    def _load_input_history(self) -> list[str]:
+    def _load_input_history(self) -> list[dict[str, Any]]:
+        """Load append-only JSONL rich command/prompt history (auto-migrating legacy JSON if present)."""
+        records: list[dict[str, Any]] = []
+        legacy = self.state_dir / "input_history.json"
         try:
-            if self._history_path.exists():
-                data = json.loads(self._history_path.read_text(encoding="utf-8"))
-                if isinstance(data, list):
-                    return [str(x) for x in data if str(x).strip()][-100:]
+            if not self._history_path.exists() and legacy.exists():
+                old = json.loads(legacy.read_text(encoding="utf-8"))
+                if isinstance(old, list):
+                    for x in old:
+                        s = str(x).strip()
+                        if s:
+                            records.append({"ts": "", "text": s, "kind": "command" if s.startswith("/") else "prompt", "window": ""})
+            elif self._history_path.exists():
+                for ln in self._history_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    try:
+                        obj = json.loads(ln)
+                        if isinstance(obj, dict) and str(obj.get("text") or "").strip():
+                            records.append(obj)
+                    except Exception:
+                        continue
         except Exception:
             pass
-        return []
+        # Seed from episodes.jsonl if input_history is brand new so prior sessions are already searchable!
+        if not records:
+            ep_log = self.root / "logs" / "episodes.jsonl"
+            if ep_log.exists():
+                try:
+                    for ln in ep_log.read_text(encoding="utf-8", errors="ignore").splitlines()[-200:]:
+                        obj = json.loads(ln)
+                        ut = str(obj.get("user_text") or "").strip()
+                        if ut:
+                            records.append({
+                                "ts": str(obj.get("ts") or ""),
+                                "text": ut,
+                                "kind": "command" if ut.startswith("/") else "prompt",
+                                "window": str(obj.get("active_window") or "")[:64],
+                                "provider": str(obj.get("provider") or ""),
+                                "episode_id": str(obj.get("episode_id") or ""),
+                            })
+                except Exception:
+                    pass
+        return records[-3000:]
 
-    def _record_input_history(self, text: str) -> None:
+    def _record_input_history(self, text: str, *, had_strokes: bool = False) -> None:
         s = (text or "").strip()
         if not s:
             return
-        if self._input_history and self._input_history[-1] == s:
-            return
-        self._input_history.append(s)
-        if len(self._input_history) > 100:
-            self._input_history = self._input_history[-100:]
+        rec: dict[str, Any] = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "text": s,
+            "kind": "command" if s.startswith("/") else "prompt",
+            "window": (self.prev_title or "")[:64],
+            "provider": self.agent.provider_name,
+            "had_strokes": bool(had_strokes),
+            "episode_id": self.agent.episode_id,
+        }
+        self._input_history.append(rec)
         try:
-            self._history_path.write_text(json.dumps(self._input_history, ensure_ascii=False, indent=2), encoding="utf-8")
+            self._history_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._history_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            # Compact only when very large (>4500 lines -> keep newest 3000)
+            if len(self._input_history) > 4500:
+                self._input_history = self._input_history[-3000:]
+                tmp = self._history_path.with_suffix(".jsonl.tmp")
+                tmp.write_text(
+                    "\n".join(json.dumps(r, ensure_ascii=False) for r in self._input_history) + "\n",
+                    encoding="utf-8",
+                )
+                tmp.replace(self._history_path)
         except Exception:
             pass
+
+    def _search_input_history(self, query: str = "") -> list[dict[str, Any]]:
+        """Deduplicated, recency+prefix+token ranked search over persisted input history."""
+        q = (query or "").strip().lower()
+        q_tokens = [tok for tok in q.split() if tok]
+        today = time.strftime("%Y-%m-%d")
+
+        # Aggregate counts & keep latest metadata per unique text
+        agg: dict[str, dict[str, Any]] = {}
+        for idx, rec in enumerate(self._input_history):
+            t = str(rec.get("text") or "").strip()
+            if not t:
+                continue
+            prev = agg.get(t)
+            cnt = (prev["count"] + 1) if prev else 1
+            agg[t] = {
+                "text": t,
+                "ts": str(rec.get("ts") or ""),
+                "window": str(rec.get("window") or ""),
+                "kind": str(rec.get("kind") or "prompt"),
+                "count": cnt,
+                "last_idx": idx,
+            }
+
+        scored: list[tuple[int, int, dict[str, Any]]] = []
+        for entry in agg.values():
+            t_low = entry["text"].lower()
+            w_low = entry["window"].lower()
+            if not q:
+                tier = 0
+            elif t_low.startswith(q):
+                tier = 0
+            elif q in t_low:
+                tier = 1
+            elif len(q_tokens) > 1 and all(tok in t_low or tok in w_low for tok in q_tokens):
+                tier = 2
+            elif q in w_low:
+                tier = 3
+            else:
+                continue
+
+            ts = entry["ts"]
+            if ts.startswith(today) and len(ts) >= 16:
+                ts_short = ts[11:16]
+            elif len(ts) >= 10:
+                ts_short = ts[5:10]
+            else:
+                ts_short = ""
+            w = entry["window"]
+            win_short = (w[:14] + "…") if len(w) > 15 else w
+            scored.append((
+                tier,
+                -entry["last_idx"],
+                {
+                    "text": entry["text"],
+                    "ts_short": ts_short,
+                    "count": entry["count"],
+                    "window_short": win_short,
+                },
+            ))
+
+        scored.sort(key=lambda x: (x[0], x[1]))
+        return [x[2] for x in scored[:50]]
 
     def _load_schema_fields(self) -> list[dict[str, Any]]:
         try:
@@ -700,7 +815,7 @@ class SkyboardController:
         strokes = [list(s) for s in self.overlay.user_strokes]
         self.overlay.set_summon_active(False)
         if text.strip():
-            self._record_input_history(text)
+            self._record_input_history(text, had_strokes=bool(strokes))
 
         low = text.lower().strip()
         if low in ("/ui", "/config"):
