@@ -3,16 +3,27 @@
 
 [general]
 default_provider = "deepseek"
-authority = "full"             # "full" = autonomous local tools allowed; "guide" = highlight-only unless asked
-auto_watch = true              # human-action-gated screen-diff auto-advance (video-playback safe)
-toast_fade_ms = 1800           # auto-fade transient toasts (e.g. Double-Esc cleared) to 100% transparent
-max_tool_rounds = 4            # max autonomous tool rounds per user trigger
-max_history_turns = 16         # trim/compact only after this many turns (keeps KV cache hot!)
-cua_helper_path = ""           # optional path to official dsh-cua-windows.exe
+authority = "full"                  # "full" = autonomous local tools allowed; "guide" = highlight-only unless asked
+context_soft_limit_tokens = 65536   # real prompt_tokens hysteresis watermark (90% -> 65% block compaction, keeps KV cache hot!)
+context_compact_target_ratio = 0.65
+toast_fade_ms = 1800                # auto-fade transient toasts to 100% transparent
+max_tool_rounds = 4                 # max autonomous tool rounds per user trigger
+cua_helper_path = ""                # optional path to official dsh-cua-windows.exe
 
 [hotkey]
-double_rctrl_window_ms = 420   # double-tap Right Ctrl triggers Summon/Sketch mode (never conflicts with uTools Alt+Space)
+summon = "double_rctrl"             # double-tap Right Ctrl triggers Summon/Sketch mode & 2nd double-tap submits
+panic = "double_rshift"             # double-tap Right Shift clears overlay (never collides with DSH Esc or Win Ctrl+Esc!)
+double_tap_window_ms = 420
 fallback_combo = "ctrl+alt+space"
+
+[perception]
+auto_watch = true                   # Collector + DeltaBuffer + Gate auto-advance in guiding mode
+proactive_probe = false             # optional L1 ephemeral_probe semantic gate (noop leaves KV cache 100% unpolluted)
+proactive_max_calls_per_hour = 30   # DeskDive-style budget guard for L1 probes
+surprise_threshold = 5.0            # Yuzu-style adaptive EMA grid surprise sensitivity
+buffer_ttl_sec = 18.0               # un-fired deltas expire cleanly (DROP)
+settle_ms = 650                     # wait after consecutive ops before draining & firing bundle
+self_action_mute_ms = 1200          # ignore self-caused screen diffs right after Skyboard clicks/types
 
 [providers.deepseek]
 kind = "openai_compat"

@@ -1,0 +1,232 @@
+{
+  "version": 1,
+  "groups": [
+    { "id": "hotkey", "title": "快捷键", "description": "支持双击修饰键（右 Ctrl / 右 Shift / 右 Alt）与标准组合键，不与 uTools/DSH 冲突。" },
+    { "id": "general", "title": "核心与上下文", "description": "默认模型、权限边界、64K KV-Cache 软上限与渐隐时长。" },
+    { "id": "perception", "title": "收集流与反应流感知", "description": "Collector + DeltaBuffer + Gate (DROP/HOLD/FIRE) 与可选 L1 影子语义探测。" },
+    { "id": "dsh_bridge", "title": "DSH 远程桥接", "description": "可选连接本机或远端 DeepSeek Harness session-bus 同步意图与摘要。" }
+  ],
+  "fields": [
+    {
+      "key": "hotkey.summon",
+      "group": "hotkey",
+      "type": "hotkey",
+      "label": "召唤 / 双向画笔 / 二次提交",
+      "description": "空态触发打开召唤栏并进入画笔态；召唤态下再次触发直接提交。",
+      "default": "double_rctrl",
+      "presets": [
+        { "value": "double_rctrl", "label": "双击右 Ctrl" },
+        { "value": "double_ralt", "label": "双击右 Alt" },
+        { "value": "double_rshift", "label": "双击右 Shift" },
+        { "value": "f8", "label": "F8" },
+        { "value": "ctrl+alt+space", "label": "Ctrl+Alt+Space" }
+      ]
+    },
+    {
+      "key": "hotkey.panic",
+      "group": "hotkey",
+      "type": "hotkey",
+      "label": "全局急停 / 渐隐清屏",
+      "description": "清空屏幕画圈、取消正在飞的响应并释放键鼠；不清空会话上下文。避开纯 Esc 防止误停 DSH。",
+      "default": "double_rshift",
+      "presets": [
+        { "value": "double_rshift", "label": "双击右 Shift" },
+        { "value": "double_ralt", "label": "双击右 Alt" },
+        { "value": "f9", "label": "F9" },
+        { "value": "pause", "label": "Pause" },
+        { "value": "double_esc", "label": "双击 Esc" }
+      ]
+    },
+    {
+      "key": "hotkey.fallback_combo",
+      "group": "hotkey",
+      "type": "hotkey",
+      "label": "系统注册备用组合键",
+      "description": "通过 Win32 RegisterHotKey 注册，作为备用召唤入口。",
+      "default": "ctrl+alt+space",
+      "presets": [
+        { "value": "ctrl+alt+space", "label": "Ctrl+Alt+Space" },
+        { "value": "ctrl+shift+space", "label": "Ctrl+Shift+Space" },
+        { "value": "alt+f1", "label": "Alt+F1" }
+      ]
+    },
+    {
+      "key": "hotkey.double_tap_window_ms",
+      "group": "hotkey",
+      "type": "int",
+      "label": "双击判定窗口 (ms)",
+      "description": "两次敲击间隔小于此毫秒数才算双击。",
+      "default": 420,
+      "min": 200,
+      "max": 850,
+      "step": 20
+    },
+    {
+      "key": "general.default_provider",
+      "group": "general",
+      "type": "provider_select",
+      "label": "默认模型服务商",
+      "description": "启动时默认使用的 [providers.*] 名称，也可在召唤栏用 /provider 秒切。",
+      "default": "deepseek"
+    },
+    {
+      "key": "general.authority",
+      "group": "general",
+      "type": "enum",
+      "label": "默认操作权限",
+      "description": "full 允许自主调工具与代操作；guide 仅画圈教学不代点。",
+      "default": "full",
+      "options": [
+        { "value": "full", "label": "full（完全自主 + 教学画圈）" },
+        { "value": "guide", "label": "guide（仅画圈教学）" }
+      ]
+    },
+    {
+      "key": "general.context_soft_limit_tokens",
+      "group": "general",
+      "type": "int",
+      "label": "上下文软上限 (tokens)",
+      "description": "按 API 实测 prompt_tokens 触发滞回整块折叠（90% 触发、折回 65%），默认 65536 以吃满前缀 KV Cache。",
+      "default": 65536,
+      "min": 8192,
+      "max": 262144,
+      "step": 4096
+    },
+    {
+      "key": "general.context_compact_target_ratio",
+      "group": "general",
+      "type": "number",
+      "label": "折叠回落水位比例",
+      "description": "触发整块折叠时，尽量把上下文压回上限的该比例（默认 0.65）。",
+      "default": 0.65,
+      "min": 0.3,
+      "max": 0.85,
+      "step": 0.05
+    },
+    {
+      "key": "general.toast_fade_ms",
+      "group": "general",
+      "type": "int",
+      "label": "临时提示渐隐时长 (ms)",
+      "description": "如清屏提示、热更提示自动平滑淡出到完全透明的停留时长。",
+      "default": 1800,
+      "min": 300,
+      "max": 10000,
+      "step": 100
+    },
+    {
+      "key": "general.max_tool_rounds",
+      "group": "general",
+      "type": "int",
+      "label": "单次触发最大工具轮数",
+      "description": "一次响应内最多允许模型连续调用多少轮工具。",
+      "default": 4,
+      "min": 1,
+      "max": 12,
+      "step": 1
+    },
+    {
+      "key": "general.cua_helper_path",
+      "group": "general",
+      "type": "string",
+      "label": "官方 UIA Helper 路径",
+      "description": "可选：dsh-cua-windows.exe 绝对路径，启用后提供高精度控件树与 Diff。",
+      "default": ""
+    },
+    {
+      "key": "perception.auto_watch",
+      "group": "perception",
+      "type": "bool",
+      "label": "开启收集流自动跟进",
+      "description": "在指引态下，收集流攒到用户操作 + 非视频区画面变化停稳后，打包触发下一轮反应流。",
+      "default": true
+    },
+    {
+      "key": "perception.proactive_probe",
+      "group": "perception",
+      "type": "bool",
+      "label": "启用 L1 影子语义裁判 (ephemeral_probe)",
+      "description": "空闲时收集流攒到高惊奇变化/新弹窗时，借前缀缓存问快模型是否需要提醒；返回 noop 直接丢弃、0 污染主记忆。",
+      "default": false
+    },
+    {
+      "key": "perception.proactive_max_calls_per_hour",
+      "group": "perception",
+      "type": "int",
+      "label": "L1 影子探测每小时预算上限",
+      "description": "防止持续动态画面意外高频消耗 API（参考 DeskDive 预算护栏）。",
+      "default": 30,
+      "min": 1,
+      "max": 300,
+      "step": 5
+    },
+    {
+      "key": "perception.surprise_threshold",
+      "group": "perception",
+      "type": "number",
+      "label": "网格惊奇度阈值 (%)",
+      "description": "类似柚子 _SurpriseDetector 灵敏度：越小越敏感，默认 5.0。",
+      "default": 5.0,
+      "min": 1.0,
+      "max": 30.0,
+      "step": 0.5
+    },
+    {
+      "key": "perception.buffer_ttl_sec",
+      "group": "perception",
+      "type": "number",
+      "label": "DeltaBuffer 变化桶过期时间 (s)",
+      "description": "未触发的变化在桶里超过该秒数自动淘汰（DROP），不占内存不攒旧账。",
+      "default": 18.0,
+      "min": 5.0,
+      "max": 60.0,
+      "step": 1.0
+    },
+    {
+      "key": "perception.settle_ms",
+      "group": "perception",
+      "type": "int",
+      "label": "画面停稳等待 (ms)",
+      "description": "连贯操作停下后等待多少毫秒才把桶打包 FIRE 给反应流。",
+      "default": 650,
+      "min": 250,
+      "max": 3000,
+      "step": 50
+    },
+    {
+      "key": "perception.self_action_mute_ms",
+      "group": "perception",
+      "type": "int",
+      "label": "自操作防自激窗口 (ms)",
+      "description": "Skyboard 自己执行点击/打字后多少毫秒内的变化自动标为自激并丢弃。",
+      "default": 1200,
+      "min": 200,
+      "max": 5000,
+      "step": 100
+    },
+    {
+      "key": "dsh_bridge.enabled",
+      "group": "dsh_bridge",
+      "type": "bool",
+      "label": "启用 DSH session-bus 联动",
+      "description": "开启后可通过 /handoff 或 dsh_handoff 工具与远端/本机 DSH 会话同步上下文。",
+      "default": false
+    },
+    {
+      "key": "dsh_bridge.bus_url",
+      "group": "dsh_bridge",
+      "type": "string",
+      "label": "DSH Session Bus URL",
+      "description": "例如 http://127.0.0.1:3082/api/session-bus",
+      "default": ""
+    },
+    {
+      "key": "dsh_bridge.session_id",
+      "group": "dsh_bridge",
+      "type": "string",
+      "label": "目标 DSH Session ID",
+      "description": "留空则按总线默认路由。",
+      "default": ""
+    }
+  ]
+}

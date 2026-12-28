@@ -66,8 +66,114 @@ VK_SPACE = 0x20
 VK_ESCAPE = 0x1B
 VK_RETURN = 0x0D
 VK_LBUTTON = 0x01
+VK_LSHIFT = 0xA0
+VK_RSHIFT = 0xA1
+VK_LCONTROL = 0xA2
 VK_RCONTROL = 0xA3
+VK_LMENU = 0xA4
+VK_RMENU = 0xA5
 VK_MENU = 0x12  # Alt
+VK_F8 = 0x77
+VK_F9 = 0x78
+VK_PAUSE = 0x13
+
+_HOTKEY_META: dict[str, tuple[str, int, str]] = {
+    # spec: (mode, vk_code, display_label)
+    "double_rctrl": ("double_mod", VK_RCONTROL, "双击右 Ctrl"),
+    "double_lctrl": ("double_mod", VK_LCONTROL, "双击左 Ctrl"),
+    "double_rshift": ("double_mod", VK_RSHIFT, "双击右 Shift"),
+    "double_lshift": ("double_mod", VK_LSHIFT, "双击左 Shift"),
+    "double_ralt": ("double_mod", VK_RMENU, "双击右 Alt"),
+    "double_lalt": ("double_mod", VK_LMENU, "双击左 Alt"),
+    "double_esc": ("double_key", VK_ESCAPE, "双击 Esc"),
+    "f8": ("single", VK_F8, "F8"),
+    "f9": ("single", VK_F9, "F9"),
+    "pause": ("single", VK_PAUSE, "Pause"),
+}
+
+
+def hotkey_display_name(spec: str) -> str:
+    s = (spec or "").strip().lower()
+    if s in _HOTKEY_META:
+        return _HOTKEY_META[s][2]
+    return spec or "未设置"
+
+
+class _TapDetector:
+    """Zero-hook polling detector for double-tap modifiers, double_esc, or single keys."""
+
+    # Common typing / chord keys that disqualify a modifier press from being a bare tap
+    _CHORD_VKS = (0x43, 0x56, 0x58, 0x5A, 0x41, 0x53, 0x46, 0x09, 0x20, 0x0D, 0x08)
+
+    def __init__(self, spec: str, double_tap_sec: float = 0.42):
+        self.spec = ""
+        self.mode = "none"
+        self.vk = 0
+        self.label = ""
+        self.double_tap_sec = max(0.20, double_tap_sec)
+        self._last = False
+        self._down_ts = 0.0
+        self._tap_ts = 0.0
+        self._dirty = False
+        self.configure(spec, double_tap_sec)
+
+    def configure(self, spec: str, double_tap_sec: float) -> None:
+        s = (spec or "").strip().lower()
+        self.spec = s
+        self.double_tap_sec = max(0.20, float(double_tap_sec))
+        if s in _HOTKEY_META:
+            self.mode, self.vk, self.label = _HOTKEY_META[s]
+        else:
+            self.mode, self.vk, self.label = "none", 0, (spec or "未设置")
+        self._last = False
+        self._down_ts = 0.0
+        self._tap_ts = 0.0
+        self._dirty = False
+
+    def _other_key_pressed(self) -> bool:
+        if user32 is None:
+            return False
+        for vk in self._CHORD_VKS:
+            if vk != self.vk and (user32.GetAsyncKeyState(vk) & 0x8000):
+                return True
+        # For Shift modifiers, also check A-Z / 0-9 so typing capital letters never triggers double_rshift!
+        if self.vk in (VK_LSHIFT, VK_RSHIFT):
+            for vk in range(0x30, 0x5B):
+                if user32.GetAsyncKeyState(vk) & 0x8000:
+                    return True
+        return False
+
+    def poll(self, now: float) -> bool:
+        if user32 is None or not self.vk:
+            return False
+        pressed = bool(user32.GetAsyncKeyState(self.vk) & 0x8000)
+        fired = False
+        if self.mode == "single":
+            if pressed and not self._last:
+                fired = True
+        elif self.mode == "double_key":
+            if pressed and not self._last:
+                if (now - self._tap_ts) < self.double_tap_sec:
+                    self._tap_ts = 0.0
+                    fired = True
+                else:
+                    self._tap_ts = now
+        elif self.mode == "double_mod":
+            if pressed and not self._last:
+                self._down_ts = now
+                self._dirty = False
+            elif pressed and self._last:
+                if self._other_key_pressed():
+                    self._dirty = True
+            elif not pressed and self._last:
+                if not self._dirty and (now - self._down_ts) < 0.30:
+                    if (now - self._tap_ts) < self.double_tap_sec:
+                        self._tap_ts = 0.0
+                        fired = True
+                    else:
+                        self._tap_ts = now
+        self._last = pressed
+        return fired
 
 CK_R, CK_G, CK_B = 2, 3, 4
 CK_COLORREF = (CK_B << 16) | (CK_G << 8) | CK_R
@@ -199,9 +305,18 @@ class ColorKeyOverlay(QWidget):
     human_action = pyqtSignal()
     alt_state_changed = pyqtSignal(bool)
 
-    def __init__(self, *, double_rctrl_ms: int = 420, default_fade_ms: int = 1800):
+    def __init__(
+        self,
+        *,
+        summon_key: str = "double_rctrl",
+        panic_key: str = "double_rshift",
+        double_tap_ms: int | None = None,
+        double_rctrl_ms: int = 420,
+        default_fade_ms: int = 1800,
+    ):
         super().__init__()
-        self.double_rctrl_sec = max(0.20, double_rctrl_ms / 1000.0)
+        tap_ms = double_tap_ms if double_tap_ms is not None else double_rctrl_ms
+        self.double_tap_sec = max(0.20, tap_ms / 1000.0)
         self.default_fade_sec = max(0.5, default_fade_ms / 1000.0)
         self._hwnd = 0
 
@@ -229,13 +344,12 @@ class ColorKeyOverlay(QWidget):
         self._current_alpha: int = 255
         self._summon_active: bool = False
 
-        # Key state machine (zero global hooks!)
+        # Configurable zero-hook key detectors
+        self._summon_det = _TapDetector(summon_key, self.double_tap_sec)
+        self._panic_det = _TapDetector(panic_key, self.double_tap_sec)
+        self.summon_label: str = hotkey_display_name(summon_key)
+        self.panic_label: str = hotkey_display_name(panic_key)
         self._last_esc = False
-        self._last_esc_ts = 0.0
-        self._last_rctrl = False
-        self._rctrl_down_ts = 0.0
-        self._rctrl_tap_ts = 0.0
-        self._rctrl_dirty = False
         self._last_lbtn = False
         self._last_enter = False
         self._last_alt = False
@@ -243,6 +357,22 @@ class ColorKeyOverlay(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._on_tick)
         self.timer.start(28)
+
+    def apply_hotkey_config(
+        self,
+        *,
+        summon_key: str,
+        panic_key: str,
+        double_tap_ms: int = 420,
+        default_fade_ms: int | None = None,
+    ) -> None:
+        self.double_tap_sec = max(0.20, int(double_tap_ms) / 1000.0)
+        if default_fade_ms is not None:
+            self.default_fade_sec = max(0.5, int(default_fade_ms) / 1000.0)
+        self._summon_det.configure(summon_key, self.double_tap_sec)
+        self._panic_det.configure(panic_key, self.double_tap_sec)
+        self.summon_label = hotkey_display_name(summon_key)
+        self.panic_label = hotkey_display_name(panic_key)
 
     def show_and_cloak(self):
         self.show()
@@ -344,19 +474,11 @@ class ColorKeyOverlay(QWidget):
     def to_rect(self, box: list[float]) -> QRectF:
         return QRectF(self.to_pt(box[0], box[1]), self.to_pt(box[2], box[3])).normalized()
 
-    def _other_key_pressed(self) -> bool:
-        if user32 is None:
-            return False
-        for vk in (0x43, 0x56, 0x58, 0x5A, 0x41, 0x53, 0x46, 0x09, 0x20):
-            if user32.GetAsyncKeyState(vk) & 0x8000:
-                return True
-        return False
-
     def _on_tick(self):
         self.pulse_phase = (self.pulse_phase + 0.16) % 6.28318
         now = time.monotonic()
 
-        # Smooth auto-fade for transient toasts (e.g. "双击 Esc 已清屏")
+        # Smooth auto-fade for transient toasts
         if self._fade_deadline > 0.0:
             rem = self._fade_deadline - now
             if rem <= 0.0:
@@ -372,47 +494,32 @@ class ColorKeyOverlay(QWidget):
         if user32 is None:
             return
 
-        # 1. Double-tap Right Ctrl (enters Summon/Sketch mode, OR submits if already in Summon mode!)
-        rc = bool(user32.GetAsyncKeyState(VK_RCONTROL) & 0x8000)
-        if rc and not self._last_rctrl:
-            self._rctrl_down_ts = now
-            self._rctrl_dirty = False
-        elif rc and self._last_rctrl:
-            if self._other_key_pressed():
-                self._rctrl_dirty = True
-        elif not rc and self._last_rctrl:
-            if not self._rctrl_dirty and (now - self._rctrl_down_ts) < 0.30:
-                if now - self._rctrl_tap_ts < self.double_rctrl_sec:
-                    self._rctrl_tap_ts = 0.0
-                    print("[Hotkey] Double Right-Ctrl!", flush=True)
-                    self.double_rctrl.emit()
-                else:
-                    self._rctrl_tap_ts = now
-        self._last_rctrl = rc
+        # 1. Configurable Summon / Submit hotkey (default: Double Right-Ctrl)
+        if self._summon_det.poll(now):
+            print(f"[Hotkey] Summon ({self._summon_det.spec})!", flush=True)
+            self.double_rctrl.emit()
 
-        # 2. Esc: single Esc cancels Summon mode; Double Esc panics & clears with auto-fading toast!
+        # 2. Esc ONLY cancels while Summon palette is open (never collides with Web/IDE Esc globally!)
         esc = bool(user32.GetAsyncKeyState(VK_ESCAPE) & 0x8000)
-        if esc and not self._last_esc:
-            if self._summon_active:
-                self.single_esc.emit()
-                self._last_esc_ts = now
-            elif now - self._last_esc_ts < 0.45:
-                print("[Panic] Double-Esc -> clear & auto-fade!", flush=True)
-                self.show_transient_toast("已清屏 ✓", "双击右 Ctrl 随时召唤", clear_annotations=True)
-                self.panic_cleared.emit()
-                self._last_esc_ts = 0.0
-            else:
-                self._last_esc_ts = now
+        if esc and not self._last_esc and self._summon_active:
+            self.single_esc.emit()
         self._last_esc = esc
 
-        # 3. Alt hold toggles temporary desktop passthrough while sketching
+        # 3. Configurable Global Panic / Clear hotkey (default: Double Right-Shift)
+        if not (self._summon_active and self._panic_det.spec == "double_esc"):
+            if self._panic_det.poll(now):
+                print(f"[Panic] {self._panic_det.spec} -> clear & auto-fade!", flush=True)
+                self.show_transient_toast("已清屏 ✓", f"{self.summon_label} 随时召唤", clear_annotations=True)
+                self.panic_cleared.emit()
+
+        # 4. Alt hold toggles temporary desktop passthrough while sketching
         alt = bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
         if alt != self._last_alt:
             self._last_alt = alt
             if self._summon_active:
                 self.alt_state_changed.emit(alt)
 
-        # 4. Human action gate for smart auto-advance
+        # 5. Human action gate for smart auto-advance
         lbtn = bool(user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000)
         ent = bool(user32.GetAsyncKeyState(VK_RETURN) & 0x8000)
         if not self._summon_active and ((lbtn and not self._last_lbtn) or (ent and not self._last_enter)):
@@ -625,6 +732,11 @@ class CommandPalette(QWidget):
         self.sketch_enabled = not self.sketch_enabled
         self._refresh_mode_btn()
         self.sketch_toggled.emit(self.sketch_enabled)
+
+    def set_hotkey_labels(self, summon_label: str) -> None:
+        self.input.setPlaceholderText(
+            f"输入指令，或直接左键圈画屏幕 → 回车 / 再{summon_label} 触发（Esc取消 · /ui 可视化配置）"
+        )
 
     def ensure_focus(self):
         if not self.isVisible():

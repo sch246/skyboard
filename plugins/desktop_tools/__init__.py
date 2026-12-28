@@ -221,3 +221,51 @@ def register(host) -> None:
         handler=lambda args, ctx: ctx.grab_av_recent(int(args.get("seconds") or 8)),
         plugin_id="desktop_tools",
     )
+
+    host.register_tool(
+        name="watch_ambient",
+        description="把当前屏幕上重复闪烁的背景动画/进度条/视频动态记入常态基线，避免收集流误触发。",
+        parameters={"type": "object", "properties": {}},
+        handler=lambda _args, ctx: ctx.watch_ambient(),
+        plugin_id="desktop_tools",
+    )
+
+    host.register_tool(
+        name="watch_mute",
+        description="静音指定 0..1000 区域（如视频播放器画面），使收集流忽略该区域变化；不传 box 或传空数组可清空所有静音区。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "box": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "description": "[x1, y1, x2, y2] 归一化 0..1000 区域；空数组表示清空静音区",
+                }
+            },
+        },
+        handler=lambda args, ctx: ctx.watch_mute(args.get("box")),
+        plugin_id="desktop_tools",
+    )
+
+    host.register_tool(
+        name="wait_screen",
+        description=(
+            "挂起一个非阻塞收集流哨兵：等待屏幕发生新变化(change)、变化后停稳(settle)、"
+            "或前台窗口标题出现指定关键字(window)时自动唤醒你，绝不死等轮询。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["change", "settle", "window"], "description": "等待条件"},
+                "window_contains": {"type": "string", "description": "mode=window 时要匹配的窗口标题关键字"},
+                "timeout_sec": {"type": "number", "description": "最长等待秒数（默认 30，最大 180）"},
+            },
+            "required": ["mode"],
+        },
+        handler=lambda args, ctx: ctx.wait_screen(
+            mode=str(args.get("mode") or "change"),
+            window_contains=str(args.get("window_contains") or ""),
+            timeout_sec=float(args.get("timeout_sec") or 30.0),
+        ),
+        plugin_id="desktop_tools",
+    )

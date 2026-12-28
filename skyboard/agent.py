@@ -35,6 +35,10 @@ SYSTEM_PROMPT = """你是运行在用户 Windows 桌面上的轻量活副驾驶 
 - 小图标看不清时，先调一次 `zoom_crop(box=[x1,y1,x2,y2])` 3x 放大看清再标。
 - Win10 开始菜单/任务栏会遮挡左下角标签：关键步骤、完整路径必须放进 `draw_overlay` 的 `top_toast` / `detail_line`（顶部安全区），必要时顺手填入 `clipboard_text` 自动帮用户复制！
 
+【感知与哨兵工具】
+- 收集流会自动把连贯变化打包成过程轨迹宫格与时间线；遇到背景动画误触发时可调 `watch_ambient` 记为常态，或用 `watch_mute(box=[...])` 静音视频区域。
+- 需要等待异步事件（如下载完成、弹窗出现、页面加载停稳）时调 `wait_screen(mode="change"|"settle"|"window", ...)`，绝不死等。
+
 【长期记忆与自我演化】
 - 遇到跨会话目标、重要约定或长任务进度，用 `memory_record` 记入意图树/记忆库；需要把重活交给主控 DSH 时用 `dsh_handoff`。
 - 用户要求改配置、装插件、或更新版本时，用 `patch_config` / `install_plugin` / `self_update`，改完后调用 `reboot_and_resume`（会自动语法预检并走 233 优雅重启无缝接续！）。
@@ -67,6 +71,8 @@ class SkyboardAgent:
         self.step_count: int = 0
         self.total_prompt_tokens: int = 0
         self.total_cached_tokens: int = 0
+        self.last_prompt_tokens: int = 0
+        self.compaction_count: int = 0
         self.last_overlay: OverlayDirective = OverlayDirective()
         self.logs_dir = root / "logs"
         self.logs_dir.mkdir(parents=True, exist_ok=True)
@@ -86,6 +92,7 @@ class SkyboardAgent:
         self.step_count = 0
         self.total_prompt_tokens = 0
         self.total_cached_tokens = 0
+        self.last_prompt_tokens = 0
         return old
 
     def seed_from_reboot(self, env: dict[str, Any]) -> None:
@@ -126,17 +133,64 @@ class SkyboardAgent:
                 if m["role"] == "user":
                     m["text"] = (m.get("text") or "") + f"\n[已省略旧截图 x{n}]"
 
-    def _maybe_trim_history(self) -> None:
-        max_turns = int((self.cfg.get("general") or {}).get("max_history_turns") or 16)
-        user_turns = sum(1 for m in self.messages if m["role"] == "user")
-        if user_turns <= max_turns:
+    def _estimate_message_tokens(self, m: dict[str, Any]) -> int:
+        txt = str(m.get("text") or m.get("content") or "")
+        cjk = sum(1 for ch in txt if "\u4e00" <= ch <= "\u9fff")
+        other = len(txt) - cjk
+        tok = int(cjk * 1.2 + other / 4.0) + 12
+        tok += len(m.get("images") or []) * 900
+        return tok
+
+    def _maybe_compact_history(self) -> None:
+        """
+        MiniSkydive-style hysteresis block compaction (90% -> 65% of context_soft_limit_tokens):
+        - Below 90% of soft limit (default 65536 -> ~59K): ZERO mutations -> 100% prefix KV cache hit!
+        - Once above 90%: compact evicted middle block ONCE down to ~65% target while preserving
+          recent tail and opening goal anchor, so subsequent turns lock back into prefix cache.
+        """
+        gen = self.cfg.get("general") or {}
+        soft_limit = max(8192, int(gen.get("context_soft_limit_tokens") or 65536))
+        target_ratio = max(0.30, min(0.85, float(gen.get("context_compact_target_ratio") or 0.65)))
+        msg_est = sum(self._estimate_message_tokens(m) for m in self.messages)
+        est_total = msg_est + 1800
+        current_tok = max(self.last_prompt_tokens, est_total)
+        if current_tok < int(soft_limit * 0.90) or len(self.messages) <= 8:
             return
-        summary = self.build_handoff_summary()
+
+        # Keep recent tail fitting within ~(target_ratio * 0.65) of soft_limit, minimum last 6 messages
+        tail_budget = int(soft_limit * target_ratio * 0.65)
+        scale = max(1.0, max(0.0, float(current_tok - 1800)) / max(1.0, float(msg_est)))
+        tail: list[dict[str, Any]] = []
+        used = 0
+        for m in reversed(self.messages):
+            t = int(self._estimate_message_tokens(m) * scale)
+            if tail and used + t > tail_budget and len(tail) >= 6:
+                break
+            tail.append(m)
+            used += t
+        tail.reverse()
+        # Ensure tail starts cleanly on a user turn (never orphan tool/assistant messages)
+        while tail and tail[0].get("role") != "user":
+            tail.pop(0)
+        evicted_count = len(self.messages) - len(tail)
+        if evicted_count <= 2:
+            return
+
+        evicted = self.messages[:evicted_count]
+        snippets: list[str] = [f"Goal: {self.goal or '(未指定)'}", f"Evicted {evicted_count} messages (compaction #{self.compaction_count + 1}):"]
+        for m in evicted:
+            role = m.get("role")
+            raw = str(m.get("text") or m.get("content") or "").strip().replace("\n", " ")
+            if raw:
+                snippets.append(f"- {role}: {raw[:140]}")
+        summary = "\n".join(snippets[:32])
         self.messages = [
-            {"role": "user", "text": f"[较早历史已折叠摘要]\n{summary}"},
-            {"role": "assistant", "text": "已记住较早进展，继续当前任务。"},
-            *self.messages[-6:],
+            {"role": "user", "text": f"[上下文水位达到 {current_tok}/{soft_limit}，已整块折叠较早历史]\n{summary}"},
+            {"role": "assistant", "text": "已记住较早进展与目标，继续当前任务。"},
+            *tail,
         ]
+        self.compaction_count += 1
+        self.last_prompt_tokens = sum(self._estimate_message_tokens(m) for m in self.messages) + 1800
 
     def run_turn(
         self,
@@ -153,28 +207,34 @@ class SkyboardAgent:
         tool_ctx: Any,
         on_status: Callable[[str], None] | None = None,
         refresh_screen_cb: Callable[[], tuple[str, str, list[int] | None, list[str]]] | None = None,
+        delta_timeline: str = "",
+        storyboard_b64: str = "",
     ) -> dict[str, Any]:
-        self.step_count += 1
-        if user_text and not self.goal:
-            self.goal = user_text
-
-        self._strip_older_images()
-        self._maybe_trim_history()
+        ephemeral = event_type == "proactive_probe"
+        if not ephemeral:
+            self.step_count += 1
+            if user_text and not self.goal:
+                self.goal = user_text
+            self._strip_older_images()
+            self._maybe_compact_history()
 
         # Compose lightweight dynamic observation for THIS turn only (system prompt remains immutable!)
-        obs: list[str] = [f"[Step #{self.step_count} | Event: {event_type} | Authority: {(self.cfg.get('general') or {}).get('authority', 'full')}]"]
+        step_label = self.step_count if not ephemeral else f"{self.step_count}+probe"
+        obs: list[str] = [f"[Step #{step_label} | Event: {event_type} | Authority: {(self.cfg.get('general') or {}).get('authority', 'full')}]"]
         if active_window:
             r_s = f" rect={active_win_rect}" if active_win_rect else ""
             obs.append(f"[当前前台窗口] {active_window}{r_s} ({screen_size[0]}x{screen_size[1]})")
         if user_stroke_boxes:
             obs.append(f"[用户荧光青画笔标注区域(0..1000)] {user_stroke_boxes}（图中青色手绘笔迹即为用户圈指位置）")
+        if delta_timeline:
+            obs.append(f"[收集流累积变化时间线]\n{delta_timeline}")
         if av_summary:
-            obs.append(f"[音视频环缓] {av_summary}")
+            obs.append(f"[双流感知状态] {av_summary}")
         if uia_controls:
             obs.append("[前台窗口 UIA 控件精确坐标(0..1000)]\n" + "\n".join(f"  {x}" for x in uia_controls[:40]))
 
         # Include compact memory overview ONLY on step 1 (keeps subsequent turns clean & cached)
-        if self.step_count == 1 and self.host.memory is not None:
+        if not ephemeral and self.step_count == 1 and self.host.memory is not None:
             try:
                 brief = self.host.memory.brief_context()
                 if brief:
@@ -186,38 +246,91 @@ class SkyboardAgent:
             obs.append(f"[用户指令] {user_text}")
         elif user_stroke_boxes:
             obs.append("[用户指令] （用户未打字，仅用荧光青画笔圈出了图中区域，请看懂所圈内容并直接回应或指引）")
+        elif event_type == "proactive_probe":
+            obs.append(
+                "[L1 影子探测] 收集流检测到显著画面变化。仅当确实需要主动提醒/协助用户（如报错、完成通知、明确卡点）时调用 draw_overlay；"
+                "否则直接只回复 `NOOP`（不调用任何工具），本次探测将无痕丢弃，不打扰用户。"
+            )
+        elif event_type == "wait_matched":
+            obs.append("[哨兵命中] 你之前设置的 wait_screen 条件已触发，请看收集流时间线与最新画面汇报或推进。")
+        elif event_type == "wait_timeout":
+            obs.append("[哨兵超时] wait_screen 等待超时，请看当前画面简短告知用户现状。")
         elif event_type == "auto_advance":
-            obs.append("[事件] 用户刚完成了操作且非视频区画面已变化并稳定。请核对上一步是否完成，推进下一步或宣布完成。")
+            obs.append("[收集流触发] 用户操作后画面变化已停稳。请结合过程轨迹与最新画面核对上一步是否完成，推进下一步或宣布完成。")
         elif event_type == "manual_next":
             obs.append("[事件] 用户主动触发查看下一步，请看当前画面推进或宣布完成。")
         elif event_type == "reboot_resume":
             obs.append("[事件] 233 重启已完成，请确认新状态并接着处理重启前未完的任务，用 draw_overlay 告知用户。")
 
         user_msg: dict[str, Any] = {"role": "user", "text": "\n".join(obs)}
+        imgs: list[dict[str, str]] = []
+        if storyboard_b64:
+            imgs.append({"label": "delta_storyboard_2x2 (chronological motion summary, do NOT click coordinates from this)", "b64": storyboard_b64})
         if image_b64:
-            user_msg["images"] = [{"label": "current_screen", "b64": image_b64}]
-        self.messages.append(user_msg)
+            imgs.append({"label": "current_screen (full-res 0..1000 coordinate frame)", "b64": image_b64})
+        if imgs:
+            user_msg["images"] = imgs
+
+        # Ephemeral probe runs against a shallow copy of self.messages so NOOP leaves main KV-cache 100% untouched!
+        working_msgs = [*self.messages, user_msg] if ephemeral else self.messages
+        if not ephemeral:
+            self.messages.append(user_msg)
 
         tools = self.host.tool_schemas()
         max_rounds = int((self.cfg.get("general") or {}).get("max_tool_rounds") or 4)
         overlay_presented: OverlayDirective | None = None
-        tool_ctx.set_overlay_sink(lambda d: _set_overlay_box(d))
-
         overlay_box: list[OverlayDirective | None] = [None]
 
         def _set_overlay_box(d: OverlayDirective):
             overlay_box[0] = d
+
+        tool_ctx.set_overlay_sink(_set_overlay_box)
 
         total_latency_ms = 0
         last_usage: dict[str, int] = {}
         final_text = ""
 
         for round_idx in range(max_rounds + 1):
-            turn = self.provider.generate(SYSTEM_PROMPT, self.messages, tools)
+            turn = self.provider.generate(SYSTEM_PROMPT, working_msgs, tools)
             total_latency_ms += turn.latency_ms
             last_usage = turn.usage
             self.total_prompt_tokens += turn.usage.get("prompt", 0)
             self.total_cached_tokens += turn.usage.get("cached", 0)
+            if not ephemeral and turn.usage.get("prompt"):
+                self.last_prompt_tokens = int(turn.usage["prompt"])
+
+            # Ephemeral probe returning NOOP with zero tools -> discard silently, zero memory pollution!
+            if ephemeral and round_idx == 0 and not turn.tool_calls:
+                cleaned = (turn.text or "").strip().upper()
+                if not cleaned or cleaned.startswith("NOOP"):
+                    return {
+                        "ok": True,
+                        "noop": True,
+                        "episode_id": self.episode_id,
+                        "step": self.step_count,
+                        "provider": self.provider_name,
+                        "model": self.provider.model,
+                        "latency_ms": total_latency_ms,
+                        "usage": last_usage,
+                    }
+                # Decided to speak! Commit the probe turn into real session history now.
+                self.step_count += 1
+                self._strip_older_images()
+                self._maybe_compact_history()
+                self.messages.append(user_msg)
+                working_msgs = self.messages
+                ephemeral = False
+                if turn.usage.get("prompt"):
+                    self.last_prompt_tokens = int(turn.usage["prompt"])
+            elif ephemeral and round_idx == 0 and turn.tool_calls:
+                self.step_count += 1
+                self._strip_older_images()
+                self._maybe_compact_history()
+                self.messages.append(user_msg)
+                working_msgs = self.messages
+                ephemeral = False
+                if turn.usage.get("prompt"):
+                    self.last_prompt_tokens = int(turn.usage["prompt"])
 
             asst_msg: dict[str, Any] = {
                 "role": "assistant",
@@ -229,7 +342,7 @@ class SkyboardAgent:
             }
             if turn.raw_gemini_parts is not None:
                 asst_msg["_gemini_parts"] = turn.raw_gemini_parts
-            self.messages.append(asst_msg)
+            working_msgs.append(asst_msg)
 
             if not turn.tool_calls:
                 final_text = turn.text
@@ -250,6 +363,8 @@ class SkyboardAgent:
                     ex_imgs = []
                 else:
                     try:
+                        if spec.modifies_desktop and hasattr(tool_ctx, "mark_self_action"):
+                            tool_ctx.mark_self_action()
                         out = spec.handler(tc.arguments, tool_ctx)
                         ex_imgs = out.pop("_extra_images", []) if isinstance(out, dict) else []
                         res_obj = out
@@ -259,7 +374,7 @@ class SkyboardAgent:
                         res_obj = {"ok": False, "error": str(e)}
                         ex_imgs = []
 
-                self.messages.append({
+                working_msgs.append({
                     "role": "tool",
                     "tool_call_id": tc.id,
                     "name": tc.name,
@@ -276,7 +391,7 @@ class SkyboardAgent:
                 time.sleep(0.50)
                 new_b64, new_win, new_rect, new_uia = refresh_screen_cb()
                 self._strip_older_images()
-                self.messages.append({
+                working_msgs.append({
                     "role": "user",
                     "text": f"[操作后新画面] 前台窗口={new_win} rect={new_rect} UIA={len(new_uia)}项",
                     "images": [{"label": "post_action_screen", "b64": new_b64}],

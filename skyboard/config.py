@@ -16,14 +16,27 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "default_provider": "deepseek",
         "authority": "full",
         "auto_watch": True,
+        "context_soft_limit_tokens": 65536,
+        "context_compact_target_ratio": 0.65,
         "toast_fade_ms": 1800,
         "max_tool_rounds": 4,
-        "max_history_turns": 16,
+        "max_history_turns": 64,
         "cua_helper_path": "",
     },
     "hotkey": {
-        "double_rctrl_window_ms": 420,
+        "summon": "double_rctrl",
+        "panic": "double_rshift",
+        "double_tap_window_ms": 420,
         "fallback_combo": "ctrl+alt+space",
+    },
+    "perception": {
+        "auto_watch": True,
+        "proactive_probe": False,
+        "proactive_max_calls_per_hour": 30,
+        "surprise_threshold": 5.0,
+        "buffer_ttl_sec": 18.0,
+        "settle_ms": 650,
+        "self_action_mute_ms": 1200,
     },
     "providers": {
         "deepseek": {
@@ -85,6 +98,12 @@ def load_config(path: Path) -> dict[str, Any]:
     merged = _deep_merge(DEFAULT_CONFIG, raw)
     if "providers" in raw and isinstance(raw["providers"], dict) and raw["providers"]:
         merged["providers"] = copy.deepcopy(raw["providers"])
+    # Legacy alias compatibility
+    hk = merged.get("hotkey") or {}
+    if "double_rctrl_window_ms" in hk and "double_tap_window_ms" not in (raw.get("hotkey") or {}):
+        hk["double_tap_window_ms"] = hk["double_rctrl_window_ms"]
+    if "auto_watch" in (raw.get("general") or {}) and "auto_watch" not in (raw.get("perception") or {}):
+        merged.setdefault("perception", {})["auto_watch"] = bool(raw["general"]["auto_watch"])
     return merged
 
 
@@ -234,6 +253,54 @@ def resolve_api_key(prov: dict[str, Any], root: Path | None = None) -> str:
         if val:
             return val
     return ""
+
+
+def get_config_key(cfg: dict[str, Any], dotted_key: str, default: Any = None) -> Any:
+    cur: Any = cfg
+    for p in [x.strip() for x in dotted_key.split(".") if x.strip()]:
+        if isinstance(cur, dict) and p in cur:
+            cur = cur[p]
+        else:
+            return default
+    return cur
+
+
+def load_merged_schema(root: Path, cfg: dict[str, Any]) -> dict[str, Any]:
+    """Load core `config_schema.json` and append any plugin-declared `config_schema` fields."""
+    core_path = Path(__file__).resolve().parent / "config_schema.json"
+    schema = json.loads(core_path.read_text(encoding="utf-8")) if core_path.exists() else {"version": 1, "groups": [], "fields": []}
+    groups = list(schema.get("groups") or [])
+    fields = list(schema.get("fields") or [])
+    group_ids = {g.get("id") for g in groups}
+
+    user_rel = (cfg.get("plugins") or {}).get("user_plugins_dir") or "user_plugins"
+    for base in (root / "plugins", root / user_rel):
+        if not base.is_dir():
+            continue
+        for child in sorted(base.iterdir()):
+            mf = child / "plugin.json"
+            if not mf.exists():
+                continue
+            try:
+                meta = json.loads(mf.read_text(encoding="utf-8"))
+                p_fields = meta.get("config_schema") or []
+                if p_fields:
+                    gid = f"plugin_{meta.get('id') or child.name}"
+                    if gid not in group_ids:
+                        groups.append({
+                            "id": gid,
+                            "title": f"插件 · {meta.get('name') or child.name}",
+                            "description": str(meta.get("description") or ""),
+                        })
+                        group_ids.add(gid)
+                    for pf in p_fields:
+                        if isinstance(pf, dict) and pf.get("key"):
+                            item = dict(pf)
+                            item.setdefault("group", gid)
+                            fields.append(item)
+            except Exception:
+                continue
+    return {"version": schema.get("version", 1), "groups": groups, "fields": fields}
 
 
 def redacted_config(cfg: dict[str, Any]) -> dict[str, Any]:
