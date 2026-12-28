@@ -79,7 +79,7 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
 def load_config(path: Path) -> dict[str, Any]:
     if not path.exists():
         return copy.deepcopy(DEFAULT_CONFIG)
-    raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    raw = tomllib.loads(path.read_text(encoding="utf-8-sig"))
     # For providers, preserve user-defined providers cleanly without forcing unused defaults
     merged = _deep_merge(DEFAULT_CONFIG, raw)
     if "providers" in raw and isinstance(raw["providers"], dict) and raw["providers"]:
