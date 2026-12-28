@@ -27,8 +27,8 @@ def register(host) -> None:
     host.register_tool(
         name="draw_overlay",
         description=(
-            "在屏幕隐身穿透层绘制画圈/亮框/箭头/气泡指引，并在屏幕顶部安全区显示提示卡片（可选自动复制文本到剪贴板）。"
-            "这是你向用户呈现最终结果或教学画圈的主通道。"
+            "更新屏幕顶部安全区的文字提示卡片（可选自动复制文本到剪贴板），并在需要指路时绘制画圈/亮框/箭头/气泡指引。"
+            "注意：普通聊天、问答、解释、确认进度时不要画框，annotations 留空 [] 或省略即可；仅当明确要指明屏幕具体控件位置时才填 annotations。"
         ),
         parameters={
             "type": "object",
@@ -38,12 +38,13 @@ def register(host) -> None:
                     "enum": ["guiding", "done", "need_input"],
                     "description": "guiding=还有后续步骤需跟进; done=本步/任务完成; need_input=等待用户回答",
                 },
-                "top_toast": {"type": "string", "description": "顶部安全区主标题（<=36字，直说行动或结论）"},
-                "detail_line": {"type": "string", "description": "可选第二行补充（如完整路径/下一步说明）"},
+                "top_toast": {"type": "string", "description": "顶部安全区主标题（<=48字，直说结论或行动）"},
+                "detail_line": {"type": "string", "description": "可选第二行补充（如完整路径/详细解释/下一步说明）"},
                 "clipboard_text": {"type": "string", "description": "可选，自动写入系统剪贴板的路径或命令"},
-                "transient": {"type": "boolean", "description": "纯简短确认提示时可设 true，1.8秒后自动渐隐"},
+                "transient": {"type": "boolean", "description": "仅用于极短暂的系统状态确认；普通对话回答请保持 false"},
                 "annotations": {
                     "type": "array",
+                    "description": "可选屏幕标注。普通对话/问答/解释必须留空 []！只有需要指出具体按钮/区域位置时才填写。",
                     "items": {
                         "type": "object",
                         "properties": {

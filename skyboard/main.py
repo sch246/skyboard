@@ -234,11 +234,18 @@ class SkyboardController:
         self.palette.set_hotkey_labels(self.overlay.summon_label)
         self._schema_fields: list[dict[str, Any]] = self._load_schema_fields()
         self._history_path: Path = self.state_dir / "input_history.jsonl"
+        self._reply_history_path: Path = self.state_dir / "reply_history.jsonl"
         self._input_history: list[dict[str, Any]] = self._load_input_history()
-        self._last_reply_title: str = ""
-        self._last_reply_detail: str = ""
+        self._reply_history: list[dict[str, Any]] = self._load_reply_history()
+        self._last_banner_title: str = ""
+        self._last_banner_detail: str = ""
+        if self._reply_history:
+            last_r = self._reply_history[-1]
+            self._last_banner_title = str(last_r.get("reply") or "")
+            self._last_banner_detail = str(last_r.get("detail") or "")
         self.palette.set_completer(self._complete_slash_command)
         self.palette.set_history_provider(self._search_input_history)
+        self.palette.set_reply_history_provider(self._search_reply_history)
 
         # Plugins & Agent
         self.tool_ctx = _ToolRuntimeContext(self)
@@ -277,6 +284,8 @@ class SkyboardController:
         self.palette.cancelled.connect(self.cancel_summon)
         self.palette.sketch_toggled.connect(self.on_sketch_toggled)
         self.palette.clear_strokes_clicked.connect(self.overlay.clear_user_strokes)
+        self.palette.reply_previewed.connect(self._on_reply_previewed)
+        self.palette.reply_copied.connect(lambda txt: set_clipboard_text(txt))
 
         self.sig.auto_advance_fired.connect(self.on_auto_advance)
         self.sig.gate_fired.connect(self.on_gate_fired)
@@ -425,6 +434,118 @@ class SkyboardController:
 
         scored.sort(key=lambda x: (x[0], x[1]))
         return [x[2] for x in scored[:50]]
+
+    def _load_reply_history(self) -> list[dict[str, Any]]:
+        """Load append-only JSONL assistant reply history (auto-seeded from logs/episodes.jsonl)."""
+        records: list[dict[str, Any]] = []
+        try:
+            if self._reply_history_path.exists():
+                for ln in self._reply_history_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    try:
+                        obj = json.loads(ln)
+                        if isinstance(obj, dict) and str(obj.get("reply") or "").strip():
+                            records.append(obj)
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        if not records:
+            ep_log = self.root / "logs" / "episodes.jsonl"
+            if ep_log.exists():
+                try:
+                    for ln in ep_log.read_text(encoding="utf-8", errors="ignore").splitlines()[-300:]:
+                        obj = json.loads(ln)
+                        rep = str(obj.get("top_toast") or "").strip()
+                        if rep and rep != "已完成":
+                            records.append({
+                                "ts": str(obj.get("ts") or ""),
+                                "user": str(obj.get("user_text") or "").strip(),
+                                "reply": rep,
+                                "detail": str(obj.get("detail_line") or "").strip(),
+                                "provider": str(obj.get("provider") or ""),
+                                "episode_id": str(obj.get("episode_id") or ""),
+                            })
+                except Exception:
+                    pass
+        return records[-2000:]
+
+    def _record_reply_history(self, *, user_text: str, reply: str, detail: str) -> None:
+        rep = (reply or "").strip()
+        if not rep:
+            return
+        rec: dict[str, Any] = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "user": (user_text or "").strip()[:160],
+            "reply": rep[:200],
+            "detail": (detail or "").strip()[:300],
+            "provider": self.agent.provider_name,
+            "episode_id": self.agent.episode_id,
+        }
+        self._reply_history.append(rec)
+        try:
+            self._reply_history_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._reply_history_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            if len(self._reply_history) > 3000:
+                self._reply_history = self._reply_history[-2000:]
+                tmp = self._reply_history_path.with_suffix(".jsonl.tmp")
+                tmp.write_text(
+                    "\n".join(json.dumps(r, ensure_ascii=False) for r in self._reply_history) + "\n",
+                    encoding="utf-8",
+                )
+                tmp.replace(self._reply_history_path)
+        except Exception:
+            pass
+
+    def _search_reply_history(self, query: str = "") -> list[dict[str, Any]]:
+        """Search Skyboard's assistant replies (newest first, matching reply, detail, or user question)."""
+        q = (query or "").strip().lower()
+        q_tokens = [tok for tok in q.split() if tok]
+        today = time.strftime("%Y-%m-%d")
+        scored: list[tuple[int, int, dict[str, Any]]] = []
+        for idx, rec in enumerate(self._reply_history):
+            rep = str(rec.get("reply") or "").strip()
+            det = str(rec.get("detail") or "").strip()
+            uq = str(rec.get("user") or "").strip()
+            if not rep:
+                continue
+            r_low, d_low, u_low = rep.lower(), det.lower(), uq.lower()
+            if not q:
+                tier = 0
+            elif q in r_low:
+                tier = 0
+            elif q in d_low or q in u_low:
+                tier = 1
+            elif len(q_tokens) > 1 and all(tok in r_low or tok in d_low or tok in u_low for tok in q_tokens):
+                tier = 2
+            else:
+                continue
+            ts = str(rec.get("ts") or "")
+            if ts.startswith(today) and len(ts) >= 16:
+                ts_short = ts[11:16]
+            elif len(ts) >= 10:
+                ts_short = ts[5:10]
+            else:
+                ts_short = ""
+            scored.append((tier, -idx, {"reply": rep, "detail": det, "user": uq, "ts_short": ts_short}))
+        scored.sort(key=lambda x: (x[0], x[1]))
+        return [x[2] for x in scored[:40]]
+
+    def _on_reply_previewed(self, title: str, detail: str) -> None:
+        """Preview highlighted historical reply right in the top HUD banner; empty restores latest."""
+        if not title and not detail:
+            if self._last_banner_title:
+                self.overlay.set_banner_text(self._last_banner_title, self._last_banner_detail)
+            return
+        self.overlay.set_banner_text(title, detail)
+        if self.palette.isVisible():
+            geo = QApplication.primaryScreen().geometry()
+            min_y = geo.y() + self.overlay.banner_bottom_y()
+            if self.palette.y() < min_y:
+                self.palette.move(self.palette.x(), min_y)
 
     def _load_schema_fields(self) -> list[dict[str, Any]]:
         try:
@@ -725,6 +846,10 @@ class SkyboardController:
         self.prev_hwnd = win32gui.GetForegroundWindow() if hasattr(ctypes, "windll") else 0
         self.prev_title = win32gui.GetWindowText(self.prev_hwnd) if self.prev_hwnd else ""
         self.overlay.clear_user_strokes()
+        # Seamless continuity: keep the existing top HUD banner untouched; if it was cleared/faded
+        # earlier, quietly restore the last reply banner right above the input bar!
+        if not self.overlay.top_toast and not self.overlay.busy_text and self._last_banner_title:
+            self.overlay.set_banner_text(self._last_banner_title, self._last_banner_detail)
         self.overlay.set_summon_active(True)
 
         cua_s = "CUA在线" if self.cua.ready else "CUA离线"
@@ -736,14 +861,10 @@ class SkyboardController:
         )
         st = (
             f"{self.agent.provider_name}({self.agent.provider.model}) · {cua_s} · {tok_s} · "
-            f"清屏:{self.overlay.panic_label} · /ui /set /toml /status /probe /new /reboot /quit"
+            f"↓回答历史 · ↑输入历史 · /命令补全 · {self.overlay.panic_label}清屏"
         )
         self.catcher.activate_catcher()
-        self.palette.summon(
-            st,
-            last_reply_title=self._last_reply_title,
-            last_reply_detail=self._last_reply_detail,
-        )
+        self.palette.summon(st, anchor_y=self.overlay.banner_bottom_y())
 
     def cancel_summon(self) -> None:
         if not self.summon_open:
@@ -888,8 +1009,8 @@ class SkyboardController:
             self.av.disarm_watch()
             self.av.cancel_wait_sentinel()
             self.agent.reset_episode()
-            self._last_reply_title = ""
-            self._last_reply_detail = ""
+            self._last_banner_title = ""
+            self._last_banner_detail = ""
             self.overlay.show_transient_toast("已开启全新对话 ✓", f"{self.overlay.summon_label} 说出新目标或圈画", clear_annotations=True)
             return
         if low == "/auto on":
@@ -1044,6 +1165,7 @@ class SkyboardController:
                 )
                 res["_source_event_id"] = source_event_id
                 res["_event_type"] = event_type
+                res["_user_text"] = user_text
                 self.sig.step_done.emit(gen, res)
             except Exception as e:
                 if not silent_busy:
@@ -1089,8 +1211,13 @@ class SkyboardController:
 
         sub = f"{detail} | {hint}" if detail else hint
         banner = f"{ms/1000:.1f}s{cache_tag} · {ov.top_toast}"
-        self._last_reply_title = ov.top_toast
-        self._last_reply_detail = detail
+        self._last_banner_title = banner
+        self._last_banner_detail = sub
+        self._record_reply_history(
+            user_text=str(res.get("_user_text") or ""),
+            reply=ov.top_toast,
+            detail=detail,
+        )
         print(
             f"[Turn #{res.get('step')}] {ms}ms tok={usage.get('prompt',0)}(c={usage.get('cached',0)})/{usage.get('output',0)} "
             f"st={ov.status} ann={len(ov.annotations)} toast={ov.top_toast!r}",

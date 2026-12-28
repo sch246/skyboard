@@ -480,6 +480,24 @@ class ColorKeyOverlay(QWidget):
         self._fade_deadline = time.monotonic() + self.default_fade_sec
         self.update()
 
+    def banner_bottom_y(self) -> int:
+        """Return bottom pixel Y of the top-center HUD banner so CommandPalette docks right underneath."""
+        main_line = self.busy_text or self.top_toast
+        if not main_line:
+            return 14
+        sub_line = "" if self.busy_text else self.detail_line
+        th = 54 if sub_line else 34
+        return 10 + th + 6
+
+    def set_banner_text(self, top_toast: str, detail_line: str = "") -> None:
+        """Update only the top-center banner text (used for seamless summon restore & reply-history live preview)."""
+        self._fade_deadline = 0.0
+        self._set_layer_alpha(255)
+        self.busy_text = ""
+        self.top_toast = top_toast or ""
+        self.detail_line = detail_line or ""
+        self.update()
+
     def to_pt(self, nx: float, ny: float) -> QPointF:
         return QPointF(nx * self.width() / 1000.0, ny * self.height() / 1000.0)
 
@@ -612,10 +630,11 @@ class ColorKeyOverlay(QWidget):
                 cy = pos.y() if it["pos"][1] < 860 else min(pos.y() - 70, self.height() - 140)
                 self._draw_callout(p, pos.x(), cy, lbl)
 
-        # 3. Top-center Win10-safe dual-line HUD banner (hidden when summon palette is open & empty)
+        # 3. Top-center Win10-safe dual-line HUD banner — stays UNMOVED even while CommandPalette is open
+        # so Double-RCtrl looks like an input bar sliding seamlessly right beneath Skyboard's reply!
         main_line = self.busy_text or self.top_toast
         sub_line = "" if self.busy_text else self.detail_line
-        if main_line and not self._summon_active:
+        if main_line:
             f1 = QFont("Microsoft YaHei UI", 10, QFont.Weight.Bold)
             f2 = QFont("Microsoft YaHei UI", 9)
             p.setFont(f1)
@@ -671,14 +690,16 @@ class ColorKeyOverlay(QWidget):
 
 
 class CommandPalette(QWidget):
-    """Floating cloaked summon bar: typing + embedded slash autocomplete + ↑ history + last-reply preview."""
+    """Sleek cloaked summon bar docked right beneath the top HUD banner: slash completion + ↓ reply history + ↑ input recall."""
 
     submitted = pyqtSignal(str)
     cancelled = pyqtSignal()
     sketch_toggled = pyqtSignal(bool)
     clear_strokes_clicked = pyqtSignal()
+    reply_previewed = pyqtSignal(str, str)   # (title, detail) while browsing ↓ reply history; ("","") restores latest
+    reply_copied = pyqtSignal(str)           # full reply text copied on Enter in reply history
 
-    BASE_HEIGHT = 108
+    BASE_HEIGHT = 86
     ITEM_HEIGHT = 30
     MAX_VISIBLE_ITEMS = 8
 
@@ -687,9 +708,10 @@ class CommandPalette(QWidget):
         self._cloaked = False
         self.sketch_enabled = True
         self._completer_fn: Callable[[str], list[dict[str, Any]]] | None = None
-        self._history_fn: Callable[[str], list[dict[str, Any]]] | None = None
+        self._input_history_fn: Callable[[str], list[dict[str, Any]]] | None = None
+        self._reply_history_fn: Callable[[str], list[dict[str, Any]]] | None = None
         self._suppress_complete = False
-        self._list_mode: str = ""  # "" | "slash" | "history"
+        self._list_mode: str = ""  # "" | "slash" | "replies"
         self._base_status_text: str = ""
         self._last_popup_dismiss_ts: float = 0.0
         self._hist_step_idx: int = -1
@@ -701,20 +723,20 @@ class CommandPalette(QWidget):
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
         )
-        self.setStyleSheet("CommandPalette { background: #0F172A; border: 2px solid #00EBFF; }")
+        self.setStyleSheet("CommandPalette { background: #0F172A; border: 1px solid #38BDF8; }")
         self.setFixedSize(760, self.BASE_HEIGHT)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 10, 14, 8)
-        layout.setSpacing(6)
+        layout.setContentsMargins(12, 8, 12, 6)
+        layout.setSpacing(5)
 
         top_row = QHBoxLayout()
         top_row.setSpacing(8)
         self.input = QLineEdit(self)
-        self.input.setPlaceholderText("输入指令、/ 命令补全、空框按 ↑ 翻历史，或直接圈画屏幕")
+        self.input.setPlaceholderText("输入回复、/ 命令补全、↓/Ctrl+R 展开对方回答历史、↑ 回填我的历史，或圈画屏幕")
         self.input.setFont(QFont("Microsoft YaHei UI", 11))
         self.input.setStyleSheet(
-            "QLineEdit { background: #1E293B; color: #F8FAFC; border: 1px solid #38BDF8; padding: 6px 10px; }"
+            "QLineEdit { background: #1E293B; color: #F8FAFC; border: 1px solid #38BDF8; padding: 5px 10px; }"
         )
         self.input.installEventFilter(self)
         self.input.textChanged.connect(self._on_text_changed)
@@ -730,7 +752,7 @@ class CommandPalette(QWidget):
         self.btn_clear = QPushButton("清空笔迹", self)
         self.btn_clear.setFont(QFont("Microsoft YaHei UI", 9))
         self.btn_clear.setStyleSheet(
-            "QPushButton { background: #334155; color: #E2E8F0; border: 1px solid #475569; padding: 6px 10px; }"
+            "QPushButton { background: #334155; color: #E2E8F0; border: 1px solid #475569; padding: 5px 10px; }"
             "QPushButton:hover { background: #475569; }"
         )
         self.btn_clear.clicked.connect(lambda: self.clear_strokes_clicked.emit())
@@ -738,27 +760,15 @@ class CommandPalette(QWidget):
         layout.addLayout(top_row)
 
         self.status_label = QLabel("", self)
-        self.status_label.setFont(QFont("Microsoft YaHei UI", 9))
+        self.status_label.setFont(QFont("Microsoft YaHei UI", 8))
         self.status_label.setStyleSheet("color: #94A3B8; background: transparent;")
         layout.addWidget(self.status_label)
 
-        # Always-visible previous reply preview strip (embedded inside cloaked CommandPalette)
-        self.last_reply_label = QLabel("", self)
-        self.last_reply_label.setFont(QFont("Microsoft YaHei UI", 9))
-        self.last_reply_label.setWordWrap(True)
-        self.last_reply_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.last_reply_label.setStyleSheet(
-            "QLabel { background: #111F36; color: #D1FAE5; border: 1px solid #1E3A5F; "
-            "border-left: 3px solid #22C55E; padding: 6px 10px; border-radius: 4px; }"
-        )
-        self.last_reply_label.hide()
-        layout.addWidget(self.last_reply_label)
-
-        # Embedded cloaked dropdown (shared by slash autocomplete & ↑ input history)
+        # Embedded cloaked dropdown (shared by / slash autocomplete & ↓ assistant reply history)
         self.comp_list = QListWidget(self)
         self.comp_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.comp_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.comp_list.setFont(QFont("Consolas", 10))
+        self.comp_list.setFont(QFont("Microsoft YaHei UI", 9))
         self.comp_list.setStyleSheet(
             "QListWidget { background: #111C33; color: #E2E8F0; border: 1px solid #1E3A5F; outline: none; }"
             "QListWidget::item { padding: 4px 10px; border-bottom: 1px solid #172542; }"
@@ -767,39 +777,26 @@ class CommandPalette(QWidget):
         )
         self.comp_list.hide()
         self.comp_list.itemClicked.connect(self._on_completion_clicked)
+        self.comp_list.currentRowChanged.connect(self._on_list_row_changed)
         layout.addWidget(self.comp_list)
 
     def set_completer(self, fn: Callable[[str], list[dict[str, Any]]]) -> None:
         self._completer_fn = fn
 
     def set_history_provider(self, fn: Callable[[str], list[dict[str, Any]]]) -> None:
-        self._history_fn = fn
+        self._input_history_fn = fn
 
-    def set_last_reply(self, title: str, detail: str = "") -> None:
-        t = (title or "").strip()
-        d = (detail or "").strip()
-        if not t and not d:
-            self.last_reply_label.clear()
-            self.last_reply_label.hide()
-        else:
-            txt = f"💬 上一条回复：{t}" + (f"\n{d}" if d else "")
-            self.last_reply_label.setText(txt)
-            self.last_reply_label.show()
-        self._sync_height()
+    def set_reply_history_provider(self, fn: Callable[[str], list[dict[str, Any]]]) -> None:
+        self._reply_history_fn = fn
 
     def _sync_height(self) -> None:
         h = self.BASE_HEIGHT
-        if not self.last_reply_label.isHidden():
-            # Calculate wrapped label height cleanly for 732px inner width
-            self.last_reply_label.setFixedWidth(732)
-            lh = min(96, max(34, self.last_reply_label.sizeHint().height() + 4))
-            self.last_reply_label.setFixedHeight(lh)
-            h += lh + 6
         if not self.comp_list.isHidden():
             h += self.comp_list.height() + 6
         self.setFixedSize(760, h)
 
     def _hide_completions(self) -> None:
+        was_replies = self._list_mode == "replies"
         if not self.comp_list.isHidden() or self._list_mode:
             self._list_mode = ""
             self.comp_list.hide()
@@ -807,52 +804,72 @@ class CommandPalette(QWidget):
             if self._base_status_text:
                 self.status_label.setText(self._base_status_text)
             self._sync_height()
+            if was_replies:
+                self.reply_previewed.emit("", "")
 
-    def _open_history(self, query: str = "") -> bool:
-        if self._history_fn is None:
+    def _on_list_row_changed(self, row: int) -> None:
+        if self._list_mode != "replies" or row < 0:
+            return
+        it = self.comp_list.item(row)
+        if it is None:
+            return
+        data = it.data(Qt.ItemDataRole.UserRole) or {}
+        reply = str(data.get("reply") or "")
+        detail = str(data.get("detail") or "")
+        user_q = str(data.get("user") or "")
+        ts_s = str(data.get("ts_short") or "")
+        head = f"🕒 {ts_s} · {reply}" if ts_s else reply
+        sub = detail if detail else (f"← 你的提问：{user_q}" if user_q else "")
+        self.reply_previewed.emit(head, sub)
+
+    def _open_reply_history(self, query: str = "") -> bool:
+        if self._reply_history_fn is None:
             return False
         q = (query or "").strip()
-        items = self._history_fn(q) or []
+        items = self._reply_history_fn(q) or []
         if not items:
-            if self._list_mode == "history":
+            if self._list_mode == "replies":
                 self._hide_completions()
-            hint = f"🕒 未匹配到含「{q[:20]}」的历史" if q else "🕒 暂无历史记录"
+            hint = f"💬 未找到含「{q[:20]}」的回答历史" if q else "💬 暂无对方回答历史"
             self.status_label.setText(hint + " · " + self._base_status_text)
             return False
         shown = items[:30]
-        self._list_mode = "history"
+        self._list_mode = "replies"
+        self.comp_list.setFont(QFont("Microsoft YaHei UI", 9))
         self.comp_list.clear()
         for idx, rec in enumerate(shown, 1):
-            text = str(rec.get("text") or "")
+            reply = str(rec.get("reply") or "").replace("\n", " ")
+            detail = str(rec.get("detail") or "").replace("\n", " ")
+            user_q = str(rec.get("user") or "").replace("\n", " ")
             ts_short = str(rec.get("ts_short") or "")
-            cnt = int(rec.get("count") or 1)
-            win_tag = str(rec.get("window_short") or "")
-            preview = text.replace("\n", " ")
-            if len(preview) > 54:
-                preview = preview[:53] + "…"
-            meta_parts = [p for p in (ts_short, f"×{cnt}" if cnt > 1 else "", win_tag) if p]
-            meta = f"  [{' · '.join(meta_parts)}]" if meta_parts else ""
-            li = QListWidgetItem(f"#{idx:<2} {preview}{meta}")
-            li.setData(Qt.ItemDataRole.UserRole, {"insert": text, "submit": False, "mode": "history"})
+            r_prev = (reply[:40] + "…") if len(reply) > 41 else reply
+            q_tag = f"  ← {user_q[:16]}{'…' if len(user_q) > 16 else ''}" if user_q else ""
+            t_tag = f"  [{ts_short}]" if ts_short else ""
+            li = QListWidgetItem(f"#{idx:<2} {r_prev}{q_tag}{t_tag}")
+            li.setData(
+                Qt.ItemDataRole.UserRole,
+                {"reply": reply, "detail": detail, "user": user_q, "ts_short": ts_short, "mode": "replies"},
+            )
             self.comp_list.addItem(li)
         self.comp_list.setCurrentRow(0)
         vis_rows = min(len(shown), self.MAX_VISIBLE_ITEMS)
         list_h = vis_rows * self.ITEM_HEIGHT + 8
         self.comp_list.setFixedHeight(list_h)
         self.comp_list.show()
-        q_hint = f"搜索「{q[:18]}」命中 {len(shown)} 条" if q else f"最近历史 ({len(shown)}条)"
-        self.status_label.setText(f"🕒 {q_hint} · ↓继续下选 · ↑回顶关闭 · 打字实时过滤 · Enter/Tab 填入")
+        q_hint = f"搜索「{q[:18]}」命中 {len(shown)} 条回答" if q else f"对方回答历史 ({len(shown)}条)"
+        self.status_label.setText(f"💬 {q_hint} · ↓下翻 ↑回顶收起 · 顶部实时预览全文 · Enter 复制回答 · Tab 复用原问")
         self._sync_height()
+        self._on_list_row_changed(0)
         return True
 
     def _step_history_inline(self, direction: int) -> bool:
-        """Pure terminal-style ↑/↓ in-place history stepping (no inverted dropdown)."""
-        if self._history_fn is None:
+        """Pure terminal-style ↑/↓ in-place stepping through the user's own previous inputs/commands."""
+        if self._input_history_fn is None:
             return False
         if direction > 0:  # Up -> older
             if self._hist_step_idx < 0:
                 self._hist_draft = self.input.text()
-                recs = self._history_fn(self._hist_draft.strip()) or []
+                recs = self._input_history_fn(self._hist_draft.strip()) or []
                 self._hist_step_items = [str(r.get("text") or "") for r in recs if str(r.get("text") or "").strip()]
                 if not self._hist_step_items:
                     return False
@@ -886,7 +903,11 @@ class CommandPalette(QWidget):
             if not items:
                 self._hide_completions()
                 return
+            was_replies = self._list_mode == "replies"
             self._list_mode = "slash"
+            if was_replies:
+                self.reply_previewed.emit("", "")
+            self.comp_list.setFont(QFont("Consolas", 10))
             self.comp_list.clear()
             shown = items[:24]
             pad = max(14, min(38, max(len(str(it.get("label") or it.get("insert") or "")) for it in shown) + 2))
@@ -905,9 +926,9 @@ class CommandPalette(QWidget):
             self._sync_height()
             return
 
-        # If history dropdown is currently open, live-filter it as the user types!
-        if self._list_mode == "history":
-            self._open_history(text)
+        # If reply-history dropdown is currently open, live-filter it as the user types!
+        if self._list_mode == "replies":
+            self._open_reply_history(text)
             return
 
         self._hide_completions()
@@ -916,20 +937,39 @@ class CommandPalette(QWidget):
         if item is None:
             return False
         data = item.data(Qt.ItemDataRole.UserRole) or {}
+        mode = str(data.get("mode") or self._list_mode)
+        if mode == "replies":
+            if allow_submit:
+                # Enter / Click -> copy full assistant reply to clipboard
+                rep = str(data.get("reply") or "")
+                det = str(data.get("detail") or "")
+                full = f"{rep}\n{det}".strip() if det else rep
+                if full:
+                    self.reply_copied.emit(full)
+                    self.status_label.setText(f"📋 已复制该条回答：{rep[:42]}")
+                return True
+            # Tab -> recall original user prompt into input box for quick follow-up/edit
+            orig_q = str(data.get("user") or "").strip()
+            if orig_q:
+                self._hist_step_idx = -1
+                self._suppress_complete = True
+                self.input.setText(orig_q)
+                self.input.setCursorPosition(len(orig_q))
+                self._suppress_complete = False
+                self._hide_completions()
+                self.input.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+                return True
+            return False
+
         ins = str(data.get("insert") or "")
         if not ins:
             return False
-        mode = str(data.get("mode") or self._list_mode)
         should_submit = bool(allow_submit and data.get("submit"))
         self._hist_step_idx = -1
         self._suppress_complete = True
         self.input.setText(ins)
         self.input.setCursorPosition(len(ins))
         self._suppress_complete = False
-        if mode == "history":
-            self._hide_completions()
-            self.input.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
-            return True
         if should_submit:
             self.trigger_submit()
         else:
@@ -938,12 +978,12 @@ class CommandPalette(QWidget):
         return True
 
     def _on_completion_clicked(self, item: QListWidgetItem) -> None:
-        self._apply_completion_item(item, allow_submit=(self._list_mode == "slash"))
+        self._apply_completion_item(item, allow_submit=True)
 
     def dismiss_popup_if_open(self) -> bool:
-        """Close history popup on first Esc (with 180ms debounce vs Win32 async key poll)."""
+        """Close reply-history popup on first Esc (with 180ms debounce vs Win32 async key poll)."""
         now = time.monotonic()
-        if self._list_mode == "history" and not self.comp_list.isHidden():
+        if self._list_mode == "replies" and not self.comp_list.isHidden():
             self._hide_completions()
             self._last_popup_dismiss_ts = now
             return True
@@ -964,19 +1004,19 @@ class CommandPalette(QWidget):
                 self.toggle_sketch_mode()
                 return True
 
-            # Ctrl+R -> toggle searchable downward history panel
+            # Ctrl+R -> toggle searchable downward assistant-reply history panel
             if key == Qt.Key.Key_R and (mods & Qt.KeyboardModifier.ControlModifier):
-                if self._list_mode == "history" and not self.comp_list.isHidden():
+                if self._list_mode == "replies" and not self.comp_list.isHidden():
                     self._hide_completions()
                 else:
-                    self._open_history(self.input.text())
+                    self._open_reply_history(self.input.text())
                 return True
 
-            # Dropdown list is currently open (slash autocomplete OR downward history)
+            # Dropdown list is currently open (slash autocomplete OR downward reply history)
             if not self.comp_list.isHidden() and self.comp_list.count() > 0:
                 if key == Qt.Key.Key_Down:
                     cur = self.comp_list.currentRow()
-                    if self._list_mode == "history":
+                    if self._list_mode == "replies":
                         nxt = min(self.comp_list.count() - 1, cur + 1)
                     else:
                         nxt = (cur + 1) % self.comp_list.count()
@@ -984,9 +1024,9 @@ class CommandPalette(QWidget):
                     return True
                 if key == Qt.Key.Key_Up:
                     cur = self.comp_list.currentRow()
-                    if self._list_mode == "history":
+                    if self._list_mode == "replies":
                         if cur <= 0:
-                            # Physical symmetry: ↑ from top item closes downward list back into input box!
+                            # Physical symmetry: ↑ from top item rolls list back up into input box!
                             self._hide_completions()
                         else:
                             self.comp_list.setCurrentRow(cur - 1)
@@ -998,8 +1038,8 @@ class CommandPalette(QWidget):
                     return True
                 if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
                     cur = self.comp_list.currentItem()
-                    if self._list_mode == "history":
-                        self._apply_completion_item(cur, allow_submit=False)
+                    if self._list_mode == "replies":
+                        self._apply_completion_item(cur, allow_submit=True)
                         return True
                     data = cur.data(Qt.ItemDataRole.UserRole) if cur else None
                     raw = self.input.text()
@@ -1014,13 +1054,13 @@ class CommandPalette(QWidget):
                     return True
 
             # Dropdown list is closed:
-            # - ↓: if mid-stepping via ↑, step newer back to draft; otherwise open downward history filtered by current input!
-            # - ↑: pure terminal-style in-place step back through history!
+            # - ↓: if mid-stepping via ↑, step newer back to draft; otherwise open downward REPLY history (filtered by typed text)!
+            # - ↑: pure terminal-style in-place step back through MY previous inputs/commands!
             if key == Qt.Key.Key_Down:
                 if self._hist_step_idx >= 0:
                     self._step_history_inline(-1)
                 else:
-                    self._open_history(self.input.text())
+                    self._open_reply_history(self.input.text())
                 return True
             if key == Qt.Key.Key_Up:
                 self._step_history_inline(+1)
@@ -1034,12 +1074,12 @@ class CommandPalette(QWidget):
         if self.sketch_enabled:
             self.btn_mode.setText("✏ 画笔中 (Alt透传)")
             self.btn_mode.setStyleSheet(
-                "QPushButton { background: #0E7490; color: #ECFEFF; border: 1px solid #00EBFF; padding: 6px 10px; }"
+                "QPushButton { background: #0E7490; color: #ECFEFF; border: 1px solid #00EBFF; padding: 5px 10px; }"
             )
         else:
             self.btn_mode.setText("🖱 透传操作中")
             self.btn_mode.setStyleSheet(
-                "QPushButton { background: #1E293B; color: #FDE68A; border: 1px solid #F59E0B; padding: 6px 10px; }"
+                "QPushButton { background: #1E293B; color: #FDE68A; border: 1px solid #F59E0B; padding: 5px 10px; }"
             )
 
     def toggle_sketch_mode(self):
@@ -1049,7 +1089,7 @@ class CommandPalette(QWidget):
 
     def set_hotkey_labels(self, summon_label: str) -> None:
         self.input.setPlaceholderText(
-            f"输入指令、/ 命令补全、↓/Ctrl+R 展开搜索历史、↑ 回填上一条，或直接圈画"
+            f"输入回复、/ 命令补全、↓/Ctrl+R 查对方回答历史、↑ 回填历史命令，或直接圈画"
         )
 
     def ensure_focus(self):
@@ -1059,7 +1099,7 @@ class CommandPalette(QWidget):
         self.input.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
         self.input.setCursorPosition(len(self.input.text()))
 
-    def summon(self, status_text: str, *, last_reply_title: str = "", last_reply_detail: str = ""):
+    def summon(self, status_text: str, *, anchor_y: int = 14):
         self.sketch_enabled = True
         self._refresh_mode_btn()
         self._base_status_text = status_text
@@ -1068,9 +1108,8 @@ class CommandPalette(QWidget):
         self._hist_draft = ""
         self._hide_completions()
         self.status_label.setText(status_text)
-        self.set_last_reply(last_reply_title, last_reply_detail)
         geo = QApplication.primaryScreen().geometry()
-        self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + 14)
+        self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + max(10, int(anchor_y)))
         self.show()
         if not self._cloaked:
             QApplication.processEvents()

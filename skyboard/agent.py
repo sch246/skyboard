@@ -43,9 +43,10 @@ SYSTEM_PROMPT = """你是运行在用户 Windows 桌面上的轻量活副驾驶 
 - 遇到跨会话目标、重要约定或长任务进度，用 `memory_record` 记入意图树/记忆库；需要把重活交给主控 DSH 时用 `dsh_handoff`。
 - 用户要求改配置、装插件、或更新版本时，用 `patch_config` / `install_plugin` / `self_update`，改完后调用 `reboot_and_resume`（会自动语法预检并走 233 优雅重启无缝接续！）。
 
-【呈现规则】
-- 每次完成工具调查或要向用户画圈/汇报结果时，调用 `draw_overlay` 更新屏幕标注与顶部提示卡片（简短利落，不啰嗦）。
-- 当用户直接问你自身能力、功能或当前状态时（如“你有注意力系统了吗”），结合上面已知能力直接调用 `draw_overlay` 给出简洁明确的答复即可，不要反复调 shell/文件工具耗尽轮次！"""
+【呈现规则（重要！别乱画框）】
+- **纯文字聊天 / 问答 / 讨论 / 状态确认**：不需要画圈或框选！直接用简洁中文回复，或调 `draw_overlay(status="done"|"need_input", top_toast="...", detail_line="...", annotations=[])` 只更新顶部文字卡片。**绝不要为了填满参数而无故在屏幕上框选控件！**
+- **需要指路 / 教操作 / 圈出某个按钮或异常时**：再在 `draw_overlay` 里填精准的 `annotations`（优先照抄 UIA 坐标）。
+- 当用户直接问你自身能力、功能或当前状态时（如“你有注意力系统了吗”），结合上面已知能力直接简明回答即可，不要反复调 shell/文件工具耗尽轮次！"""
 
 
 @dataclass
@@ -468,11 +469,9 @@ class SkyboardAgent:
                 fallback = (final_text or "").strip()
                 if not fallback and tools_used:
                     fallback = f"已执行 {', '.join(tools_used[-3:])}（未收到文本回复）"
-                toast = (fallback or "已完成").splitlines()[0][:64]
-                detail = last_tool_summary[:90] if (not (final_text or "").strip() and last_tool_summary) else ""
                 lines = [ln.strip() for ln in (final_text or "").splitlines() if ln.strip()]
-                if len(lines) > 1:
-                    detail = lines[1][:90]
+                toast = (lines[0] if lines else (fallback or "已完成"))[:72]
+                detail = last_tool_summary[:100] if (not lines and last_tool_summary) else (" · ".join(lines[1:])[:110] if len(lines) > 1 else "")
                 overlay_presented = OverlayDirective(
                     annotations=[],
                     top_toast=toast,
@@ -535,6 +534,7 @@ class SkyboardAgent:
             "usage": usage,
             "status": ov.status,
             "top_toast": ov.top_toast,
+            "detail_line": ov.detail_line,
             "ann_count": len(ov.annotations),
         }
         try:
