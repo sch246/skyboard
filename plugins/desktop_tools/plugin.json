@@ -1,0 +1,8 @@
+{
+  "id": "desktop_tools",
+  "name": "Windows Desktop Canvas & CUA Tools",
+  "version": "0.1.0",
+  "description": "Overlay presentation (draw_overlay), 3x zoom_crop, UIA inspection, file/shell actions, CUA click/type/key, and 30s AV ring snapshot.",
+  "entry": "__init__.py",
+  "capabilities": ["overlay", "uia", "desktop_control", "av_ring"]
+}

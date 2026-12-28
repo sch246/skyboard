@@ -1,0 +1,59 @@
+# Skyboard Configuration Template
+# Copy this file to `skyboard.toml` (gitignored) and customize as needed.
+
+[general]
+default_provider = "deepseek"
+authority = "full"             # "full" = autonomous local tools allowed; "guide" = highlight-only unless asked
+auto_watch = true              # human-action-gated screen-diff auto-advance (video-playback safe)
+toast_fade_ms = 1800           # auto-fade transient toasts (e.g. Double-Esc cleared) to 100% transparent
+max_tool_rounds = 4            # max autonomous tool rounds per user trigger
+max_history_turns = 16         # trim/compact only after this many turns (keeps KV cache hot!)
+cua_helper_path = ""           # optional path to official dsh-cua-windows.exe
+
+[hotkey]
+double_rctrl_window_ms = 420   # double-tap Right Ctrl triggers Summon/Sketch mode (never conflicts with uTools Alt+Space)
+fallback_combo = "ctrl+alt+space"
+
+[providers.deepseek]
+kind = "openai_compat"
+base_url = "https://api.deepseek.com/v1"
+api_key_env = "DEEPSEEK_API_KEY"
+model = "deepseek-chat"        # supports native vision & automatic prefix KV cache; switch to any model ID
+supports_vision = true
+proxy = ""
+temperature = 0.1
+max_tokens = 1400
+
+[providers.gemini_flash]
+kind = "gemini"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+api_key_env = "GEMINI_API_KEY"
+model = "gemini-3-flash-preview"
+supports_vision = true
+thinking_level = "MINIMAL"
+proxy = ""                     # e.g. "http://127.0.0.1:7890" if needed
+temperature = 0.1
+max_tokens = 1400
+
+[providers.local_ollama]
+kind = "openai_compat"
+base_url = "http://127.0.0.1:11434/v1"
+api_key = "ollama"
+model = "qwen2.5vl:7b"
+supports_vision = true
+proxy = ""
+
+[memory]
+backend = "local"              # "local" or "dsh" (syncs with local/remote DSH session-bus & intent tree)
+local_dir = "state/memory"
+
+[dsh_bridge]
+enabled = false
+bus_url = ""                   # e.g. "http://127.0.0.1:3082/api/session-bus" or remote Tailscale URL
+session_id = ""                # optional target DSH session id
+auth_token_env = ""            # optional bearer token env var
+
+[plugins]
+enabled = ["memory_intent", "desktop_tools", "self_ops"]
+user_plugins_dir = "user_plugins"
+registry_url = ""              # optional GitHub raw manifest JSON URL for plugin discovery

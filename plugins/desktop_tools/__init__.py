@@ -1,0 +1,223 @@
+# -*- coding: utf-8 -*-
+"""Desktop overlay, zoom_crop, UIA inspection, file/shell, input, and AV-ring tools."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from skyboard.agent import OverlayDirective
+
+
+def register(host) -> None:
+    def _draw_overlay(args: dict[str, Any], ctx: Any) -> dict[str, Any]:
+        directive = OverlayDirective(
+            annotations=list(args.get("annotations") or []),
+            top_toast=str(args.get("top_toast") or ""),
+            detail_line=str(args.get("detail_line") or ""),
+            clipboard_text=str(args.get("clipboard_text") or ""),
+            status=str(args.get("status") or "done"),
+            transient=bool(args.get("transient", False)),
+        )
+        ctx.emit_overlay(directive)
+        return {"ok": True, "presented": directive.top_toast, "annotations": len(directive.annotations)}
+
+    host.register_tool(
+        name="draw_overlay",
+        description=(
+            "在屏幕隐身穿透层绘制画圈/亮框/箭头/气泡指引，并在屏幕顶部安全区显示提示卡片（可选自动复制文本到剪贴板）。"
+            "这是你向用户呈现最终结果或教学画圈的主通道。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "enum": ["guiding", "done", "need_input"],
+                    "description": "guiding=还有后续步骤需跟进; done=本步/任务完成; need_input=等待用户回答",
+                },
+                "top_toast": {"type": "string", "description": "顶部安全区主标题（<=36字，直说行动或结论）"},
+                "detail_line": {"type": "string", "description": "可选第二行补充（如完整路径/下一步说明）"},
+                "clipboard_text": {"type": "string", "description": "可选，自动写入系统剪贴板的路径或命令"},
+                "transient": {"type": "boolean", "description": "纯简短确认提示时可设 true，1.8秒后自动渐隐"},
+                "annotations": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "type": {"type": "string", "enum": ["circle", "box", "arrow", "callout"]},
+                            "center": {"type": "array", "items": {"type": "integer"}},
+                            "radius": {"type": "integer"},
+                            "box": {"type": "array", "items": {"type": "integer"}},
+                            "from": {"type": "array", "items": {"type": "integer"}},
+                            "to": {"type": "array", "items": {"type": "integer"}},
+                            "pos": {"type": "array", "items": {"type": "integer"}},
+                            "label": {"type": "string"},
+                            "color": {"type": "string"},
+                        },
+                        "required": ["type"],
+                    },
+                },
+            },
+            "required": ["status", "top_toast"],
+        },
+        handler=_draw_overlay,
+        plugin_id="desktop_tools",
+    )
+
+    host.register_tool(
+        name="zoom_crop",
+        description="从 1080p 原图 3x 无损放大局部区域并叠加精细 0..1000 全局刻度，用来精瞄小图标或小字。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "box": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "description": "[x1, y1, x2, y2] 归一化 0..1000 区域",
+                }
+            },
+            "required": ["box"],
+        },
+        handler=lambda args, ctx: ctx.zoom_crop(args.get("box") or [0, 0, 500, 500]),
+        plugin_id="desktop_tools",
+    )
+
+    host.register_tool(
+        name="cua_uia",
+        description="通过官方 Windows UIA 桥读取指定应用或当前前台窗口的精确控件列表及 0..1000 归一化坐标。",
+        parameters={
+            "type": "object",
+            "properties": {"app_query": {"type": "string", "description": "可选应用名关键字，空则读当前前台窗口"}},
+        },
+        handler=lambda args, ctx: ctx.cua_uia(str(args.get("app_query") or "")),
+        plugin_id="desktop_tools",
+    )
+
+    def _inspect_path(args: dict[str, Any], _ctx: Any) -> dict[str, Any]:
+        p = Path(os.path.expandvars(str(args.get("path") or ""))).expanduser()
+        if not p.exists():
+            return {"ok": True, "exists": False, "path": str(p)}
+        if p.is_dir():
+            entries = [x.name for x in list(p.iterdir())[:25]]
+            return {"ok": True, "exists": True, "is_dir": True, "path": str(p), "entries": entries}
+        return {"ok": True, "exists": True, "is_file": True, "path": str(p), "size": p.stat().st_size}
+
+    host.register_tool(
+        name="inspect_path",
+        description="检查本机文件或目录是否存在并列出前 25 项。",
+        parameters={
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+        },
+        handler=_inspect_path,
+        plugin_id="desktop_tools",
+    )
+
+    def _open_path(args: dict[str, Any], _ctx: Any) -> dict[str, Any]:
+        p = os.path.expandvars(str(args.get("path") or ""))
+        if os.name == "nt":
+            if args.get("select") and Path(p).exists():
+                subprocess.Popen(["explorer.exe", f"/select,{p}"])
+            else:
+                os.startfile(p)  # type: ignore[attr-defined]
+            return {"ok": True, "opened": p}
+        return {"ok": False, "error": "open_path is supported on Windows desktop"}
+
+    host.register_tool(
+        name="open_path",
+        description="直接打开本地目录/选中文件（explorer /select）、打开网址或启动程序。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "select": {"type": "boolean", "description": "true 时在资源管理器中直接选中该文件"},
+            },
+            "required": ["path"],
+        },
+        handler=_open_path,
+        plugin_id="desktop_tools",
+        modifies_desktop=True,
+    )
+
+    def _run_shell(args: dict[str, Any], _ctx: Any) -> dict[str, Any]:
+        cmd = str(args.get("command") or "")
+        cp = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=12, encoding="utf-8", errors="replace")
+        return {"ok": cp.returncode == 0, "rc": cp.returncode, "stdout": cp.stdout[:1200], "stderr": cp.stderr[:400]}
+
+    host.register_tool(
+        name="run_shell",
+        description="执行简短本机命令（查状态、打开系统设置等）。",
+        parameters={
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"],
+        },
+        handler=_run_shell,
+        plugin_id="desktop_tools",
+        modifies_desktop=True,
+    )
+
+    host.register_tool(
+        name="cua_click",
+        description="直接点击屏幕归一化 0..1000 坐标 [x, y]（仅在用户要求代点且权限为 full 时使用）。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "x": {"type": "integer"},
+                "y": {"type": "integer"},
+                "double": {"type": "boolean"},
+                "right": {"type": "boolean"},
+            },
+            "required": ["x", "y"],
+        },
+        handler=lambda args, ctx: ctx.cua_click(
+            int(args.get("x", 500)), int(args.get("y", 500)),
+            bool(args.get("double", False)), bool(args.get("right", False)),
+        ),
+        plugin_id="desktop_tools",
+        modifies_desktop=True,
+    )
+
+    host.register_tool(
+        name="cua_type",
+        description="通过剪贴板向当前焦点输入框粘贴文本（可选回车）。",
+        parameters={
+            "type": "object",
+            "properties": {"text": {"type": "string"}, "enter": {"type": "boolean"}},
+            "required": ["text"],
+        },
+        handler=lambda args, ctx: ctx.cua_type(str(args.get("text") or ""), bool(args.get("enter", False))),
+        plugin_id="desktop_tools",
+        modifies_desktop=True,
+    )
+
+    host.register_tool(
+        name="cua_key",
+        description="发送按键或快捷键组合（如 enter/escape/tab/r/f5 + ctrl/alt/shift/win）。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "key": {"type": "string"},
+                "modifiers": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["key"],
+        },
+        handler=lambda args, ctx: ctx.cua_key(str(args.get("key") or "enter"), list(args.get("modifiers") or [])),
+        plugin_id="desktop_tools",
+        modifies_desktop=True,
+    )
+
+    host.register_tool(
+        name="grab_av_recent",
+        description="从 30s 音视频环形缓存抽取最近几秒的关键画面帧和系统音频摘要。",
+        parameters={
+            "type": "object",
+            "properties": {"seconds": {"type": "integer", "description": "回看秒数 (1..25)"}},
+        },
+        handler=lambda args, ctx: ctx.grab_av_recent(int(args.get("seconds") or 8)),
+        plugin_id="desktop_tools",
+    )

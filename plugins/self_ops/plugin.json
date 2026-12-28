@@ -1,0 +1,8 @@
+{
+  "id": "self_ops",
+  "name": "Self-Config, Plugin Installer & 233 Reboot Continuation",
+  "version": "0.1.0",
+  "description": "Lets Skyboard safely inspect/patch its own config, install plugins, pull updates, validate with supervisor --check, and self-reboot (exit 233) with task continuation.",
+  "entry": "__init__.py",
+  "capabilities": ["self_config", "self_update", "plugin_install", "reboot_233"]
+}

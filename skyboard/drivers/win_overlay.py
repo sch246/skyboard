@@ -1,0 +1,628 @@
+# -*- coding: utf-8 -*-
+"""
+Windows 10/11 Bidirectional Screen Canvas & Smooth Auto-Fade HUD:
+- ColorKeyOverlay: WDA_EXCLUDEFROMCAPTURE (0x11) + LWA_COLORKEY click-through layer rendering:
+  * AI's red/green circles, boxes, arrows, callouts, and top-center anti-occlusion banner;
+  * User's vivid cyan freehand sketch strokes (drawn live during Summon/Sketch mode);
+  * Smooth whole-window alpha fade-out (LWA_COLORKEY | LWA_ALPHA) for transient toasts (e.g. Double-Esc cleared!).
+- SketchCatcher: WDA_EXCLUDEFROMCAPTURE + LWA_ALPHA (subtle 5% tint) full-screen non-activating mouse catcher
+  shown ONLY during Summon-Sketch mode so the user can sketch anywhere while typing in CommandPalette,
+  right-click to undo a stroke, or toggle passthrough (or hold Alt) to interact with desktop windows underneath!
+- CommandPalette: WDA_EXCLUDEFROMCAPTURE top floating bar; Enter OR a 2nd Double-tap Right Ctrl submits,
+  Esc cancels cleanly.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.wintypes as wt
+import math
+import time
+
+from PyQt6.QtCore import QAbstractNativeEventFilter, QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QBrush, QColor, QFont, QPainter, QPen
+from PyQt6.QtWidgets import QApplication, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
+
+if hasattr(ctypes, "windll"):
+    import win32con
+    import win32gui
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.SetWindowDisplayAffinity.argtypes = [wt.HWND, wt.DWORD]
+    user32.SetWindowDisplayAffinity.restype = wt.BOOL
+    user32.GetWindowDisplayAffinity.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+    user32.GetWindowDisplayAffinity.restype = wt.BOOL
+    user32.SetLayeredWindowAttributes.argtypes = [wt.HWND, wt.COLORREF, wt.BYTE, wt.DWORD]
+    user32.SetLayeredWindowAttributes.restype = wt.BOOL
+else:
+    user32 = None
+    kernel32 = None
+
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
+LWA_COLORKEY = 0x00000001
+LWA_ALPHA = 0x00000002
+WM_HOTKEY = 0x0312
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_NOREPEAT = 0x4000
+VK_SPACE = 0x20
+VK_ESCAPE = 0x1B
+VK_RETURN = 0x0D
+VK_LBUTTON = 0x01
+VK_RCONTROL = 0xA3
+VK_MENU = 0x12  # Alt
+
+CK_R, CK_G, CK_B = 2, 3, 4
+CK_COLORREF = (CK_B << 16) | (CK_G << 8) | CK_R
+CK_QCOLOR = QColor(CK_R, CK_G, CK_B)
+
+
+def cloak_window(widget: QWidget, name: str) -> tuple[bool, int]:
+    hwnd = int(widget.winId()) & 0xFFFFFFFF
+    if user32 is None:
+        return False, hwnd
+    kernel32.SetLastError(0)
+    ok = bool(user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE))
+    err = int(kernel32.GetLastError()) if not ok else 0
+    got = wt.DWORD(0)
+    user32.GetWindowDisplayAffinity(hwnd, ctypes.byref(got))
+    print(f"[Cloak] {name} hwnd=0x{hwnd:x} ok={ok} err={err} readback=0x{got.value:x}", flush=True)
+    return ok, hwnd
+
+
+class SketchCatcher(QWidget):
+    """Non-focus-stealing subtle veil catching mouse strokes during Summon-Sketch mode."""
+
+    stroke_started = pyqtSignal(float, float)   # norm 0..1000
+    stroke_moved = pyqtSignal(float, float)
+    stroke_ended = pyqtSignal()
+    undo_requested = pyqtSignal()
+
+    def __init__(self):
+        super().__init__()
+        self._cloaked = False
+        self._drawing = False
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        geo = QApplication.primaryScreen().geometry()
+        self.setGeometry(geo)
+
+    def paintEvent(self, _ev):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(6, 18, 36))
+        p.end()
+
+    def activate_catcher(self):
+        self.setGeometry(QApplication.primaryScreen().geometry())
+        self.show()
+        if not self._cloaked and user32 is not None:
+            QApplication.processEvents()
+            _, hwnd = cloak_window(self, "SketchCatcher")
+            ex = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+            ex |= win32con.WS_EX_LAYERED | win32con.WS_EX_NOACTIVATE
+            win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, ex)
+            user32.SetLayeredWindowAttributes(hwnd, 0, 14, LWA_ALPHA)
+            cloak_window(self, "SketchCatcher(post-layered)")
+            self._cloaked = True
+
+    def deactivate_catcher(self):
+        self._drawing = False
+        self.hide()
+
+    def _norm(self, pos) -> tuple[float, float]:
+        w = max(1, self.width())
+        h = max(1, self.height())
+        return (pos.x() * 1000.0 / w, pos.y() * 1000.0 / h)
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self._drawing = True
+            nx, ny = self._norm(ev.position())
+            self.stroke_started.emit(nx, ny)
+        elif ev.button() == Qt.MouseButton.RightButton:
+            self.undo_requested.emit()
+
+    def mouseMoveEvent(self, ev):
+        if self._drawing:
+            nx, ny = self._norm(ev.position())
+            self.stroke_moved.emit(nx, ny)
+
+    def mouseReleaseEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton and self._drawing:
+            self._drawing = False
+            self.stroke_ended.emit()
+
+
+class ColorKeyOverlay(QWidget):
+    """Always-click-through cloaked canvas for AI annotations, user cyan strokes, and auto-fade top banner."""
+
+    double_rctrl = pyqtSignal()
+    single_esc = pyqtSignal()
+    panic_cleared = pyqtSignal()
+    human_action = pyqtSignal()
+    alt_state_changed = pyqtSignal(bool)
+
+    def __init__(self, *, double_rctrl_ms: int = 420, default_fade_ms: int = 1800):
+        super().__init__()
+        self.double_rctrl_sec = max(0.20, double_rctrl_ms / 1000.0)
+        self.default_fade_sec = max(0.5, default_fade_ms / 1000.0)
+        self._hwnd = 0
+
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowTransparentForInput
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self.setGeometry(QApplication.primaryScreen().geometry())
+
+        self.annotations: list[dict] = []
+        self.user_strokes: list[list[tuple[float, float]]] = []
+        self.top_toast: str = ""
+        self.detail_line: str = ""
+        self.busy_text: str = ""
+        self.pulse_phase: float = 0.0
+
+        # Smooth fade-out state for transient toasts
+        self._fade_deadline: float = 0.0
+        self._fade_duration: float = 0.55
+        self._current_alpha: int = 255
+        self._summon_active: bool = False
+
+        # Key state machine (zero global hooks!)
+        self._last_esc = False
+        self._last_esc_ts = 0.0
+        self._last_rctrl = False
+        self._rctrl_down_ts = 0.0
+        self._rctrl_tap_ts = 0.0
+        self._rctrl_dirty = False
+        self._last_lbtn = False
+        self._last_enter = False
+        self._last_alt = False
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._on_tick)
+        self.timer.start(28)
+
+    def show_and_cloak(self):
+        self.show()
+        QApplication.processEvents()
+        _, hwnd = cloak_window(self, "ColorKeyOverlay")
+        self._hwnd = hwnd
+        if user32 is not None:
+            ex = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+            ex |= win32con.WS_EX_LAYERED | win32con.WS_EX_TRANSPARENT | win32con.WS_EX_NOACTIVATE
+            win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, ex)
+            user32.SetLayeredWindowAttributes(hwnd, CK_COLORREF, 255, LWA_COLORKEY | LWA_ALPHA)
+            cloak_window(self, "ColorKeyOverlay(post-layered)")
+        self.update()
+
+    def _set_layer_alpha(self, alpha: int) -> None:
+        a = max(0, min(255, int(alpha)))
+        if a == self._current_alpha:
+            return
+        self._current_alpha = a
+        if user32 is not None and self._hwnd:
+            user32.SetLayeredWindowAttributes(self._hwnd, CK_COLORREF, a, LWA_COLORKEY | LWA_ALPHA)
+
+    def set_summon_active(self, active: bool) -> None:
+        self._summon_active = active
+        if active:
+            self._fade_deadline = 0.0
+            self._set_layer_alpha(255)
+            self.update()
+
+    def add_stroke_start(self, nx: float, ny: float) -> None:
+        self._fade_deadline = 0.0
+        self._set_layer_alpha(255)
+        self.user_strokes.append([(nx, ny)])
+        self.update()
+
+    def add_stroke_point(self, nx: float, ny: float) -> None:
+        if not self.user_strokes:
+            self.user_strokes.append([(nx, ny)])
+        else:
+            last = self.user_strokes[-1][-1]
+            if abs(nx - last[0]) + abs(ny - last[1]) >= 2.2:
+                self.user_strokes[-1].append((nx, ny))
+        self.update()
+
+    def undo_stroke(self) -> int:
+        if self.user_strokes:
+            self.user_strokes.pop()
+            self.update()
+        return len(self.user_strokes)
+
+    def clear_user_strokes(self) -> None:
+        self.user_strokes = []
+        self.update()
+
+    def set_busy(self, text: str) -> None:
+        self._fade_deadline = 0.0
+        self._set_layer_alpha(255)
+        self.busy_text = text
+        self.update()
+
+    def set_present(
+        self,
+        annotations: list[dict],
+        top_toast: str,
+        detail_line: str = "",
+        *,
+        transient: bool = False,
+        fade_sec: float | None = None,
+        keep_user_strokes: bool = False,
+    ) -> None:
+        self.busy_text = ""
+        self.annotations = annotations or []
+        if not keep_user_strokes:
+            self.user_strokes = []
+        self.top_toast = top_toast or ""
+        self.detail_line = detail_line or ""
+        self._set_layer_alpha(255)
+        if transient and not self.annotations:
+            hold = fade_sec if fade_sec is not None else self.default_fade_sec
+            self._fade_deadline = time.monotonic() + hold
+        else:
+            self._fade_deadline = 0.0
+        self.update()
+
+    def show_transient_toast(self, top_toast: str, detail_line: str = "", *, clear_annotations: bool = False) -> None:
+        if clear_annotations:
+            self.annotations = []
+            self.user_strokes = []
+        self.busy_text = ""
+        self.top_toast = top_toast
+        self.detail_line = detail_line
+        self._set_layer_alpha(255)
+        self._fade_deadline = time.monotonic() + self.default_fade_sec
+        self.update()
+
+    def to_pt(self, nx: float, ny: float) -> QPointF:
+        return QPointF(nx * self.width() / 1000.0, ny * self.height() / 1000.0)
+
+    def to_rect(self, box: list[float]) -> QRectF:
+        return QRectF(self.to_pt(box[0], box[1]), self.to_pt(box[2], box[3])).normalized()
+
+    def _other_key_pressed(self) -> bool:
+        if user32 is None:
+            return False
+        for vk in (0x43, 0x56, 0x58, 0x5A, 0x41, 0x53, 0x46, 0x09, 0x20):
+            if user32.GetAsyncKeyState(vk) & 0x8000:
+                return True
+        return False
+
+    def _on_tick(self):
+        self.pulse_phase = (self.pulse_phase + 0.16) % 6.28318
+        now = time.monotonic()
+
+        # Smooth auto-fade for transient toasts (e.g. "双击 Esc 已清屏")
+        if self._fade_deadline > 0.0:
+            rem = self._fade_deadline - now
+            if rem <= 0.0:
+                self._fade_deadline = 0.0
+                self.top_toast = ""
+                self.detail_line = ""
+                self._set_layer_alpha(255)
+                self.update()
+            elif rem < self._fade_duration and not self.annotations and not self.user_strokes:
+                frac = max(0.0, min(1.0, rem / self._fade_duration))
+                self._set_layer_alpha(int(255 * frac))
+
+        if user32 is None:
+            return
+
+        # 1. Double-tap Right Ctrl (enters Summon/Sketch mode, OR submits if already in Summon mode!)
+        rc = bool(user32.GetAsyncKeyState(VK_RCONTROL) & 0x8000)
+        if rc and not self._last_rctrl:
+            self._rctrl_down_ts = now
+            self._rctrl_dirty = False
+        elif rc and self._last_rctrl:
+            if self._other_key_pressed():
+                self._rctrl_dirty = True
+        elif not rc and self._last_rctrl:
+            if not self._rctrl_dirty and (now - self._rctrl_down_ts) < 0.30:
+                if now - self._rctrl_tap_ts < self.double_rctrl_sec:
+                    self._rctrl_tap_ts = 0.0
+                    print("[Hotkey] Double Right-Ctrl!", flush=True)
+                    self.double_rctrl.emit()
+                else:
+                    self._rctrl_tap_ts = now
+        self._last_rctrl = rc
+
+        # 2. Esc: single Esc cancels Summon mode; Double Esc panics & clears with auto-fading toast!
+        esc = bool(user32.GetAsyncKeyState(VK_ESCAPE) & 0x8000)
+        if esc and not self._last_esc:
+            if self._summon_active:
+                self.single_esc.emit()
+                self._last_esc_ts = now
+            elif now - self._last_esc_ts < 0.45:
+                print("[Panic] Double-Esc -> clear & auto-fade!", flush=True)
+                self.show_transient_toast("已清屏 ✓", "双击右 Ctrl 随时召唤", clear_annotations=True)
+                self.panic_cleared.emit()
+                self._last_esc_ts = 0.0
+            else:
+                self._last_esc_ts = now
+        self._last_esc = esc
+
+        # 3. Alt hold toggles temporary desktop passthrough while sketching
+        alt = bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
+        if alt != self._last_alt:
+            self._last_alt = alt
+            if self._summon_active:
+                self.alt_state_changed.emit(alt)
+
+        # 4. Human action gate for smart auto-advance
+        lbtn = bool(user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000)
+        ent = bool(user32.GetAsyncKeyState(VK_RETURN) & 0x8000)
+        if not self._summon_active and ((lbtn and not self._last_lbtn) or (ent and not self._last_enter)):
+            self.human_action.emit()
+        self._last_lbtn = lbtn
+        self._last_enter = ent
+
+        if self.annotations or self.busy_text:
+            self.update()
+
+    def paintEvent(self, _ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        p.fillRect(self.rect(), CK_QCOLOR)
+        pulse = (math.sin(self.pulse_phase) + 1.0) * 0.5
+
+        # 1. User's vivid cyan freehand strokes (bidirectional canvas!)
+        for st in self.user_strokes:
+            if len(st) == 1:
+                pt = self.to_pt(st[0][0], st[0][1])
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(QColor(0, 0, 0)))
+                p.drawEllipse(pt, 7, 7)
+                p.setBrush(QBrush(QColor("#00EBFF")))
+                p.drawEllipse(pt, 5, 5)
+            elif len(st) >= 2:
+                pts = [self.to_pt(x, y) for x, y in st]
+                p.setPen(QPen(QColor(0, 0, 0), 7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                for i in range(len(pts) - 1):
+                    p.drawLine(pts[i], pts[i + 1])
+                p.setPen(QPen(QColor("#00EBFF"), 4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                for i in range(len(pts) - 1):
+                    p.drawLine(pts[i], pts[i + 1])
+
+        # 2. AI guidance annotations (coral red / emerald green)
+        for it in self.annotations:
+            t = it.get("type")
+            col = QColor(it.get("color") or "#FF3B30")
+            lbl = str(it.get("label") or it.get("text") or "")
+
+            if t == "circle" and len(it.get("center") or []) == 2:
+                c = self.to_pt(it["center"][0], it["center"][1])
+                r = max(16.0, float(it.get("radius") or 26) * self.width() / 1000.0)
+                p.setPen(QPen(QColor(255, 255, 255), 6))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(c, r, r)
+                p.setPen(QPen(col, 4))
+                p.drawEllipse(c, r + pulse * 5.0, r + pulse * 5.0)
+                if lbl:
+                    ly = (c.y() - r - 30) if it["center"][1] > 840 else (c.y() + r + 8)
+                    self._draw_tag(p, c.x() - 60, ly, lbl, col)
+
+            elif t == "box" and len(it.get("box") or []) == 4:
+                rc = self.to_rect(it["box"])
+                p.setPen(QPen(QColor(255, 255, 255), 6))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRect(rc)
+                p.setPen(QPen(col, 4))
+                p.drawRect(rc.adjusted(-pulse * 3, -pulse * 3, pulse * 3, pulse * 3))
+                if lbl:
+                    ly = (rc.top() - 28) if it["box"][3] > 860 else (rc.top() - 26 if rc.top() > 86 else rc.bottom() + 6)
+                    self._draw_tag(p, rc.left(), ly, lbl, col)
+
+            elif t == "arrow" and len(it.get("from") or []) == 2 and len(it.get("to") or []) == 2:
+                a = self.to_pt(it["from"][0], it["from"][1])
+                b = self.to_pt(it["to"][0], it["to"][1])
+                p.setPen(QPen(QColor(255, 255, 255), 6))
+                p.drawLine(a, b)
+                p.setPen(QPen(col, 4))
+                p.drawLine(a, b)
+                angle = math.atan2(b.y() - a.y(), b.x() - a.x())
+                head = 16.0
+                p.drawLine(b, QPointF(b.x() - head * math.cos(angle - 0.48), b.y() - head * math.sin(angle - 0.48)))
+                p.drawLine(b, QPointF(b.x() - head * math.cos(angle + 0.48), b.y() - head * math.sin(angle + 0.48)))
+
+            elif t == "callout" and len(it.get("pos") or []) == 2:
+                pos = self.to_pt(it["pos"][0], it["pos"][1])
+                cy = pos.y() if it["pos"][1] < 860 else min(pos.y() - 70, self.height() - 140)
+                self._draw_callout(p, pos.x(), cy, lbl)
+
+        # 3. Top-center Win10-safe dual-line HUD banner (hidden when summon palette is open & empty)
+        main_line = self.busy_text or self.top_toast
+        sub_line = "" if self.busy_text else self.detail_line
+        if main_line and not self._summon_active:
+            f1 = QFont("Microsoft YaHei UI", 10, QFont.Weight.Bold)
+            f2 = QFont("Microsoft YaHei UI", 9)
+            p.setFont(f1)
+            w1 = p.fontMetrics().horizontalAdvance(main_line)
+            p.setFont(f2)
+            w2 = p.fontMetrics().horizontalAdvance(sub_line) if sub_line else 0
+            tw = min(self.width() - 60, max(w1, w2) + 40)
+            th = 54 if sub_line else 34
+            rx = (self.width() - tw) / 2.0
+            ry = 10.0
+            bd = QColor("#38BDF8") if self.busy_text else QColor("#22C55E")
+            p.setPen(QPen(bd, 2))
+            p.setBrush(QBrush(QColor(15, 23, 42)))
+            p.drawRect(QRectF(rx, ry, tw, th))
+            p.setFont(f1)
+            p.setPen(QColor(248, 250, 252))
+            if sub_line:
+                p.drawText(QRectF(rx + 12, ry + 4, tw - 24, 24), Qt.AlignmentFlag.AlignCenter, main_line)
+                p.setFont(f2)
+                p.setPen(QColor(148, 163, 184))
+                p.drawText(QRectF(rx + 12, ry + 28, tw - 24, 22), Qt.AlignmentFlag.AlignCenter, sub_line)
+            else:
+                p.drawText(QRectF(rx + 12, ry, tw - 24, th), Qt.AlignmentFlag.AlignCenter, main_line)
+        p.end()
+
+    def _draw_tag(self, p: QPainter, x: float, y: float, text: str, bg: QColor):
+        font = QFont("Microsoft YaHei UI", 9, QFont.Weight.Bold)
+        p.setFont(font)
+        w = min(460, p.fontMetrics().horizontalAdvance(text) + 18)
+        h = 24
+        x = max(8.0, min(x, self.width() - w - 8.0))
+        y = max(72.0, min(y, self.height() - h - 8.0))
+        p.setPen(QPen(QColor(255, 255, 255), 1))
+        p.setBrush(QBrush(bg))
+        p.drawRect(QRectF(x, y, w, h))
+        p.setPen(QColor(255, 255, 255))
+        p.drawText(QRectF(x + 4, y, w - 8, h), Qt.AlignmentFlag.AlignCenter, text)
+
+    def _draw_callout(self, p: QPainter, x: float, y: float, text: str):
+        if not text:
+            return
+        font = QFont("Microsoft YaHei UI", 10)
+        p.setFont(font)
+        w = min(540, p.fontMetrics().horizontalAdvance(text) + 28)
+        h = 34
+        x = max(8.0, min(x, self.width() - w - 8.0))
+        y = max(74.0, min(y, self.height() - h - 8.0))
+        p.setPen(QPen(QColor("#EF4444"), 2))
+        p.setBrush(QBrush(QColor(255, 255, 255)))
+        p.drawRect(QRectF(x, y, w, h))
+        p.setPen(QColor(15, 23, 42))
+        p.drawText(QRectF(x + 10, y, w - 20, h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+
+
+class CommandPalette(QWidget):
+    """Floating cloaked summon bar supporting typing + sketch toggle + Enter/2nd Double-RCtrl submit."""
+
+    submitted = pyqtSignal(str)
+    cancelled = pyqtSignal()
+    sketch_toggled = pyqtSignal(bool)
+    clear_strokes_clicked = pyqtSignal()
+
+    def __init__(self):
+        super().__init__()
+        self._cloaked = False
+        self.sketch_enabled = True
+
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setStyleSheet("CommandPalette { background: #0F172A; border: 2px solid #00EBFF; }")
+        self.setFixedSize(760, 108)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 10, 14, 8)
+        layout.setSpacing(6)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(8)
+        self.input = QLineEdit(self)
+        self.input.setPlaceholderText("输入指令，或直接左键圈画屏幕 → 回车 / 再双击右Ctrl 触发（Esc取消）")
+        self.input.setFont(QFont("Microsoft YaHei UI", 11))
+        self.input.setStyleSheet(
+            "QLineEdit { background: #1E293B; color: #F8FAFC; border: 1px solid #38BDF8; padding: 6px 10px; }"
+        )
+        self.input.returnPressed.connect(self.trigger_submit)
+        top_row.addWidget(self.input, 1)
+
+        self.btn_mode = QPushButton("✏ 画笔中", self)
+        self.btn_mode.setFont(QFont("Microsoft YaHei UI", 9, QFont.Weight.Bold))
+        self.btn_mode.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_mode.clicked.connect(self.toggle_sketch_mode)
+        self._refresh_mode_btn()
+        top_row.addWidget(self.btn_mode)
+
+        self.btn_clear = QPushButton("清空笔迹", self)
+        self.btn_clear.setFont(QFont("Microsoft YaHei UI", 9))
+        self.btn_clear.setStyleSheet(
+            "QPushButton { background: #334155; color: #E2E8F0; border: 1px solid #475569; padding: 6px 10px; }"
+            "QPushButton:hover { background: #475569; }"
+        )
+        self.btn_clear.clicked.connect(lambda: self.clear_strokes_clicked.emit())
+        top_row.addWidget(self.btn_clear)
+        layout.addLayout(top_row)
+
+        self.status_label = QLabel("", self)
+        self.status_label.setFont(QFont("Microsoft YaHei UI", 9))
+        self.status_label.setStyleSheet("color: #94A3B8; background: transparent;")
+        layout.addWidget(self.status_label)
+
+    def _refresh_mode_btn(self):
+        if self.sketch_enabled:
+            self.btn_mode.setText("✏ 画笔中 (Alt透传)")
+            self.btn_mode.setStyleSheet(
+                "QPushButton { background: #0E7490; color: #ECFEFF; border: 1px solid #00EBFF; padding: 6px 10px; }"
+            )
+        else:
+            self.btn_mode.setText("🖱 透传操作中")
+            self.btn_mode.setStyleSheet(
+                "QPushButton { background: #1E293B; color: #FDE68A; border: 1px solid #F59E0B; padding: 6px 10px; }"
+            )
+
+    def toggle_sketch_mode(self):
+        self.sketch_enabled = not self.sketch_enabled
+        self._refresh_mode_btn()
+        self.sketch_toggled.emit(self.sketch_enabled)
+
+    def summon(self, status_text: str):
+        self.sketch_enabled = True
+        self._refresh_mode_btn()
+        self.status_label.setText(status_text)
+        geo = QApplication.primaryScreen().geometry()
+        self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + 14)
+        self.show()
+        if not self._cloaked:
+            QApplication.processEvents()
+            cloak_window(self, "CommandPalette")
+            self._cloaked = True
+        self.activateWindow()
+        self.raise_()
+        self.input.setFocus()
+        self.input.selectAll()
+
+    def trigger_submit(self):
+        text = self.input.text().strip()
+        self.input.clear()
+        self.hide()
+        self.submitted.emit(text)
+
+    def cancel(self):
+        self.input.clear()
+        self.hide()
+        self.cancelled.emit()
+
+    def keyPressEvent(self, ev):
+        if ev.key() == Qt.Key.Key_Escape:
+            self.cancel()
+        elif ev.key() == Qt.Key.Key_F2:
+            self.toggle_sketch_mode()
+        else:
+            super().keyPressEvent(ev)
+
+
+class HotkeyFilter(QAbstractNativeEventFilter):
+    def __init__(self, hotkey_id: int, callback):
+        super().__init__()
+        self.hotkey_id = hotkey_id
+        self.callback = callback
+
+    def nativeEventFilter(self, eventType, message):
+        if eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            msg = wt.MSG.from_address(int(message))
+            if msg.message == WM_HOTKEY and msg.wParam == self.hotkey_id:
+                self.callback()
+                return True, 0
+        return False, 0

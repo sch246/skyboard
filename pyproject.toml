@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "skyboard"
+version = "0.1.0"
+description = "Self-evolving Windows desktop visual copilot with bidirectional screen canvas, KV-cache-friendly multi-API vision, plugin slots, and Yuzu-style 233 self-reboot continuation."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "PyQt6>=6.6",
+    "opencv-python-headless>=4.9",
+    "numpy>=1.26",
+    "pywin32>=306; sys_platform == 'win32'",
+    "tomli-w>=1.0",
+]
+
+[project.scripts]
+skyboard = "supervisor:main"
+skyboard-worker = "skyboard.main:main"
+
+[tool.setuptools.packages.find]
+include = ["skyboard*", "plugins*"]

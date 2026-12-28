@@ -1,0 +1,8 @@
+{
+  "id": "memory_intent",
+  "name": "Intent Tree & Long-Horizon Memory",
+  "version": "0.1.0",
+  "description": "Local JSON/JSONL intent-tree memory store with optional local/remote DSH session-bus bridge for long-horizon tasks.",
+  "entry": "__init__.py",
+  "capabilities": ["memory", "dsh_bridge"]
+}

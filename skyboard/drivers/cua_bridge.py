@@ -1,0 +1,296 @@
+# -*- coding: utf-8 -*-
+"""Persistent Named Pipe bridge to official signed dsh-cua-windows.exe + Win32 input helpers."""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.wintypes as wt
+import hashlib
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from skyboard.drivers.screen import get_screen_size
+
+if hasattr(ctypes, "windll"):
+    _user32 = ctypes.windll.user32
+    _kernel32 = ctypes.windll.kernel32
+    _user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+    _user32.GetWindowThreadProcessId.restype = wt.DWORD
+    _kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    _kernel32.OpenProcess.restype = wt.HANDLE
+    _kernel32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+    _kernel32.QueryFullProcessImageNameW.restype = wt.BOOL
+    _kernel32.CloseHandle.argtypes = [wt.HANDLE]
+    _kernel32.CloseHandle.restype = wt.BOOL
+else:
+    _user32 = None
+    _kernel32 = None
+
+_VK_MAP = {
+    "enter": 0x0D, "return": 0x0D, "esc": 0x1B, "escape": 0x1B, "tab": 0x09,
+    "space": 0x20, "backspace": 0x08, "delete": 0x2E, "up": 0x26, "down": 0x28,
+    "left": 0x25, "right": 0x27, "home": 0x24, "end": 0x23, "pageup": 0x21,
+    "pagedown": 0x22, "f1": 0x70, "f2": 0x71, "f3": 0x72, "f4": 0x73,
+    "f5": 0x74, "f11": 0x7A, "f12": 0x7B,
+}
+_MOD_VK = {"ctrl": 0x11, "control": 0x11, "alt": 0x12, "shift": 0x10, "win": 0x5B}
+
+
+def send_system_click(nx: int, ny: int, *, double: bool = False, right: bool = False) -> None:
+    if _user32 is None:
+        return
+    sw, sh = get_screen_size()
+    px = max(0, min(sw - 1, int(nx * sw / 1000)))
+    py = max(0, min(sh - 1, int(ny * sh / 1000)))
+    _user32.SetCursorPos(px, py)
+    time.sleep(0.03)
+    down, up = (0x0008, 0x0010) if right else (0x0002, 0x0004)
+    for _ in range(2 if double else 1):
+        _user32.mouse_event(down, 0, 0, 0, 0)
+        time.sleep(0.02)
+        _user32.mouse_event(up, 0, 0, 0, 0)
+        if double:
+            time.sleep(0.05)
+
+
+def send_key_combo(key: str, modifiers: list[str] | None = None) -> None:
+    if _user32 is None:
+        return
+    k = key.strip().lower()
+    vk = _VK_MAP.get(k)
+    if vk is None and len(k) == 1:
+        vk = ord(k.upper())
+    if vk is None:
+        return
+    mods = [_MOD_VK[m.lower()] for m in (modifiers or []) if m.lower() in _MOD_VK]
+    for mv in mods:
+        _user32.keybd_event(mv, 0, 0, 0)
+    _user32.keybd_event(vk, 0, 0, 0)
+    time.sleep(0.025)
+    _user32.keybd_event(vk, 0, 0x0002, 0)
+    for mv in reversed(mods):
+        _user32.keybd_event(mv, 0, 0x0002, 0)
+
+
+class CuaBridge:
+    """Connects to signed `dsh-cua-windows.exe` over Named Pipe for fast, exact Windows UIA bounds."""
+
+    def __init__(self, helper_path: str | Path | None):
+        p = str(helper_path or "").strip()
+        self.helper_path: Path | None = Path(os.path.expandvars(p)).expanduser() if p else None
+        self.proc: subprocess.Popen | None = None
+        self.pipe = None
+        self.lock = threading.Lock()
+        self.seq = 0
+        self.ready = False
+        self.app_cache: dict[str, str] = {}
+
+    def start(self) -> bool:
+        if _user32 is None or not self.helper_path or not self.helper_path.exists():
+            return False
+        try:
+            t0 = time.perf_counter()
+            h = hashlib.sha256(self.helper_path.read_bytes()).hexdigest()
+            inst = uuid.uuid4().hex
+            self.proc = subprocess.Popen(
+                [
+                    str(self.helper_path),
+                    "--serve",
+                    "--instance-id", inst,
+                    "--runtime-key", h,
+                    "--connect-timeout-ms", "15000",
+                    "--grace-ms", "3000",
+                    "--host-pid", str(os.getpid()),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            line = self.proc.stdout.readline().decode("utf-8", errors="replace").strip()
+            started = json.loads(line)
+            self.pipe = open(started["endpoint"], "r+b", buffering=0)
+            hello = {
+                "type": "hello",
+                "protocol": 1,
+                "runtimeKey": h,
+                "config": {
+                    "maxRequestBytes": 4 * 1024 * 1024,
+                    "maxResponseBytes": 32 * 1024 * 1024,
+                    "axTimeoutMs": 6000,
+                    "textEventIntervalMs": 10,
+                    "screenshotTimeoutMs": 6000,
+                    "timeoutMs": 10000,
+                    "graceMs": 3000,
+                    "pollIntervalMs": 25,
+                    "maxClickHoldMs": 5000,
+                    "maxDiffNotifications": 50,
+                    "recentActivityWindowMs": 30000,
+                    "inputGap": {
+                        "show": "off",
+                        "activate": {"quietForMs": 200, "maxWaitMs": 800, "events": "keyboard"},
+                        "useSystemInput": {"quietForMs": 150, "maxWaitMs": 500, "events": "all"},
+                    },
+                },
+            }
+            self.pipe.write((json.dumps(hello) + "\n").encode("utf-8"))
+            rep = json.loads(self._readline())
+            self.ready = rep.get("type") == "ready"
+            dt = int((time.perf_counter() - t0) * 1000)
+            print(f"[CUA] connected in {dt}ms (ready={self.ready})", flush=True)
+            return self.ready
+        except Exception as e:
+            print(f"[CUA] start skipped/failed: {e}", flush=True)
+            self.ready = False
+            return False
+
+    def _readline(self) -> str:
+        buf = bytearray()
+        while True:
+            ch = self.pipe.read(1)
+            if not ch:
+                raise EOFError("CUA pipe closed")
+            if ch == b"\n":
+                return buf.decode("utf-8", errors="replace").rstrip("\r")
+            buf.extend(ch)
+
+    def rpc(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        with self.lock:
+            if not self.ready or not self.pipe:
+                raise RuntimeError("CUA bridge not ready")
+            self.seq += 1
+            rid = str(self.seq)
+            self.pipe.write((json.dumps({"id": rid, "method": method, "params": params or {}}) + "\n").encode("utf-8"))
+            while True:
+                msg = json.loads(self._readline())
+                if msg.get("type") in ("diagnostic", "prepare"):
+                    continue
+                if msg.get("id") == rid:
+                    if "error" in msg:
+                        raise RuntimeError(f"{msg['error'].get('code')}: {msg['error'].get('message')}")
+                    return msg.get("result")
+
+    def _hwnd_exe_stem(self, hwnd: int) -> str:
+        if _user32 is None or not hwnd:
+            return ""
+        try:
+            pid = wt.DWORD(0)
+            _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if not pid.value:
+                return ""
+            hproc = _kernel32.OpenProcess(0x1000, False, pid.value)
+            if not hproc:
+                return ""
+            try:
+                buf = ctypes.create_unicode_buffer(512)
+                sz = wt.DWORD(512)
+                if _kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(sz)):
+                    return Path(buf.value).stem.lower()
+            finally:
+                _kernel32.CloseHandle(hproc)
+        except Exception:
+            pass
+        return ""
+
+    def get_foreground_uia_compact(self, target_hwnd: int, app_query: str = "") -> list[str]:
+        if not self.ready:
+            return []
+        try:
+            sw, sh = get_screen_size()
+            apps = self.rpc("listApps", {})
+            candidates = list(apps)
+            if app_query:
+                q = app_query.lower()
+                candidates = [a for a in apps if q in (a.get("name") or "").lower() or q in (a.get("id") or "").lower()]
+            else:
+                stem = self._hwnd_exe_stem(target_hwnd)
+                if stem:
+                    candidates.sort(
+                        key=lambda a: 0
+                        if (stem in (a.get("name") or "").lower() or stem in (a.get("id") or "").lower())
+                        else 1
+                    )
+            chosen = None
+            target_str = str(target_hwnd)
+            for a in candidates[: 4 if not app_query else 8]:
+                aid = a.get("id")
+                if not aid:
+                    continue
+                ah = self.app_cache.get(aid)
+                if not ah:
+                    ah = self.rpc("getApp", {"selector": aid})["appHandle"]
+                    self.app_cache[aid] = ah
+                wins = self.rpc("listWindows", {"appHandle": ah})
+                for w in wins:
+                    if not w.get("isOnScreen"):
+                        continue
+                    if app_query or str(w.get("windowId")) == target_str:
+                        chosen = (ah, w["windowId"])
+                        break
+                if chosen:
+                    break
+            if not chosen:
+                return []
+            ah, wid = chosen
+            st = self.rpc("getState", {
+                "appHandle": ah,
+                "windowId": wid,
+                "details": True,
+                "maxElements": 220,
+                "maxDepth": 10,
+            })
+            tree = st.get("tree") or ""
+            pat = re.compile(r"bounds=\[(-?\d+),(-?\d+),(\d+),(\d+)\]")
+            out: list[str] = []
+            for raw_line in tree.splitlines():
+                m = pat.search(raw_line)
+                if not m:
+                    continue
+                bx, by, bw, bh = map(int, m.groups())
+                if bw < 6 or bh < 6:
+                    continue
+                if not any(
+                    k in raw_line
+                    for k in ("Button", "Edit", "MenuItem", "TabItem", "Hyperlink", "ListItem", "CheckBox", "ComboBox", "TreeItem", '"')
+                ):
+                    continue
+                nx1 = max(0, min(1000, int(bx * 1000 / max(1, sw))))
+                ny1 = max(0, min(1000, int(by * 1000 / max(1, sh))))
+                nx2 = max(0, min(1000, int((bx + bw) * 1000 / max(1, sw))))
+                ny2 = max(0, min(1000, int((by + bh) * 1000 / max(1, sh))))
+                clean = re.sub(r"\s+", " ", pat.sub("", raw_line).strip())[:80]
+                out.append(f"{clean} => box=[{nx1},{ny1},{nx2},{ny2}] center=[{(nx1+nx2)//2},{(ny1+ny2)//2}]")
+                if len(out) >= 40:
+                    break
+            return out
+        except Exception as e:
+            print(f"[CUA] uia warn: {e}", flush=True)
+            return []
+
+    def release_held_inputs(self) -> None:
+        if not self.ready:
+            return
+        try:
+            self.rpc("releaseHeldInputs", {})
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        try:
+            self.release_held_inputs()
+            if self.pipe:
+                self.pipe.write(b'{"type":"close"}\n')
+                self.pipe.close()
+        except Exception:
+            pass
+        if self.proc:
+            try:
+                self.proc.terminate()
+            except Exception:
+                pass
