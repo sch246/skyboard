@@ -15,6 +15,8 @@ standard combos (`ctrl+alt+space`, `f9`, etc.).
 from __future__ import annotations
 
 import json
+import os
+import re
 import secrets
 import threading
 import time
@@ -140,7 +142,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
   .field-label { font-weight: 600; font-size: 13.5px; }
   .field-key { font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: #64748b; }
   .field-desc { font-size: 12px; color: var(--muted); margin-top: 3px; }
-  input[type="text"], input[type="number"], select, textarea {
+  input[type="text"], input[type="password"], input[type="number"], select, textarea {
     width: 100%;
     background: #0d1424;
     border: 1px solid var(--line);
@@ -203,8 +205,27 @@ _HTML_TEMPLATE = r"""<!doctype html>
     display: flex;
     justify-content: space-between;
     align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
     margin-bottom: 10px;
   }
+  .prov-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .btn-sm { font-size: 12px; padding: 3px 10px; border-radius: 6px; }
+  .btn-danger { color: #fca5a5; border-color: rgba(248,113,113,0.35); }
+  .btn-danger:hover { border-color: var(--err); background: rgba(248,113,113,0.12); }
+  .add-prov-bar {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+    padding: 10px 12px;
+    margin-bottom: 14px;
+    border: 1px dashed var(--line);
+    border-radius: 8px;
+    background: rgba(13,20,36,0.55);
+  }
+  .add-prov-bar input { width: 170px; }
+  .add-prov-bar select { width: 220px; }
   .badge {
     font-size: 11.5px;
     padding: 2px 8px;
@@ -213,6 +234,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
   }
   .badge.ok { color: var(--ok); border-color: rgba(52,211,153,0.4); }
   .badge.miss { color: var(--err); border-color: rgba(248,113,113,0.4); }
+  .badge.def { color: var(--accent-2); border-color: rgba(34,211,238,0.45); background: rgba(14,116,144,0.22); }
   .prov-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -268,6 +290,7 @@ let STATE = null;
 let ACTIVE_TAB = "schema";
 let RECORDING_KEY = null;
 let LAST_MOD_TAP = { code: "", ts: 0 };
+let PENDING_KEYS = {};
 
 const HK_LABELS = {
   double_rctrl: "双击右 Ctrl",
@@ -449,7 +472,93 @@ function onChange(key, val) {
 
 function onProvChange(name, field, val) {
   if (!STATE.config.providers[name]) return;
+  if (typeof val === "number" && Number.isNaN(val)) return;
   STATE.config.providers[name][field] = val;
+  if (field === "kind") render();
+}
+
+function onProvKeyInput(name, val) {
+  const v = (val || "").trim();
+  if (v) PENDING_KEYS[name] = v;
+  else delete PENDING_KEYS[name];
+}
+
+function setDefaultProvider(name) {
+  setPath(STATE.config, "general.default_provider", name);
+  toast(`已将 ${name} 设为默认，点右上角「保存并热生效」应用`);
+  render();
+}
+
+function deleteProvider(name) {
+  const curDef = getPath(STATE.config, "general.default_provider", "");
+  if (name === curDef) {
+    toast("请先把其他供应商设为默认，再删除当前默认供应商", true);
+    return;
+  }
+  delete STATE.config.providers[name];
+  delete PENDING_KEYS[name];
+  render();
+}
+
+function addProvider() {
+  const rawName = (document.getElementById("newProvName")?.value || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "_");
+  const tpl = document.getElementById("newProvTpl")?.value || "openai_compat";
+  if (!rawName) { toast("请输入供应商 ID（如 openrouter / qwen / ollama）", true); return; }
+  if (STATE.config.providers[rawName]) { toast(`供应商 ${rawName} 已存在`, true); return; }
+  const envName = rawName.toUpperCase().replace(/[^A-Z0-9]+/g, "_") + "_API_KEY";
+  const presets = {
+    openai_compat: {
+      kind: "openai_compat",
+      base_url: "https://api.openai.com/v1",
+      api_key_env: envName,
+      model: "gpt-4o-mini",
+      thinking: "",
+      supports_vision: true,
+      proxy: "",
+      temperature: 0.1,
+      max_tokens: 1400,
+    },
+    openrouter: {
+      kind: "openai_compat",
+      base_url: "https://openrouter.ai/api/v1",
+      api_key_env: "OPENROUTER_API_KEY",
+      model: "google/gemini-2.5-flash",
+      thinking: "",
+      supports_vision: true,
+      proxy: "",
+      temperature: 0.1,
+      max_tokens: 1400,
+    },
+    ollama: {
+      kind: "openai_compat",
+      base_url: "http://127.0.0.1:11434/v1",
+      api_key_env: "",
+      model: "qwen2.5vl:7b",
+      thinking: "",
+      supports_vision: true,
+      proxy: "",
+      temperature: 0.1,
+      max_tokens: 1400,
+    },
+    gemini: {
+      kind: "gemini",
+      base_url: "https://generativelanguage.googleapis.com/v1beta",
+      api_key_env: envName,
+      model: "gemini-3-flash-preview",
+      thinking_level: "MINIMAL",
+      supports_vision: true,
+      proxy: "http://127.0.0.1:7897",
+      temperature: 0.1,
+      max_tokens: 1400,
+    },
+  };
+  STATE.config.providers[rawName] = presets[tpl] || presets.openai_compat;
+  toast(`已添加 ${rawName}，填好 Model / API Key 后点右上角保存即可生效`);
+  render();
+}
+
+function escAttr(s) {
+  return String(s ?? "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
 }
 
 function render() {
@@ -471,31 +580,60 @@ function render() {
 
   if (ACTIVE_TAB === "providers") {
     const provs = STATE.config.providers || {};
-    const keyStatus = STATE.key_status || {};
+    const keyInfo = STATE.key_info || {};
+    const curDef = getPath(STATE.config, "general.default_provider", "");
     main.innerHTML = `<div class="section">
-      <div class="section-head"><div class="section-title">模型服务商 ([providers.*])</div>
-      <div class="section-desc">密钥从项目 .env 或环境变量读取，此处绝不回显明文 Key。</div></div>` +
+      <div class="section-head"><div class="section-title">模型服务商与密钥 ([providers.*])</div>
+      <div class="section-desc">可以直接在此填写/更新 API Key 与新增供应商；Key 会安全写入项目本地 <code>.env</code>（不会明文写进 skyboard.toml，也不会回显完整明文），点右上角「保存并热生效」即刻可用。</div></div>
+      <div class="add-prov-bar">
+        <input type="text" id="newProvName" placeholder="新供应商 ID，如 openrouter" />
+        <select id="newProvTpl">
+          <option value="openai_compat">OpenAI 兼容接口（DeepSeek / 硅基 / 自定义）</option>
+          <option value="openrouter">OpenRouter 模板</option>
+          <option value="gemini">Google Gemini 原生接口</option>
+          <option value="ollama">本地 Ollama / vLLM（免 Key）</option>
+        </select>
+        <button type="button" onclick="addProvider()">+ 新增供应商</button>
+      </div>` +
       Object.entries(provs).map(([name, p]) => {
-        const hasKey = !!keyStatus[name];
+        const ki = keyInfo[name] || {};
+        const hasKey = !!ki.ready;
+        const isDef = name === curDef;
+        const pendingVal = PENDING_KEYS[name] || "";
+        const badgeText = pendingVal
+          ? "已填入新 Key（待点保存）"
+          : (hasKey ? `Key 已就绪${ki.masked ? ' · ' + ki.masked : ''}` : "未配置 Key");
         const thinkingRow = p.kind === "openai_compat"
           ? `<div><label>Thinking 模式 (DeepSeek)</label><select onchange="onProvChange('${name}','thinking',this.value)">
                <option value="" ${!p.thinking?'selected':''}>默认</option>
                <option value="disabled" ${p.thinking==='disabled'?'selected':''}>disabled（极速 ~0.9s）</option>
                <option value="enabled" ${p.thinking==='enabled'?'selected':''}>enabled（深度思考）</option>
              </select></div>`
-          : `<div><label>Thinking Level (Gemini)</label><input type="text" value="${p.thinking_level||''}" onchange="onProvChange('${name}','thinking_level',this.value)" /></div>`;
+          : `<div><label>Thinking Level (Gemini)</label><input type="text" value="${escAttr(p.thinking_level||'')}" onchange="onProvChange('${name}','thinking_level',this.value)" /></div>`;
         return `<div class="prov-card">
           <div class="prov-head">
-            <strong>${name} <span class="field-key">(${p.kind})</span></strong>
-            <span class="badge ${hasKey?'ok':'miss'}">${hasKey?'Key 已就绪':'未检测到 Key'}</span>
+            <div class="prov-actions">
+              <strong>${escAttr(name)}</strong>
+              ${isDef ? '<span class="badge def">当前默认</span>' : `<button type="button" class="btn-sm" onclick="setDefaultProvider('${name}')">设为默认</button>`}
+              <span class="badge ${(hasKey||pendingVal)?'ok':'miss'}">${escAttr(badgeText)}</span>
+            </div>
+            <div class="prov-actions">
+              <select style="width:140px;padding:3px 8px;font-size:12px;" onchange="onProvChange('${name}','kind',this.value)">
+                <option value="openai_compat" ${p.kind==='openai_compat'?'selected':''}>openai_compat</option>
+                <option value="gemini" ${p.kind==='gemini'?'selected':''}>gemini</option>
+              </select>
+              ${isDef ? '' : `<button type="button" class="btn-sm btn-danger" onclick="deleteProvider('${name}')">删除</button>`}
+            </div>
           </div>
           <div class="prov-grid">
-            <div><label>Model</label><input type="text" value="${p.model||''}" onchange="onProvChange('${name}','model',this.value)" /></div>
-            <div><label>Base URL</label><input type="text" value="${p.base_url||''}" onchange="onProvChange('${name}','base_url',this.value)" /></div>
-            <div><label>API Key 环境变量名</label><input type="text" value="${p.api_key_env||''}" onchange="onProvChange('${name}','api_key_env',this.value)" /></div>
-            <div><label>HTTP 代理 (可选)</label><input type="text" value="${p.proxy||''}" onchange="onProvChange('${name}','proxy',this.value)" /></div>
+            <div><label>Model</label><input type="text" value="${escAttr(p.model||'')}" onchange="onProvChange('${name}','model',this.value)" /></div>
+            <div><label>Base URL</label><input type="text" value="${escAttr(p.base_url||'')}" onchange="onProvChange('${name}','base_url',this.value)" /></div>
+            <div><label>API Key（留空不变 · 保存自动写入本地 .env）</label><input type="password" autocomplete="new-password" placeholder="${hasKey ? '已配置，输入新 Key 可覆盖' : '粘贴你的 API Key，如 sk-...'}" value="${escAttr(pendingVal)}" oninput="onProvKeyInput('${name}', this.value)" /></div>
+            <div><label>API Key 环境变量名（.env 键名）</label><input type="text" value="${escAttr(p.api_key_env||'')}" onchange="onProvChange('${name}','api_key_env',this.value)" /></div>
+            <div><label>HTTP 代理 (可选)</label><input type="text" value="${escAttr(p.proxy||'')}" onchange="onProvChange('${name}','proxy',this.value)" /></div>
             ${thinkingRow}
             <div><label>Max Tokens</label><input type="number" value="${p.max_tokens||1400}" onchange="onProvChange('${name}','max_tokens',parseInt(this.value,10))" /></div>
+            <div><label>视觉多模态 (supports_vision)</label><label class="toggle" style="margin-top:6px;"><input type="checkbox" ${p.supports_vision!==false?'checked':''} onchange="onProvChange('${name}','supports_vision',this.checked)" /><span>${p.supports_vision!==false?'支持看图':'仅文本'}</span></label></div>
           </div>
         </div>`;
       }).join("") + `</div>`;
@@ -533,8 +671,10 @@ async function saveCurrent() {
       await reloadAll();
       return;
     }
-    await api("/api/config", { method: "POST", body: JSON.stringify({ config: STATE.config }) });
-    toast("✓ 配置已写入 skyboard.toml 并热生效");
+    const r = await api("/api/config", { method: "POST", body: JSON.stringify({ config: STATE.config, pending_keys: PENDING_KEYS }) });
+    const kCount = Object.keys(PENDING_KEYS).length;
+    PENDING_KEYS = {};
+    toast(kCount ? `✓ 已更新 ${kCount} 个密钥到 .env 并热生效配置` : "✓ 配置已写入 skyboard.toml 并热生效");
     await reloadAll();
   } catch (e) {
     toast("保存失败: " + e.message, true);
@@ -555,6 +695,41 @@ reloadAll();
 </body>
 </html>
 """
+
+
+def _mask_secret(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    if len(s) >= 10:
+        return f"{s[:4]}…{s[-4:]}"
+    return "***"
+
+
+def _upsert_env_key(env_path: Path, env_name: str, secret_val: str) -> None:
+    """Safely update or append KEY=VALUE in project .env without touching other entries."""
+    key = env_name.strip()
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
+        raise ValueError(f"Invalid env var name: {key!r}")
+    val = secret_val.strip().replace("\r", "").replace("\n", "")
+    lines = env_path.read_text(encoding="utf-8-sig").splitlines() if env_path.exists() else []
+    replaced = False
+    out: list[str] = []
+    for ln in lines:
+        s = ln.strip()
+        if s and not s.startswith("#") and "=" in s:
+            lhs = s.removeprefix("export ").split("=", 1)[0].strip()
+            if lhs == key:
+                out.append(f"{key}={val}")
+                replaced = True
+                continue
+        out.append(ln)
+    if not replaced:
+        out.append(f"{key}={val}")
+    tmp = env_path.with_suffix(".env.tmp")
+    tmp.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
+    tmp.replace(env_path)
+    os.environ[key] = val
 
 
 class OnDemandConfigServer:
@@ -629,17 +804,26 @@ class OnDemandConfigServer:
                     if parsed.path == "/api/state":
                         cfg = load_config(parent.config_path)
                         schema = load_merged_schema(parent.root, cfg)
-                        key_status = {
-                            name: bool(resolve_api_key(p, parent.root) or "127.0.0.1" in str(p.get("base_url") or ""))
-                            for name, p in (cfg.get("providers") or {}).items()
-                            if isinstance(p, dict)
-                        }
+                        key_status: dict[str, bool] = {}
+                        key_info: dict[str, dict[str, Any]] = {}
+                        for name, p in (cfg.get("providers") or {}).items():
+                            if not isinstance(p, dict):
+                                continue
+                            raw_k = resolve_api_key(p, parent.root)
+                            is_local = "127.0.0.1" in str(p.get("base_url") or "") or "localhost" in str(p.get("base_url") or "")
+                            ready = bool(raw_k or is_local)
+                            key_status[name] = ready
+                            key_info[name] = {
+                                "ready": ready,
+                                "masked": _mask_secret(raw_k) if raw_k else ("本地免 Key" if is_local else ""),
+                            }
                         self._send_json(200, {
                             "ok": True,
                             "config_path": str(parent.config_path),
                             "schema": schema,
                             "config": redacted_config(cfg),
                             "key_status": key_status,
+                            "key_info": key_info,
                             "runtime": parent.get_runtime_stats(),
                         })
                         return
@@ -661,17 +845,33 @@ class OnDemandConfigServer:
                     if parsed.path == "/api/config":
                         try:
                             new_cfg = body.get("config")
+                            pending_keys = body.get("pending_keys") or {}
                             if not isinstance(new_cfg, dict):
                                 raise ValueError("Missing config object")
                             # Preserve any real direct api_key on disk if masked by redacted_config
                             disk_cfg = load_config(parent.config_path)
-                            for pname, pval in (new_cfg.get("providers") or {}).items():
+                            provs = new_cfg.get("providers") or {}
+                            for pname, pval in provs.items():
                                 if isinstance(pval, dict) and str(pval.get("api_key") or "").endswith("***"):
                                     orig = ((disk_cfg.get("providers") or {}).get(pname) or {}).get("api_key")
                                     if orig:
                                         pval["api_key"] = orig
                                     else:
                                         pval.pop("api_key", None)
+                            # Write any newly entered API keys cleanly into project `.env` (never plaintext into skyboard.toml)
+                            if isinstance(pending_keys, dict):
+                                env_path = parent.root / ".env"
+                                for pname, raw_key in pending_keys.items():
+                                    s_key = str(raw_key or "").strip()
+                                    if not s_key or pname not in provs or not isinstance(provs[pname], dict):
+                                        continue
+                                    env_name = str(provs[pname].get("api_key_env") or "").strip()
+                                    if not env_name:
+                                        slug = re.sub(r"[^A-Z0-9]+", "_", str(pname).upper()).strip("_") or "CUSTOM"
+                                        env_name = f"{slug}_API_KEY"
+                                        provs[pname]["api_key_env"] = env_name
+                                    _upsert_env_key(env_path, env_name, s_key)
+                                    provs[pname].pop("api_key", None)
                             save_config(parent.config_path, new_cfg)
                             parent.on_applied(load_config(parent.config_path))
                             self._send_json(200, {"ok": True})
