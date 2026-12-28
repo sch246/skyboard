@@ -1541,17 +1541,26 @@ class SkyboardController:
     def _peer_get_screen(self) -> dict[str, Any]:
         hwnd = win32gui.GetForegroundWindow() if hasattr(ctypes, "windll") else 0
         title = win32gui.GetWindowText(hwnd) if hwnd else ""
-        bgr = grab_screen_bgr()
-        win_rect = get_window_norm_rect(hwnd)
-        b64, nbytes = encode_model_frame(bgr, active_rect=win_rect)
-        return {
-            "ok": True,
-            "active_window": title,
-            "active_win_rect": win_rect,
-            "screen_size": list(get_screen_size()),
-            "bytes": nbytes,
-            "image_b64": b64,
-        }
+        try:
+            bgr = grab_screen_bgr()
+            win_rect = get_window_norm_rect(hwnd)
+            b64, nbytes = encode_model_frame(bgr, active_rect=win_rect)
+            return {
+                "ok": True,
+                "active_window": title,
+                "active_win_rect": win_rect,
+                "screen_size": list(get_screen_size()),
+                "bytes": nbytes,
+                "image_b64": b64,
+            }
+        except Exception as e:
+            return {
+                "ok": False,
+                "error": str(e),
+                "screen_unavailable": True,
+                "active_window": title,
+                "screen_size": list(get_screen_size()),
+            }
 
     def _peer_get_clipboard(self, start_line: int, max_lines: int, query: str) -> dict[str, Any]:
         return self.tool_ctx.clipboard_read(
@@ -1617,26 +1626,34 @@ class SkyboardController:
             try:
                 hwnd = win32gui.GetForegroundWindow() if hasattr(ctypes, "windll") else 0
                 title = win32gui.GetWindowText(hwnd) if hwnd else ""
-                bgr = grab_screen_bgr()
-                self.tool_ctx.set_frame(bgr, hwnd)
-                win_rect = get_window_norm_rect(hwnd)
-                uia = self.cua.get_foreground_uia_compact(hwnd) if self.cua.ready else []
-                img_b64, _ = encode_model_frame(bgr, active_rect=win_rect)
+                win_rect = get_window_norm_rect(hwnd) if hwnd else None
+                uia = self.cua.get_foreground_uia_compact(hwnd) if (hwnd and self.cua.ready) else []
+                img_b64 = ""
+                screen_note = ""
+                try:
+                    bgr = grab_screen_bgr()
+                    self.tool_ctx.set_frame(bgr, hwnd)
+                    img_b64, _ = encode_model_frame(bgr, active_rect=win_rect)
+                except Exception as cap_err:
+                    screen_note = f"\n[系统提示: 当前桌面可能处于锁屏或远程桌面最小化/断开状态，暂时无法截屏 ({cap_err})，请直接文字回复或通过剪贴板/本机工具协助]"
 
                 def _refresh():
-                    nb = grab_screen_bgr()
                     nh = win32gui.GetForegroundWindow() if hasattr(ctypes, "windll") else 0
                     nt = win32gui.GetWindowText(nh) if nh else ""
-                    self.tool_ctx.set_frame(nb, nh)
-                    nr = get_window_norm_rect(nh)
-                    nu = self.cua.get_foreground_uia_compact(nh) if self.cua.ready else []
-                    nb64, _ = encode_model_frame(nb, active_rect=nr)
+                    nr = get_window_norm_rect(nh) if nh else None
+                    nu = self.cua.get_foreground_uia_compact(nh) if (nh and self.cua.ready) else []
+                    try:
+                        nb = grab_screen_bgr()
+                        self.tool_ctx.set_frame(nb, nh)
+                        nb64, _ = encode_model_frame(nb, active_rect=nr)
+                    except Exception:
+                        nb64 = ""
                     return nb64, nt, nr, nu
 
                 with self._agent_lock:
                     res = self.agent.run_turn(
                         event_type="dsh_message",
-                        user_text=f"[来自主控 {sender}] {text}",
+                        user_text=f"[来自主控 {sender}] {text}{screen_note}",
                         image_b64=img_b64,
                         active_window=title,
                         active_win_rect=win_rect,
