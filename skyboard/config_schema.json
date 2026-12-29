@@ -5,7 +5,7 @@
     { "id": "general", "title": "核心与上下文", "description": "默认模型、权限边界、64K KV-Cache 软上限与渐隐时长。" },
     { "id": "perception", "title": "收集流与反应流感知", "description": "Collector + 高斯波注意力场 + DeltaBuffer + Gate (DROP/HOLD/FIRE) 与可选 L1 影子语义探测。" },
     { "id": "telemetry", "title": "多时间尺度日志与在线学习", "description": "记录脱敏特征帧、隐式用户反馈与快/慢双权门控网络，用于跨周演进与离线训练。" },
-    { "id": "dsh_bridge", "title": "DSH 慢脑双向绑定", "description": "绑定本机或远端 DeepSeek Harness 会话：快脑可随时 dsh_send / /dsh 唤醒慢脑，慢脑也可经 Peer-Link 实时对话与操控。" },
+    { "id": "dsh_bridge", "title": "DSH 会话双向绑定", "description": "绑定本机或远端 DeepSeek Harness 会话：Skyboard 可用 dsh_send / /dsh 实时发消息，DSH 也可经 Peer-Link 实时对话与操控。" },
     { "id": "peer_link", "title": "Peer-Link 双向通信服务", "description": "Skyboard 内建的零依赖鉴权 HTTP 服务，供主控 DSH 会话实时发消息、读屏/剪贴板与远程优雅 233 重启。" }
   ],
   "fields": [
@@ -267,7 +267,7 @@
       "key": "dsh_bridge.enabled",
       "group": "dsh_bridge",
       "type": "bool",
-      "label": "启用 DSH 慢脑双向联动",
+      "label": "启用 DSH 会话双向联动",
       "description": "开启后可通过 dsh_send / /dsh / /bind 与本机或远端 DSH 会话实时双向通信。",
       "default": false
     },
@@ -291,7 +291,7 @@
       "key": "dsh_bridge.peer_label",
       "group": "dsh_bridge",
       "type": "string",
-      "label": "本机快脑名称标签",
+      "label": "本机名称标签",
       "description": "发消息到 DSH 会话时显示的来源名（如 skyboard-win6）。",
       "default": "skyboard"
     },

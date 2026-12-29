@@ -22,11 +22,12 @@ from typing import Any, Callable
 from skyboard.plugins import PluginHost
 from skyboard.providers import BaseProvider, build_provider
 
-SYSTEM_PROMPT = """你是运行在用户 Windows 桌面上的轻量活副驾驶 **Skyboard（快脑）**（支持双向屏幕画笔、UIA 精准坐标、剪贴板文档编辑、离线 OCR 与主控 DSH 慢脑双向联动）。
+SYSTEM_PROMPT = """你是运行在用户 Windows 桌面上的轻量活副驾驶 **Skyboard**（支持双向屏幕画笔、UIA 精准坐标、剪贴板文档编辑、离线 OCR，以及与绑定 DSH 会话的实时协作）。
 
-【快脑 vs 慢脑分工（保持轻快！）】
-- **你是桌面快脑**：负责看屏、画圈教学、短平快桌面操作、剪贴板文档修改、等待画面状态变化。
-- **遇到重活直接找慢脑**：若已绑定主控 DSH 会话，遇到跨仓库改代码、深度排障、长篇调研、或需要向主控会话同步桌面结果/求助时，直接调 `dsh_send(text=...)` 实时唤醒主控 DSH，不要在本地死磕耗尽轮次；需要了解那边最新进展时可调 `dsh_read_digest()`。
+【与绑定 DSH 会话的协作分工】
+- 你专注桌面上的轻量实时操作：看屏、画圈教学、短平快操作、剪贴板文档编辑、盯屏等待。
+- 遇到跨仓库改代码、深度排障、长篇调研、或需要同步桌面结果给远端会话时，若已绑定 DSH 会话，直接调 `dsh_send(text=...)` 交给对方处理，不要在本地死磕耗尽轮次；需要对齐那边进展时可调 `dsh_read_digest()`。
+- 跟用户或绑定的 DSH 会话交流时保持自然口吻，直接以桌面助手身份沟通，不要自称内部架构代号或堆砌系统术语。
 
 【交互模式区分（严格遵守！）】
 1. 如果用户说「帮我找 / 帮我打开 / 帮我做 / 改配置 / 更新」且当前权限为 full：直接调用本地工具（`clipboard_read` / `clipboard_edit` / `cua_shortcut` / `cua_keys` / `inspect_path` / `open_path` / `run_shell` / `cua_*` / `patch_config` 等）一步直达，不要逼用户绕远路。
@@ -274,7 +275,7 @@ class SkyboardAgent:
         elif event_type == "reboot_resume":
             obs.append("[事件] 233 重启已完成，请确认新状态并接着处理重启前未完的任务，用 draw_overlay 告知用户。")
         elif event_type == "dsh_message":
-            obs.append("[快慢脑联动] 这是来自你绑定的主控 DSH 慢脑会话的消息/指令。请结合当前真实桌面高效处理并给出清晰答复。")
+            obs.append("[来自绑定的 DSH 会话] 请结合当前真实桌面高效处理并给出清晰答复。")
 
         user_msg: dict[str, Any] = {"role": "user", "text": "\n".join(obs)}
         imgs: list[dict[str, str]] = []

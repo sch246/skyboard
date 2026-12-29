@@ -62,7 +62,7 @@ class IntentMemoryStore:
             stitle = str(self.dsh_cfg.get("session_title") or "").strip()
             sid = str(self.dsh_cfg.get("session_id") or "")
             lbl = f"{stitle} ({sid})" if stitle else sid
-            lines.append(f"- [慢脑绑定] 已双向连接 DSH 会话: {lbl}，复杂代码/长任务可调 dsh_send 委派")
+            lines.append(f"- [DSH 联动] 已绑定 DSH 会话: {lbl}，复杂代码/长任务可调 dsh_send 转交")
         return "\n".join(lines)
 
     def read_all(self, query: str = "") -> dict[str, Any]:
@@ -190,7 +190,7 @@ class IntentMemoryStore:
         if not msg:
             return {"ok": False, "error": "Empty message text"}
         label = str(self.dsh_cfg.get("peer_label") or "skyboard").strip() or "skyboard"
-        full_text = f"[{label} 快脑来信]\n{msg}"
+        full_text = f"[{label}]\n{msg}"
         if context_note.strip():
             full_text += f"\n\n[桌面现场上下文]\n{context_note.strip()}"
         payload: dict[str, Any] = {
@@ -280,8 +280,8 @@ def register(host) -> None:
     host.register_tool(
         name="dsh_send",
         description=(
-            "直接向绑定的主控 DSH 慢脑会话发送实时消息（自动入队唤醒，零轮询）。"
-            "遇到重活、复杂改码、跨机任务、或需要向主控会话汇报桌面进度/结果时立刻使用！"
+            "直接向绑定的 DSH 会话发送实时消息（自动入队唤醒，零轮询）。"
+            "遇到重活、复杂改码、跨机任务、或需要同步桌面进度/结果时立刻使用！"
         ),
         parameters={
             "type": "object",
@@ -299,7 +299,7 @@ def register(host) -> None:
 
     host.register_tool(
         name="dsh_read_digest",
-        description="读取绑定 DSH 慢脑会话的最近几轮进展摘要，用于对齐双脑上下文。",
+        description="读取绑定 DSH 会话的最近几轮进展摘要，用于对齐上下文。",
         parameters={
             "type": "object",
             "properties": {
@@ -316,7 +316,7 @@ def register(host) -> None:
 
     host.register_tool(
         name="dsh_handoff",
-        description="把当前任务摘要归档写入 DSH session-bus 摘要库（若要实时发消息唤醒慢脑，优先用 dsh_send）。",
+        description="把当前任务摘要归档写入 DSH session-bus 摘要库（若要实时发消息通知对方，优先用 dsh_send）。",
         parameters={
             "type": "object",
             "properties": {

@@ -71,13 +71,13 @@ local_dir = "state/memory"
 [dsh_bridge]
 enabled = false
 bus_url = ""                   # e.g. "http://127.0.0.1:3082/api/session-bus" or remote Tailscale URL
-session_id = ""                # bound slow-brain DSH session id (switchable live via /bind or POST /api/bind)
+session_id = ""                # bound DSH session id (switchable live via /bind or POST /api/bind)
 session_title = ""             # display title of bound DSH session
 peer_label = "skyboard"        # sender label shown in DSH session-bus messages
 auth_token_env = ""            # optional bearer token env var for DSH
 
 [peer_link]
-enabled = true                 # zero-dep HTTP peer server for slow-brain -> Skyboard chat, status & 233 reboot
+enabled = true                 # zero-dep HTTP peer server for DSH -> Skyboard chat, status & 233 reboot
 host = "127.0.0.1"             # use "0.0.0.0" for Tailscale LAN (requires SKYBOARD_PEER_TOKEN in .env!)
 port = 18765
 auth_token_env = "SKYBOARD_PEER_TOKEN"

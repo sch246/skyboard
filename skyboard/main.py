@@ -707,9 +707,9 @@ class SkyboardController:
 
         builtin_cmds: list[tuple[str, str, bool]] = [
             ("/ui", "打开本地 Schema 可视化配置台（保存即热更）", True),
-            ("/dsh ", "直接发实时消息唤醒绑定的主控 DSH 会话", False),
-            ("/bind ", "绑定或查看主控 DSH 慢脑会话", False),
-            ("/status", "查看模型、KV 缓存命中、感知流与双脑绑定状态", True),
+            ("/dsh ", "直接发实时消息给绑定的 DSH 会话", False),
+            ("/bind ", "绑定或查看 DSH 会话", False),
+            ("/status", "查看模型、KV 缓存命中、感知流与 DSH 绑定状态", True),
             ("/set ", "热改任意配置键：/set <键> <值>", False),
             ("/probe ", "开关 L1 静默主动探针：on / off", False),
             ("/provider ", "秒切模型服务商（无需重启）", False),
@@ -1233,7 +1233,7 @@ class SkyboardController:
             def _bg_dsh():
                 r = self.host.memory.send_to_dsh(msg)
                 if r.get("ok"):
-                    self.sig.transient_toast.emit("✓ 已发给绑定的 DSH 慢脑会话", msg[:68])
+                    self.sig.transient_toast.emit("✓ 已发给绑定的 DSH 会话", msg[:68])
                 else:
                     self.sig.transient_toast.emit(f"发送失败: {str(r.get('error') or '')[:60]}", "请检查 /bind 与 dsh_bridge 配置")
 
