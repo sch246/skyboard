@@ -227,12 +227,34 @@
       "key": "perception.buffer_ttl_sec",
       "group": "perception",
       "type": "number",
-      "label": "DeltaBuffer 变化桶过期时间 (s)",
-      "description": "未触发的变化在桶里超过该秒数自动淘汰（DROP），不占内存不攒旧账。",
-      "default": 18.0,
-      "min": 5.0,
-      "max": 60.0,
-      "step": 1.0
+      "label": "空闲 DeltaBuffer 过期时间 (s)",
+      "description": "仅完全空闲（非思考/非跟进/非哨兵等待）时，超过该秒数未触发的旧变化才自动淘汰；忙时与等待期间绝不丢账。",
+      "default": 60.0,
+      "min": 10.0,
+      "max": 600.0,
+      "step": 5.0
+    },
+    {
+      "key": "perception.delta_buffer_max",
+      "group": "perception",
+      "type": "int",
+      "label": "自上次触发最大累积帧数",
+      "description": "每次触发之间最多保留的关键变化帧数（压缩 JPEG 存内存，75 帧约 <1MB；满时保首尾与切屏均匀抽稀）。",
+      "default": 75,
+      "min": 25,
+      "max": 150,
+      "step": 5
+    },
+    {
+      "key": "perception.storyboard_max_sheets",
+      "group": "perception",
+      "type": "int",
+      "label": "故事板最多拼图张数 (每张至多 5x5=25 帧)",
+      "description": "按帧数自动选 2x2 / 3x3 / 4x4 / 5x5；2 张覆盖 50 帧、3 张覆盖 75 帧。",
+      "default": 2,
+      "min": 1,
+      "max": 3,
+      "step": 1
     },
     {
       "key": "perception.settle_ms",

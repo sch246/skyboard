@@ -476,7 +476,7 @@ def register(host) -> None:
     host.register_tool(
         name="wait_screen",
         description=(
-            "挂起非阻塞收集流哨兵：支持等待特定字样出现(text='完成')或消失(text='加载中', gone=true，带双帧防抖与第0拍预检)、"
+            "挂起非阻塞收集流哨兵：支持结合位置等待特定字样出现(text='完成', region=[...] 或 near=[x,y])或消失(text='加载中', gone=true，带边缘安全缓冲+位置过滤+双帧防抖+第0拍预检)、"
             "等待画面变化(change)、停稳(settle)、或窗口标题出现关键字(window)。绝不死等轮询！"
         ),
         parameters={
@@ -485,7 +485,9 @@ def register(host) -> None:
                 "mode": {"type": "string", "enum": ["change", "settle", "window", "text"], "description": "等待条件（传了 text 时自动按 text 模式）"},
                 "text": {"type": "string", "description": "要等待出现或消失的文字（离线 WinRT 中英文 OCR，支持模糊匹配）"},
                 "gone": {"type": "boolean", "description": "仅 text 模式有效：false=等出现(默认)，true=等消失（连续2拍确认防闪烁）"},
-                "region": {"type": "array", "items": {"type": "integer"}, "description": "可选 [x1,y1,x2,y2] 0..1000 限定检测区域；留空时优先复用当前 watch_focus 焦点范围"},
+                "region": {"type": "array", "items": {"type": "integer"}, "description": "可选 [x1,y1,x2,y2] 0..1000 精确位置限定框（自动外扩防切字，再按文字中心落框过滤）；留空时优先复用 near 或 watch_focus"},
+                "near": {"type": "array", "items": {"type": "integer"}, "description": "可选 [x, y] 0..1000 目标中心点（与 radius 配合，比手算 region 更直觉）"},
+                "radius": {"type": "integer", "description": "配合 near 使用的 0..1000 半径（默认 120）"},
                 "window_contains": {"type": "string", "description": "mode=window 时要匹配的窗口标题关键字"},
                 "timeout_sec": {"type": "number", "description": "最长等待秒数（默认 30，最大 180）"},
             },
@@ -496,6 +498,8 @@ def register(host) -> None:
             text=str(args.get("text") or ""),
             gone=bool(args.get("gone", False)),
             region=args.get("region"),
+            near=args.get("near"),
+            radius=int(args.get("radius") or 120),
             timeout_sec=float(args.get("timeout_sec") or 30.0),
         ),
         plugin_id="desktop_tools",

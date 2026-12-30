@@ -54,7 +54,7 @@ SYSTEM_PROMPT = """你是运行在用户 Windows 桌面上的轻量活副驾驶 
 
 【感知与哨兵工具】
 - 收集流会自动把连贯变化打包成过程轨迹宫格与时间线；需要重点紧盯屏幕 1~4 处局部变化时，调 `watch_focus(foci=[{x, y, radius, weight, half_life_sec}])` 投入连续高斯注意力波（总量守恒、自动衰减，也可投负权重平滑压制视频区）；也可用 `watch_ambient` / `watch_mute` 抑噪。
-- 需要等待特定字样出现或消失（如“锁附完成”出现、“加载中”消失）或等待页面变化/停稳时，调 `wait_screen(text="...", gone=false|true, region=[...])` 或 `wait_screen(mode="change"|"settle"|"window")`，绝不死等；图片/监控大屏无 UIA 时可用 `find_text` 离线 OCR 拿精确坐标。
+- 需要等待特定字样在指定位置出现或消失（如“锁附完成”出现、“加载中”消失）或等待页面变化/停稳时，调 `wait_screen(text="...", gone=false|true, region=[x1,y1,x2,y2] 或 near=[x,y], radius=120)` 或 `wait_screen(mode="change"|"settle"|"window")`，绝不死等；图片/监控大屏无 UIA 时可用 `find_text` 离线 OCR 拿精确坐标。
 
 【长期记忆与自我演化】
 - 遇到跨会话目标、重要约定或长任务进度，用 `memory_record` 记入意图树/记忆库。
@@ -228,6 +228,7 @@ class SkyboardAgent:
         refresh_screen_cb: Callable[[], tuple[str, str, list[int] | None, list[str]]] | None = None,
         delta_timeline: str = "",
         storyboard_b64: str = "",
+        storyboards: list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
         ephemeral = event_type == "proactive_probe"
         saved_step_count = self.step_count
@@ -289,8 +290,15 @@ class SkyboardAgent:
 
         user_msg: dict[str, Any] = {"role": "user", "text": "\n".join(obs)}
         imgs: list[dict[str, str]] = []
-        if storyboard_b64:
-            imgs.append({"label": "delta_storyboard_2x2 (chronological motion summary, do NOT click coordinates from this)", "b64": storyboard_b64})
+        if storyboards:
+            for sb in storyboards:
+                if isinstance(sb, dict) and sb.get("b64"):
+                    imgs.append({
+                        "label": str(sb.get("label") or "delta_storyboard (chronological motion summary, do NOT click coordinates from this)"),
+                        "b64": str(sb["b64"]),
+                    })
+        elif storyboard_b64:
+            imgs.append({"label": "delta_storyboard (chronological motion summary, do NOT click coordinates from this)", "b64": storyboard_b64})
         if image_b64:
             imgs.append({"label": "current_screen (full-res 0..1000 coordinate frame)", "b64": image_b64})
         if imgs:

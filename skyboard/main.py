@@ -302,6 +302,8 @@ class _ToolRuntimeContext:
         text: str = "",
         gone: bool = False,
         region: list[int] | None = None,
+        near: list[int] | None = None,
+        radius: int = 120,
         timeout_sec: float = 30.0,
     ) -> dict[str, Any]:
         return self.ctrl.av.set_wait_sentinel(
@@ -310,6 +312,8 @@ class _ToolRuntimeContext:
             text=text,
             gone=gone,
             region=region,
+            near=near,
+            radius=radius,
             timeout_sec=timeout_sec,
             cur_bgr=self.cur_bgr,
         )
@@ -1214,6 +1218,7 @@ class SkyboardController:
             self.req_gen += 1
             self.av.disarm_watch()
             self.av.cancel_wait_sentinel()
+            self.av.clear_deltas()
             self.script_rt.reset_mem()
             self.agent.reset_episode()
             self._last_banner_title = ""
@@ -1312,18 +1317,18 @@ class SkyboardController:
         cur_hwnd = win32gui.GetForegroundWindow() if hasattr(ctypes, "windll") else self.prev_hwnd
         cur_title = win32gui.GetWindowText(cur_hwnd) if cur_hwnd else self.prev_title
         bgr = grab_screen_bgr()
-        recent_bundle = self.av.drain_recent_bundle("manual_context", max_age_sec=10.0)
+        recent_bundle = self.av.drain_recent_bundle("manual_context", max_age_sec=0.0)
         delta_tl = recent_bundle.timeline_text if recent_bundle else ""
-        sb_b64 = recent_bundle.storyboard_b64 if recent_bundle else ""
+        sb_sheets = recent_bundle.storyboards if recent_bundle else []
         stroke_boxes = stroke_bounding_boxes(strokes)
         # Implicit supervision: manual summon shortly after a DROP/HOLD -> FALSE_NEGATIVE + user sketch bbox as spatial attention GT!
         self.telemetry.record_manual_summon_feedback(stroke_boxes=stroke_boxes, user_text=text)
 
         if not text and not strokes:
-            self._start_turn("manual_next", "", bgr, cur_hwnd, cur_title, [], delta_timeline=delta_tl, storyboard_b64=sb_b64)
+            self._start_turn("manual_next", "", bgr, cur_hwnd, cur_title, [], delta_timeline=delta_tl, storyboards=sb_sheets)
         else:
             ev = "steer" if self.agent.step_count > 0 else "prompt"
-            self._start_turn(ev, text, bgr, cur_hwnd, cur_title, strokes, delta_timeline=delta_tl, storyboard_b64=sb_b64)
+            self._start_turn(ev, text, bgr, cur_hwnd, cur_title, strokes, delta_timeline=delta_tl, storyboards=sb_sheets)
 
     def on_auto_advance(self) -> None:
         if not self.auto_watch or self.summon_open or self.agent.step_count == 0:
@@ -1343,7 +1348,7 @@ class SkyboardController:
         title = win32gui.GetWindowText(hwnd) if hwnd else bundle.window_title
         bgr = grab_screen_bgr()
         print(
-            f"[Gate->Reactor] reason={reason} events={len(bundle.events)} storyboard={'yes' if bundle.storyboard_b64 else 'no'}",
+            f"[Gate->Reactor] reason={reason} events={len(bundle.events)} storyboards={len(bundle.storyboards)}",
             flush=True,
         )
         self._start_turn(
@@ -1355,6 +1360,7 @@ class SkyboardController:
             [],
             delta_timeline=bundle.timeline_text,
             storyboard_b64=bundle.storyboard_b64,
+            storyboards=bundle.storyboards,
             silent_busy=(reason == "proactive_probe"),
             source_event_id=bundle.event_id,
         )
@@ -1370,6 +1376,7 @@ class SkyboardController:
         *,
         delta_timeline: str = "",
         storyboard_b64: str = "",
+        storyboards: list[dict[str, str]] | None = None,
         silent_busy: bool = False,
         source_event_id: str = "",
     ) -> None:
@@ -1412,6 +1419,7 @@ class SkyboardController:
                         user_stroke_boxes=stroke_boxes,
                         delta_timeline=delta_timeline,
                         storyboard_b64=storyboard_b64,
+                        storyboards=storyboards,
                         tool_ctx=self.tool_ctx,
                         on_status=None if silent_busy else (lambda s: self.sig.busy_changed.emit(gen, s)),
                         refresh_screen_cb=_refresh,
@@ -1551,6 +1559,7 @@ class SkyboardController:
                 self.req_gen += 1
                 self.av.disarm_watch()
                 self.av.cancel_wait_sentinel()
+                self.av.clear_deltas()
                 old = self.agent.reset_episode()
                 self._last_banner_title = ""
                 self._last_banner_detail = ""

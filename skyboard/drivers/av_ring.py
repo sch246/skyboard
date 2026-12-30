@@ -473,7 +473,8 @@ class DeltaEvent:
     score: float = 0.0
     bbox: list[int] | None = None
     window_title: str = ""
-    thumb_bgr: np.ndarray | None = None  # small 480x270 BGR for storyboard packing
+    thumb_bgr: np.ndarray | None = None  # optional raw BGR (legacy/direct callers)
+    thumb_jpg: bytes = b""               # compact 480x270 JPEG bytes (~8-12KB) for large 50..75 frame capacity
 
 
 @dataclass
@@ -481,22 +482,97 @@ class DeltaBundle:
     trigger_reason: str  # auto_advance | wait_matched | wait_timeout | proactive_probe | manual_context
     events: list[DeltaEvent] = field(default_factory=list)
     timeline_text: str = ""
-    storyboard_b64: str = ""
+    storyboard_b64: str = ""  # first storyboard sheet (legacy alias)
+    storyboards: list[dict[str, str]] = field(default_factory=list)  # 1..3 adaptive 2x2..5x5 sheets
     window_title: str = ""
     hwnd: int = 0
     event_id: str = ""
     extra_note: str = ""
 
 
-def pack_storyboard_2x2(events: list[DeltaEvent], now_ts: float) -> str:
-    """Pack up to 4 chronological keyframes into ONE compact 960x540 2x2 JPEG (~350 tokens)."""
-    with_img = [e for e in events if e.thumb_bgr is not None]
+def _decode_event_thumb(ev: DeltaEvent) -> np.ndarray | None:
+    if ev.thumb_bgr is not None:
+        return ev.thumb_bgr
+    if ev.thumb_jpg:
+        arr = np.frombuffer(ev.thumb_jpg, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is not None:
+            return img
+    return None
+
+
+def _encode_thumb_jpg(thumb_bgr: np.ndarray) -> bytes:
+    ok, enc = cv2.imencode(".jpg", thumb_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 65])
+    return enc.tobytes() if ok else b""
+
+
+def _render_storyboard_sheet(
+    picked: list[tuple[int, DeltaEvent]],
+    now_ts: float,
+    sheet_idx: int,
+    total_sheets: int,
+) -> dict[str, str] | None:
+    """Render one adaptive grid sheet (2x2 / 3x3 / 4x4 / 5x5) preserving legible labels."""
+    n = len(picked)
+    if n <= 0:
+        return None
+    if n <= 4:
+        cols, cw, ch, font_scale, bar_h = 2, 480, 270, 0.48, 22
+    elif n <= 9:
+        cols, cw, ch, font_scale, bar_h = 3, 360, 202, 0.42, 19
+    elif n <= 16:
+        cols, cw, ch, font_scale, bar_h = 4, 280, 158, 0.37, 17
+    else:
+        cols, cw, ch, font_scale, bar_h = 5, 240, 135, 0.34, 16
+    rows = max(1, math.ceil(n / cols))
+    canvas = np.zeros((rows * ch, cols * cw, 3), dtype=np.uint8)
+
+    for i, (orig_num, ev) in enumerate(picked):
+        r, c = divmod(i, cols)
+        img = _decode_event_thumb(ev)
+        if img is None:
+            continue
+        tile = cv2.resize(img, (cw, ch), interpolation=cv2.INTER_AREA)
+        dt = max(0.0, now_ts - ev.ts)
+        tag = f"#{orig_num} -{dt:.0f}s" if cols >= 4 else f"#{orig_num} t-{dt:.1f}s [{ev.kind}]"
+        box_w = min(cw - 4, int(len(tag) * (15.5 * font_scale)) + 14)
+        cv2.rectangle(tile, (2, 2), (2 + box_w, 2 + bar_h), (12, 18, 30), -1)
+        cv2.putText(tile, tag, (6, bar_h - 3), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (0, 235, 255), 1, cv2.LINE_AA)
+        canvas[r * ch : (r + 1) * ch, c * cw : (c + 1) * cw] = tile
+
+    quality = 70 if cols <= 3 else 68
+    ok, enc = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+    if not ok:
+        return None
+    dt_first = max(0.0, now_ts - picked[0][1].ts)
+    dt_last = max(0.0, now_ts - picked[-1][1].ts)
+    label = (
+        f"delta_storyboard {sheet_idx}/{total_sheets} "
+        f"({cols}x{rows}, frames #{picked[0][0]}..#{picked[-1][0]}, t-{dt_first:.1f}s..t-{dt_last:.1f}s, "
+        f"chronological motion summary — do NOT click coordinates from this)"
+    )
+    return {"label": label, "b64": base64.b64encode(enc.tobytes()).decode("ascii")}
+
+
+def pack_storyboards(events: list[DeltaEvent], now_ts: float, *, max_sheets: int = 2) -> list[dict[str, str]]:
+    """
+    Pack chronological keyframes since last trigger into 1..max_sheets adaptive grid sheets:
+    - 2..4 frames:   1x 2x2 (960x540)
+    - 5..9 frames:   1x 3x3 (1080x606)
+    - 10..16 frames: 1x 4x4 (1120x632)
+    - 17..25 frames: 1x 5x5 (1200x675)
+    - 26..50 frames: 2x 5x5 (up to 50 frames)
+    - 51..75 frames: 3x 5x5 when max_sheets>=3 (or evenly subsampled to 25*max_sheets, always keeping first & last).
+    """
+    with_img = [(idx + 1, e) for idx, e in enumerate(events) if (e.thumb_bgr is not None or bool(e.thumb_jpg))]
     if len(with_img) < 2:
-        return ""
-    if len(with_img) <= 4:
+        return []
+    sheets_cap = max(1, min(3, int(max_sheets)))
+    frame_cap = 25 * sheets_cap
+    if len(with_img) <= frame_cap:
         picked = with_img
     else:
-        idxs = [round(i * (len(with_img) - 1) / 3) for i in range(4)]
+        idxs = [round(i * (len(with_img) - 1) / (frame_cap - 1)) for i in range(frame_cap)]
         seen: set[int] = set()
         picked = []
         for idx in idxs:
@@ -504,21 +580,20 @@ def pack_storyboard_2x2(events: list[DeltaEvent], now_ts: float) -> str:
                 seen.add(idx)
                 picked.append(with_img[idx])
 
-    cw, ch = 480, 270
-    cols = 2
-    rows = 1 if len(picked) <= 2 else 2
-    canvas = np.zeros((rows * ch, cols * cw, 3), dtype=np.uint8)
-    for i, ev in enumerate(picked):
-        r, c = divmod(i, cols)
-        tile = cv2.resize(ev.thumb_bgr, (cw, ch), interpolation=cv2.INTER_AREA)
-        dt = max(0.0, now_ts - ev.ts)
-        tag = f"#{i + 1} t-{dt:.1f}s [{ev.kind}]"
-        cv2.rectangle(tile, (4, 4), (250, 26), (12, 18, 30), -1)
-        cv2.putText(tile, tag, (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 235, 255), 1, cv2.LINE_AA)
-        canvas[r * ch : (r + 1) * ch, c * cw : (c + 1) * cw] = tile
+    chunks = [picked[i : i + 25] for i in range(0, len(picked), 25)]
+    total = len(chunks)
+    out: list[dict[str, str]] = []
+    for s_idx, chunk in enumerate(chunks, 1):
+        sheet = _render_storyboard_sheet(chunk, now_ts, s_idx, total)
+        if sheet is not None:
+            out.append(sheet)
+    return out
 
-    ok, enc = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
-    return base64.b64encode(enc.tobytes()).decode("ascii") if ok else ""
+
+def pack_storyboard_2x2(events: list[DeltaEvent], now_ts: float) -> str:
+    """Legacy single-sheet helper returning the first packed storyboard b64."""
+    sheets = pack_storyboards(events, now_ts, max_sheets=1)
+    return sheets[0]["b64"] if sheets else ""
 
 
 class AVRingWatcher:
@@ -530,7 +605,9 @@ class AVRingWatcher:
     def __init__(self, cfg: dict[str, Any] | None = None, *, telemetry: Any = None, ocr: WinOcrClient | None = None):
         self.stop_evt = threading.Event()
         self.video_ring: collections.deque[tuple[float, bytes]] = collections.deque(maxlen=60)
-        self.delta_buffer: collections.deque[DeltaEvent] = collections.deque(maxlen=24)
+        self.delta_buffer: list[DeltaEvent] = []
+        self.delta_buffer_max = 75
+        self.storyboard_max_sheets = 2
 
         self.attention = GaussianAttentionField()
         self.detector = SurpriseDetector(threshold=5.0)
@@ -538,7 +615,7 @@ class AVRingWatcher:
         self.telemetry = telemetry
         self._episode_id_fn: Callable[[], str] = lambda: ""
 
-        self.buffer_ttl_sec = 18.0
+        self.buffer_ttl_sec = 60.0
         self.settle_sec = 0.65
         self.self_action_mute_sec = 1.2
         self.auto_watch_enabled = True
@@ -591,7 +668,9 @@ class AVRingWatcher:
             self.auto_watch_enabled = bool(p.get("auto_watch", g.get("auto_watch", True)))
             self.proactive_probe_enabled = bool(p.get("proactive_probe", False))
             self.proactive_max_calls_per_hour = max(1, int(p.get("proactive_max_calls_per_hour", 30)))
-            self.buffer_ttl_sec = max(5.0, float(p.get("buffer_ttl_sec", 18.0)))
+            self.buffer_ttl_sec = max(10.0, float(p.get("buffer_ttl_sec", 60.0)))
+            self.delta_buffer_max = max(25, min(150, int(p.get("delta_buffer_max", 75))))
+            self.storyboard_max_sheets = max(1, min(3, int(p.get("storyboard_max_sheets", 2))))
             self.settle_sec = max(0.25, float(p.get("settle_ms", 650)) / 1000.0)
             self.self_action_mute_sec = max(0.2, float(p.get("self_action_mute_ms", 1200)) / 1000.0)
             self.detector.set_threshold(float(p.get("surprise_threshold", 5.0)))
@@ -626,16 +705,34 @@ class AVRingWatcher:
             self._summon_open = open_
 
     def arm_watch(self, hwnd: int, title: str) -> None:
+        """Arm guiding auto-advance WITHOUT clearing deltas accumulated during agent thinking."""
         with self._lock:
             self.watch_armed = True
             self._last_hwnd = hwnd
             self._last_title = title
-            self._human_acted_ts = 0.0
-            self.delta_buffer.clear()
 
     def disarm_watch(self) -> None:
         with self._lock:
             self.watch_armed = False
+
+    def clear_deltas(self) -> None:
+        with self._lock:
+            self.delta_buffer.clear()
+
+    def _append_delta_locked(self, ev: DeltaEvent) -> None:
+        """Append delta since last trigger; when full, thin interior ordinary frames while preserving head, cuts & tail."""
+        if len(self.delta_buffer) >= self.delta_buffer_max:
+            # Prefer evicting an interior `ui_change` so the earliest event (#0), major cuts, and newest tail stay intact.
+            evict_idx = -1
+            end_guard = max(2, len(self.delta_buffer) - 6)
+            for idx in range(1, end_guard):
+                if self.delta_buffer[idx].kind == "ui_change":
+                    evict_idx = idx
+                    break
+            if evict_idx < 0:
+                evict_idx = 1 if len(self.delta_buffer) > 2 else 0
+            self.delta_buffer.pop(evict_idx)
+        self.delta_buffer.append(ev)
 
     def set_focus_waves(self, foci: list[dict[str, Any]], *, clear: bool = True) -> dict[str, Any]:
         with self._lock:
@@ -691,6 +788,67 @@ class AVRingWatcher:
         diff = np.abs(cur_roi.astype(np.float32) - prev_roi.astype(np.float32))
         return float((diff > 14.0).mean()) >= 0.008 or float(diff.mean()) >= 1.8
 
+    @staticmethod
+    def _resolve_target_region(
+        region: list[int] | None,
+        near: list[int] | None,
+        radius: int,
+    ) -> list[int] | None:
+        if region and len(region) == 4:
+            x1, y1, x2, y2 = [max(0, min(1000, int(round(float(v))))) for v in region[:4]]
+            a, b = min(x1, x2), max(x1, x2)
+            c, d = min(y1, y2), max(y1, y2)
+            if b > a and d > c:
+                return [a, c, b, d]
+        if near and len(near) >= 2:
+            cx = max(0, min(1000, int(round(float(near[0])))))
+            cy = max(0, min(1000, int(round(float(near[1])))))
+            r = max(25, min(500, int(round(float(radius or 120)))))
+            return [max(0, cx - r), max(0, cy - r), min(1000, cx + r), min(1000, cy + r)]
+        return None
+
+    @staticmethod
+    def _pad_region(region: list[int] | None, pad: int = 24) -> list[int] | None:
+        if not region or len(region) != 4:
+            return None
+        return [
+            max(0, int(region[0]) - pad),
+            max(0, int(region[1]) - pad),
+            min(1000, int(region[2]) + pad),
+            min(1000, int(region[3]) + pad),
+        ]
+
+    @staticmethod
+    def _filter_matches_in_region(matches: list[dict[str, Any]], target_region: list[int] | None) -> list[dict[str, Any]]:
+        if not target_region or len(target_region) != 4:
+            return matches
+        rx1, ry1, rx2, ry2 = target_region
+        out: list[dict[str, Any]] = []
+        for m in matches:
+            cx, cy = (m.get("center") or [0, 0])[:2]
+            if rx1 <= cx <= rx2 and ry1 <= cy <= ry2:
+                out.append(m)
+                continue
+            bx1, by1, bx2, by2 = (m.get("box") or [0, 0, 0, 0])[:4]
+            iw = max(0, min(bx2, rx2) - max(bx1, rx1))
+            ih = max(0, min(by2, ry2) - max(by1, ry1))
+            area = max(1, (bx2 - bx1) * (by2 - by1))
+            if (iw * ih) / area >= 0.5:
+                out.append(m)
+        return out
+
+    def _match_text_at_region(
+        self,
+        bgr: np.ndarray,
+        target_text: str,
+        target_region: list[int] | None,
+    ) -> list[dict[str, Any]]:
+        """Run padded ROI OCR (avoids clipping edge glyphs) then strictly filter matches inside *target_region*."""
+        ocr_crop = self._pad_region(target_region, pad=24) if target_region else None
+        items = self.ocr.recognize_bgr(bgr, region_norm=ocr_crop)
+        matches = match_ocr_text(items, target_text)
+        return self._filter_matches_in_region(matches, target_region)
+
     def set_wait_sentinel(
         self,
         *,
@@ -699,6 +857,8 @@ class AVRingWatcher:
         text: str = "",
         gone: bool = False,
         region: list[int] | None = None,
+        near: list[int] | None = None,
+        radius: int = 120,
         timeout_sec: float = 30.0,
         cur_bgr: np.ndarray | None = None,
     ) -> dict[str, Any]:
@@ -706,21 +866,22 @@ class AVRingWatcher:
         target_text = (text or "").strip()
         eff_mode = "text" if target_text else (mode if mode in ("change", "settle", "window", "text") else "change")
 
-        # Default OCR region to active Gaussian focus union if caller did not specify a box
-        eff_region = list(region[:4]) if (region and len(region) == 4) else None
+        # Resolve explicit region or near+radius; fallback to active Gaussian focus union for text mode
+        eff_region = self._resolve_target_region(region, near, radius)
         if eff_region is None and eff_mode == "text":
             with self._lock:
                 eff_region = self.attention.focus_bounding_box(now)
+        ocr_region = self._pad_region(eff_region, pad=24) if eff_region else None
 
         # Yuzu-style 0-tick synchronous precheck for text conditions!
         if eff_mode == "text" and target_text:
             frame = cur_bgr if cur_bgr is not None else (grab_screen_bgr() if hasattr(ctypes, "windll") else None)
             if frame is not None and self.ocr.available:
-                items = self.ocr.recognize_bgr(frame, region_norm=eff_region)
-                matches = match_ocr_text(items, target_text)
+                matches = self._match_text_at_region(frame, target_text, eff_region)
                 satisfied = (not matches) if gone else bool(matches)
                 if satisfied:
-                    msg = f"画面里已经没有「{target_text}」" if gone else f"画面里已经出现「{target_text}」"
+                    loc_s = f" @ region={eff_region}" if eff_region else ""
+                    msg = f"画面指定位置里已经没有「{target_text}」{loc_s}" if gone else f"画面指定位置里已经出现「{target_text}」{loc_s}"
                     return {
                         "ok": True,
                         "immediate": True,
@@ -735,6 +896,7 @@ class AVRingWatcher:
             "text": target_text,
             "gone": bool(gone),
             "region": eff_region,
+            "ocr_region": ocr_region,
             "started": now,
             "deadline": now + max(3.0, min(float(timeout_sec), 180.0)),
             "ocr_checked": False,
@@ -745,7 +907,6 @@ class AVRingWatcher:
         }
         with self._lock:
             self.wait_spec = spec
-            self.delta_buffer.clear()
         return {
             "ok": True,
             "immediate": False,
@@ -779,10 +940,13 @@ class AVRingWatcher:
             n = self.detector.mute_region_norm(box_1000)
             return {"ok": True, "muted_regions": n}
 
-    def drain_recent_bundle(self, trigger_reason: str = "manual_context", max_age_sec: float = 12.0) -> DeltaBundle | None:
+    def drain_recent_bundle(self, trigger_reason: str = "manual_context", max_age_sec: float = 0.0) -> DeltaBundle | None:
         now = time.monotonic()
         with self._lock:
-            evs = [e for e in self.delta_buffer if (now - e.ts) <= max_age_sec]
+            if max_age_sec > 0:
+                evs = [e for e in self.delta_buffer if (now - e.ts) <= max_age_sec]
+            else:
+                evs = list(self.delta_buffer)
             self.delta_buffer.clear()
             hwnd = self._last_hwnd
             title = self._last_title
@@ -804,16 +968,30 @@ class AVRingWatcher:
         lines: list[str] = []
         if extra_note:
             lines.append(f"- [sentinel] {extra_note}")
-        for e in evs[-8:]:
+        total = len(evs)
+        if total <= 24:
+            picked_lines = [(i + 1, e) for i, e in enumerate(evs)]
+        else:
+            # Keep opening, evenly sampled middle, and recent tail so long spans stay readable
+            idxs = [round(i * (total - 1) / 23) for i in range(24)]
+            seen: set[int] = set()
+            picked_lines = []
+            for idx in idxs:
+                if idx not in seen:
+                    seen.add(idx)
+                    picked_lines.append((idx + 1, evs[idx]))
+            lines.append(f"- [summary] 自上次触发以来共记录 {total} 次变化（以下抽取 {len(picked_lines)} 条关键时间点）")
+        for num, e in picked_lines:
             dt = max(0.0, now - e.ts)
             b_s = f" area={e.bbox}" if e.bbox else ""
-            lines.append(f"- t-{dt:.1f}s [{e.kind}] {e.summary}{b_s}")
-        sb = pack_storyboard_2x2(evs, now)
+            lines.append(f"- #{num} t-{dt:.1f}s [{e.kind}] {e.summary}{b_s}")
+        sheets = pack_storyboards(evs, now, max_sheets=self.storyboard_max_sheets)
         return DeltaBundle(
             trigger_reason=reason,
             events=evs,
             timeline_text="\n".join(lines),
-            storyboard_b64=sb,
+            storyboard_b64=sheets[0]["b64"] if sheets else "",
+            storyboards=sheets,
             window_title=title,
             hwnd=hwnd,
             event_id=event_id,
@@ -924,10 +1102,11 @@ class AVRingWatcher:
                     self._prev_gray90 = gray90
                     self.dynamic_cells = int(obs.get("dynamic_cells") or 0)
 
-                    # Expire old un-fired deltas cleanly (DROP)
-                    while self.delta_buffer and (t0 - self.delta_buffer[0].ts) > self.buffer_ttl_sec:
-                        self.delta_buffer.popleft()
-                        self.dropped_count += 1
+                    # Expire old un-fired deltas ONLY while completely idle (never drop changes during busy/guiding/wait!)
+                    if not self._reactor_busy and not self.watch_armed and self.wait_spec is None:
+                        while self.delta_buffer and (t0 - self.delta_buffer[0].ts) > self.buffer_ttl_sec:
+                            self.delta_buffer.pop(0)
+                            self.dropped_count += 1
 
                     win_changed = (cur_hwnd != self._last_hwnd) or (cur_title != self._last_title)
                     in_self_mute = t0 < self._self_mute_until
@@ -940,18 +1119,18 @@ class AVRingWatcher:
                             self.dropped_count += 1
                     elif not self._summon_open:
                         if obs["scene_cut"]:
-                            self.delta_buffer.append(
-                                DeltaEvent(t0, "scene_cut", f"大切屏 -> {cur_title[:40]}", obs["score"], obs["bbox"], cur_title, thumb)
+                            self._append_delta_locked(
+                                DeltaEvent(t0, "scene_cut", f"大切屏 -> {cur_title[:40]}", obs["score"], obs["bbox"], cur_title, thumb_jpg=_encode_thumb_jpg(thumb))
                             )
                             self._last_change_ts = t0
                         elif win_changed and cur_title:
-                            self.delta_buffer.append(
-                                DeltaEvent(t0, "win_change", f"切换窗口 -> {cur_title[:45]}", obs["score"], obs["bbox"], cur_title, thumb)
+                            self._append_delta_locked(
+                                DeltaEvent(t0, "win_change", f"切换窗口 -> {cur_title[:45]}", obs["score"], obs["bbox"], cur_title, thumb_jpg=_encode_thumb_jpg(thumb))
                             )
                             self._last_change_ts = t0
                         elif obs["surprising"]:
-                            self.delta_buffer.append(
-                                DeltaEvent(t0, "ui_change", f"画面惊奇变化 score={obs['score']}", obs["score"], obs["bbox"], cur_title, thumb)
+                            self._append_delta_locked(
+                                DeltaEvent(t0, "ui_change", f"画面惊奇变化 score={obs['score']}", obs["score"], obs["bbox"], cur_title, thumb_jpg=_encode_thumb_jpg(thumb))
                             )
                             self._last_change_ts = t0
                         elif obs["moved"]:
@@ -977,7 +1156,7 @@ class AVRingWatcher:
                                     extra_note=f"等待超时 ({ws['mode']}: {ws.get('text') or ws.get('window_contains') or ''})",
                                 )
                             elif ws["mode"] == "text" and ws.get("text"):
-                                cur_roi = self._crop_gray90(gray90, ws.get("region"))
+                                cur_roi = self._crop_gray90(gray90, ws.get("ocr_region") or ws.get("region"))
                                 need_ocr = (
                                     (not ws["ocr_checked"])
                                     or self._roi_changed_for_ocr(ws["last_ocr_roi"], cur_roi)
@@ -1000,9 +1179,10 @@ class AVRingWatcher:
                                     self.delta_buffer.clear()
                                     self.wait_spec = None
                                     self.fired_count += 1
+                                    loc_s = f" @ region={ws.get('region')}" if ws.get("region") else ""
                                     fire_bundle = self._build_bundle(
                                         "wait_matched", evs, t0, cur_hwnd, cur_title,
-                                        extra_note=f"文字「{ws['text']}」已确认消失（双帧防抖）",
+                                        extra_note=f"文字「{ws['text']}」已确认消失{loc_s}（双帧防抖）",
                                     )
                             elif ws["mode"] == "window" and ws["window_contains"].lower() in cur_title.lower():
                                 evs = list(self.delta_buffer)
@@ -1070,8 +1250,7 @@ class AVRingWatcher:
 
                 # Execute offline WinRT OCR outside the lock so collector latency stays smooth
                 if ocr_job is not None and fire_bundle is None and self.ocr.available:
-                    items = self.ocr.recognize_bgr(bgr, region_norm=ocr_job["region"])
-                    matches = match_ocr_text(items, ocr_job["text"])
+                    matches = self._match_text_at_region(bgr, ocr_job["text"], ocr_job["region"])
                     now_ocr = time.monotonic()
                     with self._lock:
                         ws = self.wait_spec
@@ -1079,6 +1258,7 @@ class AVRingWatcher:
                             ws["ocr_checked"] = True
                             ws["last_ocr_ts"] = now_ocr
                             ws["last_ocr_roi"] = ocr_job["roi_gray"]
+                            loc_s = f" @ region={ws.get('region')}" if ws.get("region") else ""
                             if not ws["gone"]:
                                 if matches:
                                     evs = list(self.delta_buffer)
@@ -1086,7 +1266,7 @@ class AVRingWatcher:
                                     self.wait_spec = None
                                     self.fired_count += 1
                                     top_m = matches[0]
-                                    note = f"画面出现「{ws['text']}」(匹配「{top_m['text']}」 box={top_m['box']} center={top_m['center']})"
+                                    note = f"画面出现「{ws['text']}」{loc_s}(匹配「{top_m['text']}」 box={top_m['box']} center={top_m['center']})"
                                     fire_bundle = self._build_bundle("wait_matched", evs, now_ocr, cur_hwnd, cur_title, extra_note=note)
                                     log_args = {
                                         "decision": "WAIT_MATCHED",
@@ -1107,7 +1287,7 @@ class AVRingWatcher:
                                         self.delta_buffer.clear()
                                         self.wait_spec = None
                                         self.fired_count += 1
-                                        note = f"文字「{ws['text']}」已确认消失（双帧防抖）"
+                                        note = f"文字「{ws['text']}」已确认消失{loc_s}（双帧防抖）"
                                         fire_bundle = self._build_bundle("wait_matched", evs, now_ocr, cur_hwnd, cur_title, extra_note=note)
                                         log_args = {
                                             "decision": "WAIT_MATCHED",

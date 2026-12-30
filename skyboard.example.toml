@@ -28,7 +28,9 @@ auto_watch = true                   # Collector + DeltaBuffer + Gate auto-advanc
 proactive_probe = false             # optional L1 ephemeral_probe semantic gate (noop leaves KV cache 100% unpolluted)
 proactive_max_calls_per_hour = 30   # DeskDive-style budget guard for L1 probes
 surprise_threshold = 5.0            # Yuzu-style adaptive EMA grid surprise sensitivity
-buffer_ttl_sec = 18.0               # un-fired deltas expire cleanly (DROP)
+buffer_ttl_sec = 60.0               # idle-only delta expiry (paused while agent is busy / guiding / waiting)
+delta_buffer_max = 75               # max accumulated keyframe deltas since last trigger (~0.8MB compressed JPEG)
+storyboard_max_sheets = 2           # adaptive 2x2..5x5 storyboard sheets (2 sheets = 50 frames, 3 = 75 frames)
 settle_ms = 650                     # wait after consecutive ops before draining & firing bundle
 self_action_mute_ms = 1200          # ignore self-caused screen diffs right after Skyboard clicks/types
 
