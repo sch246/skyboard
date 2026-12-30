@@ -39,6 +39,7 @@ class ModelTurn:
     latency_ms: int = 0
     model: str = ""
     raw_gemini_parts: list[dict[str, Any]] | None = None
+    reasoning_content: str | None = None
 
 
 class _HttpPool:
@@ -115,40 +116,87 @@ class OpenAICompatProvider(BaseProvider):
             )
 
         oai_msgs: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
-        for m in messages:
+        pending_tool_imgs: list[dict[str, str]] = []
+
+        def _build_image_parts(prefix_text: str, imgs: list[dict[str, str]]) -> list[dict[str, Any]]:
+            parts: list[dict[str, Any]] = []
+            if prefix_text:
+                parts.append({"type": "text", "text": prefix_text})
+            for im in imgs:
+                if not im.get("b64"):
+                    continue
+                if im.get("label"):
+                    parts.append({"type": "text", "text": f"[image: {im['label']}]"})
+                parts.append({
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{im['b64']}"},
+                })
+            return parts
+
+        def _append_user_msg(parts: list[dict[str, Any]] | str) -> None:
+            if oai_msgs and oai_msgs[-1].get("role") == "user":
+                prev = oai_msgs[-1]["content"]
+                prev_parts = prev if isinstance(prev, list) else ([{"type": "text", "text": prev}] if prev else [])
+                new_parts = parts if isinstance(parts, list) else ([{"type": "text", "text": parts}] if parts else [])
+                oai_msgs[-1]["content"] = prev_parts + new_parts
+            else:
+                oai_msgs.append({"role": "user", "content": parts})
+
+        def _flush_pending_tool_imgs() -> None:
+            nonlocal pending_tool_imgs
+            if pending_tool_imgs and self.supports_vision:
+                iparts = _build_image_parts("[工具附带放大/回放图]", pending_tool_imgs)
+                if iparts:
+                    _append_user_msg(iparts)
+            pending_tool_imgs = []
+
+        # Per DeepSeek thinking spec, reasoning_content is only echoed for assistant turns after the latest user message.
+        last_user_idx = -1
+        for idx, m in enumerate(messages):
+            if m.get("role") == "user":
+                last_user_idx = idx
+
+        for idx, m in enumerate(messages):
             role = m["role"]
+            if role != "tool" and pending_tool_imgs:
+                _flush_pending_tool_imgs()
+
             if role == "user":
                 imgs = [im for im in (m.get("images") or []) if im.get("b64")]
                 if imgs and self.supports_vision:
-                    parts: list[dict[str, Any]] = []
-                    if m.get("text"):
-                        parts.append({"type": "text", "text": m["text"]})
-                    for im in imgs:
-                        if im.get("label"):
-                            parts.append({"type": "text", "text": f"[image: {im['label']}]"})
-                        parts.append({
-                            "type": "image_url",
-                            "image_url": {"url": f"data:image/jpeg;base64,{im['b64']}"},
-                        })
-                    oai_msgs.append({"role": "user", "content": parts})
+                    parts = _build_image_parts(str(m.get("text") or ""), imgs)
+                    _append_user_msg(parts if parts else "")
                 else:
-                    oai_msgs.append({"role": "user", "content": m.get("text") or ""})
+                    _append_user_msg(str(m.get("text") or ""))
             elif role == "assistant":
-                am: dict[str, Any] = {"role": "assistant", "content": m.get("text") or ""}
                 tcs = m.get("tool_calls") or []
+                txt = str(m.get("text") or "")
+                am: dict[str, Any] = {"role": "assistant", "content": txt}
+                if idx > last_user_idx and m.get("_reasoning_content") is not None:
+                    am["reasoning_content"] = str(m["_reasoning_content"])
                 if tcs:
-                    am["tool_calls"] = [
-                        {
+                    formatted_tcs: list[dict[str, Any]] = []
+                    for tc in tcs:
+                        raw_a = tc.get("raw_arguments")
+                        if isinstance(raw_a, str) and raw_a.strip():
+                            try:
+                                json.loads(raw_a)
+                                arg_str = raw_a
+                            except Exception:
+                                arg_str = json.dumps(tc.get("arguments") or {}, ensure_ascii=False)
+                        else:
+                            arg_str = json.dumps(tc.get("arguments") or {}, ensure_ascii=False)
+                        formatted_tcs.append({
                             "id": tc["id"],
                             "type": "function",
                             "function": {
                                 "name": tc["name"],
-                                "arguments": tc.get("raw_arguments")
-                                or json.dumps(tc.get("arguments") or {}, ensure_ascii=False),
+                                "arguments": arg_str,
                             },
-                        }
-                        for tc in tcs
-                    ]
+                        })
+                    am["tool_calls"] = formatted_tcs
+                elif not txt:
+                    am["content"] = " "
                 oai_msgs.append(am)
             elif role == "tool":
                 oai_msgs.append({
@@ -156,18 +204,14 @@ class OpenAICompatProvider(BaseProvider):
                     "tool_call_id": m["tool_call_id"],
                     "content": m.get("content") or "{}",
                 })
-                # Extra images returned by tools (e.g. zoom_crop / grab_av_recent) travel in a tiny follow-up user turn
+                # Defer tool-attached images until ALL contiguous `role: tool` responses finish,
+                # so a synthetic `role: user` turn NEVER splits an assistant's tool_calls block!
                 extra_imgs = [im for im in (m.get("images") or []) if im.get("b64")]
                 if extra_imgs and self.supports_vision:
-                    iparts: list[dict[str, Any]] = [{"type": "text", "text": "[工具附带放大/回放图]"}]
-                    for im in extra_imgs:
-                        if im.get("label"):
-                            iparts.append({"type": "text", "text": im["label"]})
-                        iparts.append({
-                            "type": "image_url",
-                            "image_url": {"url": f"data:image/jpeg;base64,{im['b64']}"},
-                        })
-                    oai_msgs.append({"role": "user", "content": iparts})
+                    pending_tool_imgs.extend(extra_imgs)
+
+        if pending_tool_imgs:
+            _flush_pending_tool_imgs()
 
         oai_tools = [
             {
@@ -206,20 +250,32 @@ class OpenAICompatProvider(BaseProvider):
         choice = (data.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
         content = msg.get("content") or ""
+        reasoning_content = msg.get("reasoning_content")
         tcs_out: list[ToolCall] = []
         for raw_tc in msg.get("tool_calls") or []:
             fn = raw_tc.get("function") or {}
-            raw_args = fn.get("arguments") or "{}"
-            try:
-                parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-            except Exception:
+            raw_args = fn.get("arguments")
+            if isinstance(raw_args, str):
+                try:
+                    parsed_args = json.loads(raw_args) if raw_args.strip() else {}
+                    if not isinstance(parsed_args, dict):
+                        parsed_args = {"value": parsed_args}
+                    norm_raw = raw_args if raw_args.strip() else "{}"
+                except Exception:
+                    parsed_args = {}
+                    norm_raw = "{}"
+            elif isinstance(raw_args, dict):
+                parsed_args = dict(raw_args)
+                norm_raw = json.dumps(parsed_args, ensure_ascii=False)
+            else:
                 parsed_args = {}
+                norm_raw = "{}"
             tcs_out.append(
                 ToolCall(
                     id=str(raw_tc.get("id") or f"call_{uuid.uuid4().hex[:8]}"),
                     name=str(fn.get("name") or ""),
                     arguments=parsed_args,
-                    raw_arguments=raw_args if isinstance(raw_args, str) else json.dumps(parsed_args, ensure_ascii=False),
+                    raw_arguments=norm_raw,
                 )
             )
 
@@ -238,6 +294,7 @@ class OpenAICompatProvider(BaseProvider):
             usage={"prompt": prompt_tok, "cached": cached_tok, "output": out_tok},
             latency_ms=latency_ms,
             model=self.model,
+            reasoning_content=str(reasoning_content) if reasoning_content is not None else None,
         )
 
 
@@ -274,8 +331,34 @@ class GeminiProvider(BaseProvider):
             )
 
         contents: list[dict[str, Any]] = []
+        pending_tool_imgs: list[dict[str, str]] = []
+
+        def _append_gemini_user(parts: list[dict[str, Any]]) -> None:
+            if not parts:
+                return
+            if contents and contents[-1]["role"] == "user":
+                contents[-1]["parts"].extend(parts)
+            else:
+                contents.append({"role": "user", "parts": parts})
+
+        def _flush_gemini_tool_imgs() -> None:
+            nonlocal pending_tool_imgs
+            if pending_tool_imgs and self.supports_vision:
+                iparts: list[dict[str, Any]] = []
+                for im in pending_tool_imgs:
+                    if not im.get("b64"):
+                        continue
+                    if im.get("label"):
+                        iparts.append({"text": f"[image: {im['label']}]"})
+                    iparts.append({"inline_data": {"mime_type": "image/jpeg", "data": im["b64"]}})
+                _append_gemini_user(iparts)
+            pending_tool_imgs = []
+
         for m in messages:
             role = m["role"]
+            if role != "tool" and pending_tool_imgs:
+                _flush_gemini_tool_imgs()
+
             if role == "user":
                 parts: list[dict[str, Any]] = []
                 if m.get("text"):
@@ -287,8 +370,7 @@ class GeminiProvider(BaseProvider):
                         if im.get("label"):
                             parts.append({"text": f"[image: {im['label']}]"})
                         parts.append({"inline_data": {"mime_type": "image/jpeg", "data": im["b64"]}})
-                if parts:
-                    contents.append({"role": "user", "parts": parts})
+                _append_gemini_user(parts)
             elif role == "assistant":
                 if m.get("_gemini_parts"):
                     contents.append({"role": "model", "parts": m["_gemini_parts"]})
@@ -310,16 +392,14 @@ class GeminiProvider(BaseProvider):
                 tparts: list[dict[str, Any]] = [
                     {"functionResponse": {"name": m.get("name") or "tool", "response": resp_obj}}
                 ]
+                _append_gemini_user(tparts)
                 if self.supports_vision:
                     for im in m.get("images") or []:
-                        if im.get("label"):
-                            tparts.append({"text": f"[image: {im['label']}]"})
-                        tparts.append({"inline_data": {"mime_type": "image/jpeg", "data": im["b64"]}})
-                # Merge consecutive user/tool responses into a single Gemini user turn
-                if contents and contents[-1]["role"] == "user":
-                    contents[-1]["parts"].extend(tparts)
-                else:
-                    contents.append({"role": "user", "parts": tparts})
+                        if im.get("b64"):
+                            pending_tool_imgs.append(im)
+
+        if pending_tool_imgs:
+            _flush_gemini_tool_imgs()
 
         gen_cfg: dict[str, Any] = {
             "temperature": self.temperature,

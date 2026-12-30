@@ -230,12 +230,16 @@ class SkyboardAgent:
         storyboard_b64: str = "",
     ) -> dict[str, Any]:
         ephemeral = event_type == "proactive_probe"
+        saved_step_count = self.step_count
+        saved_goal = self.goal
+        saved_msg_len = len(self.messages)
         if not ephemeral:
             self.step_count += 1
             if user_text and not self.goal:
                 self.goal = user_text
             self._strip_older_images()
             self._maybe_compact_history()
+            saved_msg_len = len(self.messages)
 
         # Compose lightweight dynamic observation for THIS turn only (system prompt remains immutable!)
         step_label = self.step_count if not ephemeral else f"{self.step_count}+probe"
@@ -314,183 +318,208 @@ class SkyboardAgent:
         rounds_used = 0
         last_tool_summary = ""
 
-        for round_idx in range(max_rounds + 1):
-            rounds_used = round_idx + 1
-            turn = self.provider.generate(SYSTEM_PROMPT, working_msgs, tools)
-            total_latency_ms += turn.latency_ms
-            last_usage = turn.usage
-            self.total_prompt_tokens += turn.usage.get("prompt", 0)
-            self.total_cached_tokens += turn.usage.get("cached", 0)
-            if not ephemeral and turn.usage.get("prompt"):
-                self.last_prompt_tokens = int(turn.usage["prompt"])
-
-            # Ephemeral probe returning NOOP with zero tools -> discard silently, zero memory pollution!
-            if ephemeral and round_idx == 0 and not turn.tool_calls:
-                cleaned = (turn.text or "").strip().upper()
-                if not cleaned or cleaned.startswith("NOOP"):
-                    return {
-                        "ok": True,
-                        "noop": True,
-                        "episode_id": self.episode_id,
-                        "step": self.step_count,
-                        "provider": self.provider_name,
-                        "model": self.provider.model,
-                        "latency_ms": total_latency_ms,
-                        "usage": last_usage,
-                    }
-                # Decided to speak! Commit the probe turn into real session history now.
-                self.step_count += 1
-                self._strip_older_images()
-                self._maybe_compact_history()
-                self.messages.append(user_msg)
-                working_msgs = self.messages
-                ephemeral = False
-                if turn.usage.get("prompt"):
-                    self.last_prompt_tokens = int(turn.usage["prompt"])
-            elif ephemeral and round_idx == 0 and turn.tool_calls:
-                self.step_count += 1
-                self._strip_older_images()
-                self._maybe_compact_history()
-                self.messages.append(user_msg)
-                working_msgs = self.messages
-                ephemeral = False
-                if turn.usage.get("prompt"):
+        try:
+            for round_idx in range(max_rounds + 1):
+                rounds_used = round_idx + 1
+                turn = self.provider.generate(SYSTEM_PROMPT, working_msgs, tools)
+                total_latency_ms += turn.latency_ms
+                last_usage = turn.usage
+                self.total_prompt_tokens += turn.usage.get("prompt", 0)
+                self.total_cached_tokens += turn.usage.get("cached", 0)
+                if not ephemeral and turn.usage.get("prompt"):
                     self.last_prompt_tokens = int(turn.usage["prompt"])
 
-            asst_msg: dict[str, Any] = {
-                "role": "assistant",
-                "text": turn.text,
-                "tool_calls": [
-                    {"id": tc.id, "name": tc.name, "arguments": tc.arguments, "raw_arguments": tc.raw_arguments}
-                    for tc in turn.tool_calls
-                ],
-            }
-            if turn.raw_gemini_parts is not None:
-                asst_msg["_gemini_parts"] = turn.raw_gemini_parts
-            working_msgs.append(asst_msg)
+                # Ephemeral probe returning NOOP with zero tools -> discard silently, zero memory pollution!
+                if ephemeral and round_idx == 0 and not turn.tool_calls:
+                    cleaned = (turn.text or "").strip().upper()
+                    if not cleaned or cleaned.startswith("NOOP"):
+                        return {
+                            "ok": True,
+                            "noop": True,
+                            "episode_id": self.episode_id,
+                            "step": self.step_count,
+                            "provider": self.provider_name,
+                            "model": self.provider.model,
+                            "latency_ms": total_latency_ms,
+                            "usage": last_usage,
+                        }
+                    # Decided to speak! Commit the probe turn into real session history now.
+                    self.step_count += 1
+                    self._strip_older_images()
+                    self._maybe_compact_history()
+                    saved_msg_len = len(self.messages)
+                    self.messages.append(user_msg)
+                    working_msgs = self.messages
+                    ephemeral = False
+                    if turn.usage.get("prompt"):
+                        self.last_prompt_tokens = int(turn.usage["prompt"])
+                elif ephemeral and round_idx == 0 and turn.tool_calls:
+                    self.step_count += 1
+                    self._strip_older_images()
+                    self._maybe_compact_history()
+                    saved_msg_len = len(self.messages)
+                    self.messages.append(user_msg)
+                    working_msgs = self.messages
+                    ephemeral = False
+                    if turn.usage.get("prompt"):
+                        self.last_prompt_tokens = int(turn.usage["prompt"])
 
-            if not turn.tool_calls:
-                final_text = turn.text
-                break
-
-            # Execute tool calls
-            did_desktop = False
-            only_overlay = all(tc.name == "draw_overlay" for tc in turn.tool_calls)
-            if on_status and not only_overlay:
-                names = ", ".join(tc.name for tc in turn.tool_calls if tc.name != "draw_overlay")
-                if names:
-                    on_status(f"🔧 {self.provider_name} 执行工具: {names}...")
-
-            batch_aborted = False
-            for tc in turn.tool_calls:
-                tools_used.append(tc.name)
-                spec = self.host.tools.get(tc.name)
-                if spec is None:
-                    res_obj = {"ok": False, "error": f"Unknown tool: {tc.name}"}
-                    ex_imgs = []
-                elif batch_aborted and spec.modifies_desktop:
-                    res_obj = {"ok": False, "aborted": "prior_action_aborted", "error": "Skipped after prior desktop action aborted; inspect refreshed screen first."}
-                    ex_imgs = []
-                else:
-                    try:
-                        if spec.modifies_desktop and hasattr(tool_ctx, "mark_self_action"):
-                            tool_ctx.mark_self_action()
-                        out = spec.handler(tc.arguments, tool_ctx)
-                        ex_imgs = out.pop("_extra_images", []) if isinstance(out, dict) else []
-                        script_did_desktop = bool(out.pop("_did_desktop", False)) if isinstance(out, dict) else False
-                        res_obj = out
-                        if spec.modifies_desktop or script_did_desktop:
-                            did_desktop = True
-                        if isinstance(out, dict) and out.get("aborted"):
-                            batch_aborted = True
-                            did_desktop = True
-                    except Exception as e:
-                        res_obj = {"ok": False, "error": str(e)}
-                        ex_imgs = []
-
-                res_json = json.dumps(res_obj, ensure_ascii=False)[:4000]
-                if tc.name != "draw_overlay":
-                    last_tool_summary = f"{tc.name}: {res_json[:120]}"
-                working_msgs.append({
-                    "role": "tool",
-                    "tool_call_id": tc.id,
-                    "name": tc.name,
-                    "content": res_json,
-                    "images": ex_imgs,
-                })
-
-            # If the model ONLY called draw_overlay (its final UI presentation), stop immediately — NO extra roundtrip!
-            if only_overlay and overlay_box[0] is not None:
-                overlay_presented = overlay_box[0]
-                break
-
-            if did_desktop and refresh_screen_cb is not None:
-                time.sleep(0.50)
-                new_b64, new_win, new_rect, new_uia = refresh_screen_cb()
-                self._strip_older_images()
-                post_msg: dict[str, Any] = {
-                    "role": "user",
-                    "text": f"[操作后新画面] 前台窗口={new_win} rect={new_rect} UIA={len(new_uia)}项"
-                    + ("" if new_b64 else " (桌面当前无法截屏)"),
+                asst_msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "text": turn.text,
+                    "tool_calls": [
+                        {"id": tc.id, "name": tc.name, "arguments": tc.arguments, "raw_arguments": tc.raw_arguments}
+                        for tc in turn.tool_calls
+                    ],
                 }
-                if new_b64:
-                    post_msg["images"] = [{"label": "post_action_screen", "b64": new_b64}]
-                working_msgs.append(post_msg)
+                if turn.raw_gemini_parts is not None:
+                    asst_msg["_gemini_parts"] = turn.raw_gemini_parts
+                if turn.reasoning_content is not None:
+                    asst_msg["_reasoning_content"] = turn.reasoning_content
+                working_msgs.append(asst_msg)
 
-            if on_status:
-                on_status(f"⏳ {self.provider_name} 整合结果 ({round_idx + 1})...")
+                if not turn.tool_calls:
+                    final_text = turn.text
+                    break
 
-        # Guaranteed wrap-up turn if tool loop exhausted max_rounds without calling draw_overlay or speaking!
-        # Keeps the exact same `tools` list so prefix KV-cache remains 100% warm (~1s).
-        if overlay_presented is None and overlay_box[0] is None and not (final_text or "").strip():
-            if on_status:
-                on_status(f"⏳ {self.provider_name} 汇总回复...")
-            working_msgs.append({
-                "role": "user",
-                "text": "[系统提示] 工具轮次已达上限。请立刻调用 draw_overlay（或直接用简短中文文本）向用户汇报你目前的发现与结论，不要再调用其他调查工具。",
-            })
-            wrap_turn = self.provider.generate(SYSTEM_PROMPT, working_msgs, tools)
-            rounds_used += 1
-            total_latency_ms += wrap_turn.latency_ms
-            last_usage = wrap_turn.usage
-            self.total_prompt_tokens += wrap_turn.usage.get("prompt", 0)
-            self.total_cached_tokens += wrap_turn.usage.get("cached", 0)
-            if not ephemeral and wrap_turn.usage.get("prompt"):
-                self.last_prompt_tokens = int(wrap_turn.usage["prompt"])
-            asst_wrap: dict[str, Any] = {
-                "role": "assistant",
-                "text": wrap_turn.text,
-                "tool_calls": [
-                    {"id": tc.id, "name": tc.name, "arguments": tc.arguments, "raw_arguments": tc.raw_arguments}
-                    for tc in wrap_turn.tool_calls
-                ],
-            }
-            if wrap_turn.raw_gemini_parts is not None:
-                asst_wrap["_gemini_parts"] = wrap_turn.raw_gemini_parts
-            working_msgs.append(asst_wrap)
-            if wrap_turn.tool_calls:
-                for tc in wrap_turn.tool_calls:
+                # Execute tool calls
+                did_desktop = False
+                only_overlay = all(tc.name == "draw_overlay" for tc in turn.tool_calls)
+                if on_status and not only_overlay:
+                    names = ", ".join(tc.name for tc in turn.tool_calls if tc.name != "draw_overlay")
+                    if names:
+                        on_status(f"🔧 {self.provider_name} 执行工具: {names}...")
+
+                batch_aborted = False
+                for tc in turn.tool_calls:
                     tools_used.append(tc.name)
-                    if tc.name == "draw_overlay":
-                        spec = self.host.tools.get("draw_overlay")
-                        if spec is not None:
-                            try:
-                                out = spec.handler(tc.arguments, tool_ctx)
-                                res_obj = out
-                            except Exception as e:
-                                res_obj = {"ok": False, "error": str(e)}
-                        else:
-                            res_obj = {"ok": False, "error": "draw_overlay unavailable"}
+                    spec = self.host.tools.get(tc.name)
+                    if spec is None:
+                        res_obj = {"ok": False, "error": f"Unknown tool: {tc.name}"}
+                        ex_imgs = []
+                    elif batch_aborted and spec.modifies_desktop:
+                        res_obj = {"ok": False, "aborted": "prior_action_aborted", "error": "Skipped after prior desktop action aborted; inspect refreshed screen first."}
+                        ex_imgs = []
                     else:
-                        res_obj = {"ok": False, "error": "max_tool_rounds reached; reply to user directly"}
+                        try:
+                            if spec.modifies_desktop and hasattr(tool_ctx, "mark_self_action"):
+                                tool_ctx.mark_self_action()
+                            out = spec.handler(tc.arguments, tool_ctx)
+                            ex_imgs = out.pop("_extra_images", []) if isinstance(out, dict) else []
+                            script_did_desktop = bool(out.pop("_did_desktop", False)) if isinstance(out, dict) else False
+                            res_obj = out
+                            if spec.modifies_desktop or script_did_desktop:
+                                did_desktop = True
+                            if isinstance(out, dict) and out.get("aborted"):
+                                batch_aborted = True
+                                did_desktop = True
+                        except Exception as e:
+                            res_obj = {"ok": False, "error": str(e)}
+                            ex_imgs = []
+
+                    res_json = json.dumps(res_obj, ensure_ascii=False)[:4000]
+                    if tc.name != "draw_overlay":
+                        last_tool_summary = f"{tc.name}: {res_json[:120]}"
                     working_msgs.append({
                         "role": "tool",
                         "tool_call_id": tc.id,
                         "name": tc.name,
-                        "content": json.dumps(res_obj, ensure_ascii=False)[:1000],
+                        "content": res_json,
+                        "images": ex_imgs,
                     })
-            if wrap_turn.text:
-                final_text = wrap_turn.text
+
+                # If the model ONLY called draw_overlay (its final UI presentation), stop immediately — NO extra roundtrip!
+                if only_overlay and overlay_box[0] is not None:
+                    overlay_presented = overlay_box[0]
+                    break
+
+                if did_desktop and refresh_screen_cb is not None:
+                    time.sleep(0.50)
+                    new_b64, new_win, new_rect, new_uia = refresh_screen_cb()
+                    self._strip_older_images()
+                    post_msg: dict[str, Any] = {
+                        "role": "user",
+                        "text": f"[操作后新画面] 前台窗口={new_win} rect={new_rect} UIA={len(new_uia)}项"
+                        + ("" if new_b64 else " (桌面当前无法截屏)"),
+                    }
+                    if new_b64:
+                        post_msg["images"] = [{"label": "post_action_screen", "b64": new_b64}]
+                    working_msgs.append(post_msg)
+
+                if on_status:
+                    on_status(f"⏳ {self.provider_name} 整合结果 ({round_idx + 1})...")
+
+            # Guaranteed wrap-up turn if tool loop exhausted max_rounds without calling draw_overlay or speaking!
+            # Keeps the exact same `tools` list so prefix KV-cache remains 100% warm (~1s).
+            if overlay_presented is None and overlay_box[0] is None and not (final_text or "").strip():
+                if on_status:
+                    on_status(f"⏳ {self.provider_name} 汇总回复...")
+                working_msgs.append({
+                    "role": "user",
+                    "text": "[系统提示] 工具轮次已达上限。请立刻调用 draw_overlay（或直接用简短中文文本）向用户汇报你目前的发现与结论，不要再调用其他调查工具。",
+                })
+                wrap_turn = self.provider.generate(SYSTEM_PROMPT, working_msgs, tools)
+                rounds_used += 1
+                total_latency_ms += wrap_turn.latency_ms
+                last_usage = wrap_turn.usage
+                self.total_prompt_tokens += wrap_turn.usage.get("prompt", 0)
+                self.total_cached_tokens += wrap_turn.usage.get("cached", 0)
+                if not ephemeral and wrap_turn.usage.get("prompt"):
+                    self.last_prompt_tokens = int(wrap_turn.usage["prompt"])
+                asst_wrap: dict[str, Any] = {
+                    "role": "assistant",
+                    "text": wrap_turn.text,
+                    "tool_calls": [
+                        {"id": tc.id, "name": tc.name, "arguments": tc.arguments, "raw_arguments": tc.raw_arguments}
+                        for tc in wrap_turn.tool_calls
+                    ],
+                }
+                if wrap_turn.raw_gemini_parts is not None:
+                    asst_wrap["_gemini_parts"] = wrap_turn.raw_gemini_parts
+                if wrap_turn.reasoning_content is not None:
+                    asst_wrap["_reasoning_content"] = wrap_turn.reasoning_content
+                working_msgs.append(asst_wrap)
+                if wrap_turn.tool_calls:
+                    for tc in wrap_turn.tool_calls:
+                        tools_used.append(tc.name)
+                        if tc.name == "draw_overlay":
+                            spec = self.host.tools.get("draw_overlay")
+                            if spec is not None:
+                                try:
+                                    out = spec.handler(tc.arguments, tool_ctx)
+                                    res_obj = out
+                                except Exception as e:
+                                    res_obj = {"ok": False, "error": str(e)}
+                            else:
+                                res_obj = {"ok": False, "error": "draw_overlay unavailable"}
+                        else:
+                            res_obj = {"ok": False, "error": "max_tool_rounds reached; reply to user directly"}
+                        working_msgs.append({
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "name": tc.name,
+                            "content": json.dumps(res_obj, ensure_ascii=False)[:1000],
+                        })
+                if wrap_turn.text:
+                    final_text = wrap_turn.text
+        except Exception as e:
+            # Roll back partial messages appended during this failed turn so history stays protocol-valid!
+            if not ephemeral:
+                del self.messages[saved_msg_len:]
+                self.step_count = saved_step_count
+                self.goal = saved_goal
+            self._log_error(
+                event_type,
+                user_text,
+                active_window,
+                len(uia_controls),
+                total_latency_ms,
+                last_usage,
+                str(e),
+                rounds=rounds_used,
+                tools_used=tools_used,
+            )
+            raise
 
         if overlay_presented is None:
             if overlay_box[0] is not None:
@@ -566,6 +595,43 @@ class SkyboardAgent:
             "top_toast": ov.top_toast,
             "detail_line": ov.detail_line,
             "ann_count": len(ov.annotations),
+        }
+        try:
+            with self._event_log.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
+    def _log_error(
+        self,
+        event_type: str,
+        user_text: str,
+        active_window: str,
+        uia_count: int,
+        latency_ms: int,
+        usage: dict[str, int],
+        error: str,
+        *,
+        rounds: int = 1,
+        tools_used: list[str] | None = None,
+    ) -> None:
+        rec = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "episode_id": self.episode_id,
+            "step": self.step_count + 1,
+            "provider": self.provider_name,
+            "model": self.provider.model,
+            "event_type": event_type,
+            "user_text": user_text,
+            "active_window": active_window,
+            "uia_count": uia_count,
+            "latency_ms": latency_ms,
+            "rounds": rounds,
+            "tools_used": tools_used or [],
+            "usage": usage,
+            "ok": False,
+            "status": "error",
+            "error": error[:600],
         }
         try:
             with self._event_log.open("a", encoding="utf-8") as f:
