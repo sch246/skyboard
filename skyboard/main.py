@@ -85,7 +85,7 @@ def _parse_cli_value(raw: str) -> Any:
 
 class _Signals(QObject):
     step_done = pyqtSignal(int, dict)
-    step_error = pyqtSignal(int, str)
+    step_error = pyqtSignal(int, str, str)
     busy_changed = pyqtSignal(int, str)
     auto_advance_fired = pyqtSignal()
     gate_fired = pyqtSignal(object)
@@ -1422,7 +1422,7 @@ class SkyboardController:
                 self.sig.step_done.emit(gen, res)
             except Exception as e:
                 if not silent_busy:
-                    self.sig.step_error.emit(gen, str(e))
+                    self.sig.step_error.emit(gen, str(e), user_text)
                 else:
                     print(f"[ProbeError] {e}", flush=True)
             finally:
@@ -1478,11 +1478,48 @@ class SkyboardController:
         else:
             self.overlay.set_present(ov.annotations, banner, sub, transient=False)
 
-    def on_step_error(self, gen: int, err: str) -> None:
+    def _format_error_banner(self, err: str) -> tuple[str, str]:
+        raw = (err or "").strip()
+        head = raw
+        detail = ""
+        # Extract readable message from "<provider> HTTP <code>: {json}" API errors
+        brace_idx = raw.find("{")
+        if brace_idx > 0:
+            prefix = raw[:brace_idx].strip().rstrip(":")
+            json_part = raw[brace_idx:]
+            try:
+                obj = json.loads(json_part)
+                eobj = obj.get("error") if isinstance(obj, dict) else None
+                if isinstance(eobj, dict):
+                    msg = str(eobj.get("message") or "").strip()
+                    status = str(eobj.get("status") or eobj.get("code") or "").strip()
+                    head = f"⚠ 调用出错 · {prefix}" + (f" ({status})" if status and status not in prefix else "")
+                    detail = msg or raw[brace_idx:].strip()
+                elif isinstance(obj, dict) and obj.get("message"):
+                    head = f"⚠ 调用出错 · {prefix}"
+                    detail = str(obj.get("message")).strip()
+            except Exception:
+                pass
+        if not detail:
+            lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+            first = lines[0] if lines else "未知错误"
+            head = f"⚠ 调用出错 · {first[:110]}"
+            rest = "\n".join(lines[1:]) if len(lines) > 1 else (first[110:] if len(first) > 110 else "")
+            detail = rest.strip()
+        hint = f"按 {self.overlay.summon_label} 重试 / ↓ 查历史复制 / {self.overlay.panic_label} 清屏"
+        full_detail = f"{detail[:460]}\n{hint}" if detail else hint
+        return head[:160], full_detail
+
+    def on_step_error(self, gen: int, err: str, user_text: str = "") -> None:
         if gen != self.req_gen:
             return
         print(f"[Error] {err}", flush=True)
-        self.overlay.show_transient_toast(f"调用出错: {err[:64]}", f"可 {self.overlay.summon_label} 重试或 /provider 切换模型")
+        title, detail = self._format_error_banner(err)
+        self._last_banner_title = title
+        self._last_banner_detail = detail
+        self._record_reply_history(user_text=user_text, reply=title, detail=detail)
+        # Keep error banner visible (non-transient) so user can read it or summon to inspect/copy!
+        self.overlay.set_present(self.overlay.annotations, title, detail, transient=False)
 
     # --- Peer-Link Server Handlers (Slow-Brain DSH -> Fast-Brain Skyboard) ---
 

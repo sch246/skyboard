@@ -373,13 +373,24 @@ class GeminiProvider(BaseProvider):
                 _append_gemini_user(parts)
             elif role == "assistant":
                 if m.get("_gemini_parts"):
-                    contents.append({"role": "model", "parts": m["_gemini_parts"]})
+                    patched_parts: list[dict[str, Any]] = []
+                    for pt in m["_gemini_parts"]:
+                        if isinstance(pt, dict) and "functionCall" in pt and not pt.get("thoughtSignature"):
+                            pt_copy = dict(pt)
+                            pt_copy["thoughtSignature"] = "skip_thought_signature_validator"
+                            patched_parts.append(pt_copy)
+                        else:
+                            patched_parts.append(pt)
+                    contents.append({"role": "model", "parts": patched_parts})
                 else:
                     parts = []
                     if m.get("text"):
                         parts.append({"text": m["text"]})
                     for tc in m.get("tool_calls") or []:
-                        parts.append({"functionCall": {"name": tc["name"], "args": tc.get("arguments") or {}}})
+                        parts.append({
+                            "functionCall": {"name": tc["name"], "args": tc.get("arguments") or {}},
+                            "thoughtSignature": "skip_thought_signature_validator",
+                        })
                     if parts:
                         contents.append({"role": "model", "parts": parts})
             elif role == "tool":
@@ -443,6 +454,8 @@ class GeminiProvider(BaseProvider):
         texts: list[str] = []
         tcs_out: list[ToolCall] = []
         for p in raw_parts:
+            if p.get("thought"):
+                continue
             if "text" in p and p["text"]:
                 texts.append(p["text"])
             elif "functionCall" in p:
