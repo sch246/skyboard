@@ -16,13 +16,27 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+import html as _html
 import math
+import re
 import time
 
 from typing import Any, Callable
 
 from PyQt6.QtCore import QAbstractNativeEventFilter, QEvent, QPointF, QRect, QRectF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPen, QPolygonF, QTextCursor
+from PyQt6.QtGui import (
+    QBrush,
+    QColor,
+    QCursor,
+    QFont,
+    QFontMetrics,
+    QPainter,
+    QPen,
+    QPolygonF,
+    QTextCursor,
+    QTextDocument,
+    QTextOption,
+)
 from PyQt6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -65,14 +79,39 @@ if hasattr(ctypes, "windll"):
     user32.keybd_event.restype = None
     kernel32.GetCurrentThreadId.argtypes = []
     kernel32.GetCurrentThreadId.restype = wt.DWORD
+
+    _LRESULT = ctypes.c_ssize_t
+    _WPARAM = ctypes.c_size_t
+    _LPARAM = ctypes.c_ssize_t
+    _HOOKPROC = ctypes.WINFUNCTYPE(_LRESULT, ctypes.c_int, _WPARAM, _LPARAM)
+
+    class _MSLLHOOKSTRUCT(ctypes.Structure):
+        _fields_ = [
+            ("pt", wt.POINT),
+            ("mouseData", wt.DWORD),
+            ("flags", wt.DWORD),
+            ("time", wt.DWORD),
+            ("dwExtraInfo", ctypes.c_size_t),
+        ]
+
+    user32.SetWindowsHookExW.argtypes = [ctypes.c_int, _HOOKPROC, wt.HINSTANCE, wt.DWORD]
+    user32.SetWindowsHookExW.restype = wt.HHOOK
+    user32.CallNextHookEx.argtypes = [wt.HHOOK, ctypes.c_int, _WPARAM, _LPARAM]
+    user32.CallNextHookEx.restype = _LRESULT
+    user32.UnhookWindowsHookEx.argtypes = [wt.HHOOK]
+    user32.UnhookWindowsHookEx.restype = wt.BOOL
 else:
     user32 = None
     kernel32 = None
+    _HOOKPROC = None
+    _MSLLHOOKSTRUCT = None
 
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
 LWA_COLORKEY = 0x00000001
 LWA_ALPHA = 0x00000002
 WM_HOTKEY = 0x0312
+WH_MOUSE_LL = 14
+WM_MOUSEWHEEL = 0x020A
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
 MOD_NOREPEAT = 0x4000
@@ -240,6 +279,40 @@ def force_foreground(widget: QWidget) -> bool:
     return ok
 
 
+def _markdown_to_banner_html(text: str) -> str:
+    """Render common Markdown (headings, **bold**, `code`, bullets) into clean dark-HUD HTML without losing text."""
+    lines_out: list[str] = []
+    for raw_line in (text or "").splitlines():
+        s = raw_line.rstrip()
+        if not s.strip():
+            lines_out.append('<div style="height:4px;"></div>')
+            continue
+        m_hdr = re.match(r"^\s*#{1,4}\s+(.*)$", s)
+        is_hdr = m_hdr is not None
+        body = m_hdr.group(1) if m_hdr is not None else s
+
+        # Protect inline `code` spans before escaping/bolding
+        code_slots: list[str] = []
+
+        def _stash_code(m: re.Match[str]) -> str:
+            idx = len(code_slots)
+            code_slots.append(
+                f'<span style="background:#1E293B;color:#38BDF8;font-family:Consolas,monospace;">&nbsp;{_html.escape(m.group(1))}&nbsp;</span>'
+            )
+            return f"\x00CODE{idx}\x00"
+
+        escaped = _html.escape(re.sub(r"`([^`\n]+)`", _stash_code, body))
+        escaped = re.sub(r"\*\*([^*\n]+)\*\*", r'<b style="color:#F8FAFC;">\1</b>', escaped)
+        for idx, html_code in enumerate(code_slots):
+            escaped = escaped.replace(f"\x00CODE{idx}\x00", html_code)
+
+        if is_hdr:
+            lines_out.append(f'<div style="color:#7DD3FC;font-weight:700;margin-top:4px;margin-bottom:1px;">{escaped}</div>')
+        else:
+            lines_out.append(f'<div style="margin-top:1px;margin-bottom:1px;">{escaped}</div>')
+    return '<div style="color:#CBD5E1;line-height:140%;">' + "".join(lines_out) + "</div>"
+
+
 class SketchCatcher(QWidget):
     """Non-focus-stealing subtle veil catching mouse strokes during Summon-Sketch mode."""
 
@@ -247,6 +320,7 @@ class SketchCatcher(QWidget):
     stroke_moved = pyqtSignal(float, float)
     stroke_ended = pyqtSignal()
     undo_requested = pyqtSignal()
+    wheel_scrolled = pyqtSignal(int, float, float)  # delta, global_x, global_y
 
     def __init__(self):
         super().__init__()
@@ -309,6 +383,15 @@ class SketchCatcher(QWidget):
             self._drawing = False
             self.stroke_ended.emit()
 
+    def wheelEvent(self, ev):
+        dy = int(ev.angleDelta().y())
+        if dy != 0:
+            gp = ev.globalPosition()
+            self.wheel_scrolled.emit(dy, float(gp.x()), float(gp.y()))
+            ev.accept()
+            return
+        super().wheelEvent(ev)
+
 
 class ColorKeyOverlay(QWidget):
     """Always-click-through cloaked canvas for AI annotations, user cyan strokes, and auto-fade top banner."""
@@ -361,6 +444,16 @@ class ColorKeyOverlay(QWidget):
         self.detail_line: str = ""
         self.busy_text: str = ""
         self.pulse_phase: float = 0.0
+
+        # Scrollable HUD banner state (hover wheel scrolls long replies without blocking clicks!)
+        self._banner_scroll_y: int = 0
+        self._banner_max_scroll: int = 0
+        self._banner_box_rect: QRectF | None = None
+        self._banner_doc_cache_key: tuple[str, int] = ("", 0)
+        self._banner_doc_cache: QTextDocument | None = None
+        self._mouse_hook: Any = None
+        self._mouse_hook_proc: Any = None
+        self._wheel_ignore_rects_fn: Callable[[], list[QRect]] | None = None
 
         # Smooth fade-out state for transient toasts
         self._fade_deadline: float = 0.0
@@ -420,7 +513,76 @@ class ColorKeyOverlay(QWidget):
             win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, ex)
             user32.SetLayeredWindowAttributes(hwnd, CK_COLORREF, 255, LWA_COLORKEY | LWA_ALPHA)
             cloak_window(self, "ColorKeyOverlay(post-layered)")
+            self._install_wheel_hook()
         self.update()
+
+    def set_wheel_ignore_rects_provider(self, fn: Callable[[], list[QRect]]) -> None:
+        self._wheel_ignore_rects_fn = fn
+
+    def _install_wheel_hook(self) -> None:
+        if user32 is None or _HOOKPROC is None or _MSLLHOOKSTRUCT is None or self._mouse_hook:
+            return
+        try:
+            def _proc(nCode: int, wParam: int, lParam: int) -> int:
+                if nCode >= 0 and wParam == WM_MOUSEWHEEL and self._banner_max_scroll > 0 and self._banner_box_rect is not None:
+                    try:
+                        gpos = QCursor.pos()
+                        ignored = False
+                        if self._wheel_ignore_rects_fn is not None:
+                            for r in self._wheel_ignore_rects_fn():
+                                if r.contains(gpos):
+                                    ignored = True
+                                    break
+                        if not ignored:
+                            local = self.mapFromGlobal(gpos)
+                            if self._banner_box_rect.contains(QPointF(local.x(), local.y())):
+                                ms = ctypes.cast(lParam, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
+                                delta = int(ctypes.c_short((ms.mouseData >> 16) & 0xFFFF).value)
+                                if delta != 0:
+                                    self.scroll_banner(delta)
+                                    return 1
+                    except Exception:
+                        pass
+                return int(user32.CallNextHookEx(self._mouse_hook, nCode, wParam, lParam))
+
+            self._mouse_hook_proc = _HOOKPROC(_proc)
+            self._mouse_hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._mouse_hook_proc, None, 0)
+        except Exception:
+            self._mouse_hook = None
+
+    def uninstall_wheel_hook(self) -> None:
+        if user32 is not None and self._mouse_hook:
+            try:
+                user32.UnhookWindowsHookEx(self._mouse_hook)
+            except Exception:
+                pass
+            self._mouse_hook = None
+            self._mouse_hook_proc = None
+
+    def closeEvent(self, ev):
+        self.uninstall_wheel_hook()
+        super().closeEvent(ev)
+
+    def scroll_banner(self, angle_delta_y: int) -> bool:
+        """Scroll long HUD reply text smoothly by mouse wheel or PageUp/PageDown."""
+        if self._banner_max_scroll <= 0 or angle_delta_y == 0:
+            return False
+        step = max(24, int(round(abs(angle_delta_y) / 120.0 * 48)))
+        new_y = self._banner_scroll_y - step if angle_delta_y > 0 else self._banner_scroll_y + step
+        new_y = max(0, min(self._banner_max_scroll, new_y))
+        if new_y != self._banner_scroll_y:
+            self._banner_scroll_y = new_y
+            self.update()
+            return True
+        return True
+
+    def handle_external_wheel(self, angle_delta_y: int, global_x: float, global_y: float) -> bool:
+        if self._banner_max_scroll <= 0 or self._banner_box_rect is None:
+            return False
+        local = self.mapFromGlobal(QPointF(global_x, global_y).toPoint())
+        if self._banner_box_rect.contains(QPointF(local.x(), local.y())):
+            return self.scroll_banner(angle_delta_y)
+        return False
 
     def _set_layer_alpha(self, alpha: int) -> None:
         a = max(0, min(255, int(alpha)))
@@ -491,6 +653,7 @@ class ColorKeyOverlay(QWidget):
             self.user_strokes = []
         self.top_toast = top_toast or ""
         self.detail_line = detail_line or ""
+        self._banner_scroll_y = 0
         self._set_layer_alpha(255)
         if transient and not self.annotations and not self.script_layers:
             hold = fade_sec if fade_sec is not None else self.default_fade_sec
@@ -538,83 +701,132 @@ class ColorKeyOverlay(QWidget):
         self.busy_text = ""
         self.top_toast = top_toast
         self.detail_line = detail_line
+        self._banner_scroll_y = 0
         self._set_layer_alpha(255)
         self._fade_deadline = time.monotonic() + self.default_fade_sec
         self.update()
 
-    def _compute_banner_layout(
-        self,
-    ) -> tuple[QRectF, QRectF, QRectF | None, QFont, QFont, int, int, int] | None:
-        """Compute dynamic word-wrapped top-center HUD banner geometry shared by paintEvent & banner_bottom_y."""
+    def _get_sub_doc(self, sub_line: str, text_w: int, font: QFont) -> QTextDocument:
+        key = (sub_line, int(text_w))
+        if self._banner_doc_cache is not None and self._banner_doc_cache_key == key:
+            return self._banner_doc_cache
+        doc = QTextDocument()
+        doc.setDocumentMargin(0)
+        doc.setDefaultFont(font)
+        opt = QTextOption()
+        opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        doc.setDefaultTextOption(opt)
+        doc.setHtml(_markdown_to_banner_html(sub_line))
+        doc.setTextWidth(float(max(120, text_w)))
+        self._banner_doc_cache_key = key
+        self._banner_doc_cache = doc
+        return doc
+
+    def _compute_banner_layout(self) -> dict[str, Any] | None:
+        """Compute dynamic word-wrapped & scrollable top-center HUD banner geometry."""
         main_line = (self.busy_text or self.top_toast or "").strip()
         if not main_line:
+            self._banner_box_rect = None
+            self._banner_max_scroll = 0
             return None
         sub_line = "" if self.busy_text else (self.detail_line or "").strip()
 
         f1 = QFont("Microsoft YaHei UI", 10, QFont.Weight.Bold)
         f2 = QFont("Microsoft YaHei UI", 9)
         fm1 = QFontMetrics(f1)
-        fm2 = QFontMetrics(f2)
 
-        pad_x = 16
-        pad_y = 8
-        gap = 5
+        pad_x = 18
+        pad_y = 9
+        gap = 6
+        track_reserve = 10  # thin right-edge scroll indicator lane
         max_banner_w = max(360, min(self.width() - 80, 860))
-        max_text_w = max(240, max_banner_w - pad_x * 2)
-        max_banner_h = max(180, int(self.height() * 0.36))
+        max_text_w = max(240, max_banner_w - pad_x * 2 - track_reserve)
+        max_banner_h = max(200, int(self.height() * 0.40))
 
-        def _measure(fm: QFontMetrics, text: str) -> tuple[QRect, int]:
-            base_flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap)
-            br = fm.boundingRect(QRect(0, 0, max_text_w, 2000), base_flags, text)
-            flags = base_flags
-            if br.width() > max_text_w:
-                flags = int(Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap | Qt.TextFlag.TextWrapAnywhere)
-                br = fm.boundingRect(QRect(0, 0, max_text_w, 2000), flags, text)
-            elif br.height() > fm.lineSpacing() * 2 + 4:
-                flags = int(Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap)
-                br = fm.boundingRect(QRect(0, 0, max_text_w, 2000), flags, text)
-            return br, flags
-
-        r1, flags1 = _measure(fm1, main_line)
+        base_flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap)
+        r1 = fm1.boundingRect(QRect(0, 0, max_text_w, 2000), base_flags, main_line)
+        flags1 = base_flags
+        if r1.width() > max_text_w:
+            flags1 = int(Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap | Qt.TextFlag.TextWrapAnywhere)
+            r1 = fm1.boundingRect(QRect(0, 0, max_text_w, 2000), flags1, main_line)
+        elif r1.height() > fm1.lineSpacing() * 2 + 4:
+            flags1 = int(Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap)
+            r1 = fm1.boundingRect(QRect(0, 0, max_text_w, 2000), flags1, main_line)
         h1 = max(fm1.lineSpacing(), r1.height() + 2)
 
-        r2 = QRect()
-        flags2 = 0
-        h2 = 0
+        sub_doc: QTextDocument | None = None
+        full_sub_h = 0
+        sub_ideal_w = 0
         if sub_line:
-            r2, flags2 = _measure(fm2, sub_line)
-            h2 = max(fm2.lineSpacing(), r2.height() + 2)
+            sub_doc = self._get_sub_doc(sub_line, max_text_w, f2)
+            full_sub_h = int(math.ceil(sub_doc.size().height())) + 2
+            sub_ideal_w = int(math.ceil(min(float(max_text_w), sub_doc.idealWidth())))
 
-        content_w = max(r1.width(), r2.width() if sub_line else 0)
-        tw = min(max_banner_w, max(160, content_w + pad_x * 2 + 12))
+        content_w = max(r1.width(), sub_ideal_w)
+        tw = min(max_banner_w, max(180, content_w + pad_x * 2 + track_reserve + 6))
+        actual_text_w = max(120, int(tw - pad_x * 2 - track_reserve))
+        if sub_line and sub_doc is not None and actual_text_w != max_text_w:
+            sub_doc = self._get_sub_doc(sub_line, actual_text_w, f2)
+            full_sub_h = int(math.ceil(sub_doc.size().height())) + 2
 
-        total_h = pad_y * 2 + h1 + ((gap + h2) if sub_line else 0)
+        total_h = pad_y * 2 + h1 + ((gap + full_sub_h) if sub_line else 0)
+        scrollable = False
+        footer_h = 0
+        vis_sub_h = full_sub_h
+        max_scroll = 0
         if total_h > max_banner_h:
-            avail = max(48, max_banner_h - pad_y * 2 - (gap if sub_line else 0))
             if sub_line:
-                h1 = min(h1, int(avail * 0.60))
-                h2 = max(fm2.lineSpacing(), avail - h1)
+                scrollable = True
+                footer_h = 18
+                avail = max(60, max_banner_h - pad_y * 2 - gap - footer_h)
+                h1 = min(h1, int(avail * 0.45))
+                vis_sub_h = max(36, avail - h1)
+                max_scroll = max(0, full_sub_h - vis_sub_h)
+                total_h = max_banner_h
             else:
-                h1 = avail
-            total_h = max_banner_h
+                h1 = max(36, max_banner_h - pad_y * 2)
+                total_h = max_banner_h
+
+        self._banner_max_scroll = max_scroll
+        if self._banner_scroll_y > max_scroll:
+            self._banner_scroll_y = max_scroll
 
         th = max(34, total_h)
         rx = (self.width() - tw) / 2.0
         ry = 10.0
         box_rect = QRectF(rx, ry, tw, th)
+        self._banner_box_rect = box_rect
         if sub_line:
-            main_rect = QRectF(rx + pad_x, ry + pad_y, tw - pad_x * 2, h1)
-            sub_rect: QRectF | None = QRectF(rx + pad_x, ry + pad_y + h1 + gap, tw - pad_x * 2, h2)
+            main_rect = QRectF(rx + pad_x, ry + pad_y, actual_text_w, h1)
+            sub_rect: QRectF | None = QRectF(rx + pad_x, ry + pad_y + h1 + gap, actual_text_w, vis_sub_h)
         else:
             main_rect = QRectF(rx + pad_x, ry + (th - h1) / 2.0, tw - pad_x * 2, h1)
             sub_rect = None
+        footer_rect = (
+            QRectF(rx + pad_x, ry + th - footer_h - 3, tw - pad_x * 2, footer_h)
+            if (scrollable and max_scroll > 0)
+            else None
+        )
         bottom_y = int(math.ceil(ry + th)) + 6
-        return (box_rect, main_rect, sub_rect, f1, f2, flags1, flags2, bottom_y)
+        return {
+            "box_rect": box_rect,
+            "main_rect": main_rect,
+            "sub_rect": sub_rect,
+            "footer_rect": footer_rect,
+            "f1": f1,
+            "f2": f2,
+            "flags1": flags1,
+            "sub_doc": sub_doc,
+            "full_sub_h": full_sub_h,
+            "vis_sub_h": vis_sub_h,
+            "max_scroll": max_scroll,
+            "bottom_y": bottom_y,
+        }
 
     def banner_bottom_y(self) -> int:
         """Return bottom pixel Y of the top-center HUD banner so CommandPalette docks right underneath."""
         layout = self._compute_banner_layout()
-        return layout[7] if layout is not None else 14
+        return int(layout["bottom_y"]) if layout is not None else 14
 
     def set_banner_text(self, top_toast: str, detail_line: str = "") -> None:
         """Update only the top-center banner text (used for seamless summon restore & reply-history live preview)."""
@@ -623,6 +835,7 @@ class ColorKeyOverlay(QWidget):
         self.busy_text = ""
         self.top_toast = top_toast or ""
         self.detail_line = detail_line or ""
+        self._banner_scroll_y = 0
         self.update()
 
     def to_pt(self, nx: float, ny: float) -> QPointF:
@@ -832,24 +1045,65 @@ class ColorKeyOverlay(QWidget):
                 top_safe,
             )
 
-        # 3. Top-center Win10-safe auto-wrapping HUD banner — stays UNMOVED even while CommandPalette is open
-        # so Double-RCtrl looks like an input bar sliding seamlessly right beneath Skyboard's reply!
+        # 3. Top-center Win10-safe auto-wrapping & wheel-scrollable HUD banner
         layout = self._compute_banner_layout()
         if layout is not None:
-            box_rect, main_rect, sub_rect, f1, f2, flags1, flags2, _ = layout
+            box_rect: QRectF = layout["box_rect"]
+            main_rect: QRectF = layout["main_rect"]
+            sub_rect: QRectF | None = layout["sub_rect"]
+            footer_rect: QRectF | None = layout["footer_rect"]
+            f1: QFont = layout["f1"]
+            flags1: int = layout["flags1"]
+            sub_doc: QTextDocument | None = layout["sub_doc"]
+            full_sub_h: int = int(layout["full_sub_h"])
+            vis_sub_h: int = int(layout["vis_sub_h"])
+            max_scroll: int = int(layout["max_scroll"])
+
             main_line = (self.busy_text or self.top_toast or "").strip()
-            sub_line = "" if self.busy_text else (self.detail_line or "").strip()
             bd = QColor("#38BDF8") if self.busy_text else QColor("#22C55E")
             p.setPen(QPen(bd, 2))
             p.setBrush(QBrush(QColor(15, 23, 42)))
             p.drawRect(box_rect)
+
+            # Inside opaque dark card it is safe to enable crisp text rendering
+            p.save()
+            p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
             p.setFont(f1)
             p.setPen(QColor(248, 250, 252))
             p.drawText(main_rect, flags1, main_line)
-            if sub_rect is not None and sub_line:
-                p.setFont(f2)
-                p.setPen(QColor(148, 163, 184))
-                p.drawText(sub_rect, flags2, sub_line)
+
+            if sub_rect is not None and sub_doc is not None:
+                p.save()
+                p.setClipRect(sub_rect)
+                p.translate(sub_rect.left(), sub_rect.top() - float(self._banner_scroll_y))
+                sub_doc.drawContents(p, QRectF(0.0, float(self._banner_scroll_y), sub_rect.width(), sub_rect.height() + 4.0))
+                p.restore()
+
+                # Sleek thin scroll progress indicator on the right edge when content overflows
+                if max_scroll > 0 and full_sub_h > 0:
+                    track_x = box_rect.right() - 8.0
+                    track_y = sub_rect.top() + 2.0
+                    track_h = max(16.0, sub_rect.height() - 4.0)
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QBrush(QColor(30, 41, 59)))
+                    p.drawRect(QRectF(track_x, track_y, 3.0, track_h))
+                    thumb_h = max(20.0, track_h * (vis_sub_h / float(full_sub_h)))
+                    ratio = self._banner_scroll_y / float(max(1, max_scroll))
+                    thumb_y = track_y + (track_h - thumb_h) * ratio
+                    p.setBrush(QBrush(QColor("#38BDF8")))
+                    p.drawRect(QRectF(track_x, thumb_y, 3.0, thumb_h))
+
+            if footer_rect is not None and max_scroll > 0:
+                pct = int(round((self._banner_scroll_y + vis_sub_h) * 100.0 / max(1, full_sub_h)))
+                hint = (
+                    "↑ 已到底部 · 鼠标悬停滚轮或 PgUp 上翻"
+                    if self._banner_scroll_y >= max_scroll
+                    else f"↕ 鼠标移至卡片上滚轮或 PgDn 查看更多 ({min(99, pct)}%)"
+                )
+                p.setFont(QFont("Microsoft YaHei UI", 8))
+                p.setPen(QColor("#38BDF8"))
+                p.drawText(footer_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, hint)
+            p.restore()
         p.end()
 
     def _draw_tag(self, p: QPainter, x: float, y: float, text: str, bg: QColor):
@@ -890,6 +1144,7 @@ class CommandPalette(QWidget):
     clear_strokes_clicked = pyqtSignal()
     reply_previewed = pyqtSignal(str, str)   # (title, detail) while browsing ↓ reply history; ("","") restores latest
     reply_copied = pyqtSignal(str)           # full reply text copied on Enter in reply history
+    banner_scroll_requested = pyqtSignal(int)  # PageUp/PageDown scrolls long top HUD reply
 
     MIN_INPUT_HEIGHT = 36
     MAX_INPUT_HEIGHT = 152
@@ -932,7 +1187,7 @@ class CommandPalette(QWidget):
         self.input.setFont(QFont("Microsoft YaHei UI", 11))
         self.input.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         self.input.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.input.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.input.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.input.setTabChangesFocus(False)
         self.input.document().setDocumentMargin(2)
         self.input.setFixedHeight(self.MIN_INPUT_HEIGHT)
@@ -1018,7 +1273,7 @@ class CommandPalette(QWidget):
         except Exception:
             pass
         line_h = max(18, self.input.fontMetrics().lineSpacing())
-        desired = visual_lines * line_h + 14
+        desired = visual_lines * line_h + 18
         return max(self.MIN_INPUT_HEIGHT, min(self.MAX_INPUT_HEIGHT, desired))
 
     def _cursor_on_first_visual_line(self) -> bool:
@@ -1264,6 +1519,12 @@ class CommandPalette(QWidget):
                 return True
             if key == Qt.Key.Key_F2:
                 self.toggle_sketch_mode()
+                return True
+            if key == Qt.Key.Key_PageUp:
+                self.banner_scroll_requested.emit(240)
+                return True
+            if key == Qt.Key.Key_PageDown:
+                self.banner_scroll_requested.emit(-240)
                 return True
 
             # Ctrl+R -> toggle searchable downward assistant-reply history panel

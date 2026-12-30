@@ -438,6 +438,10 @@ class SkyboardController:
         self.catcher.stroke_moved.connect(self.overlay.add_stroke_point)
         self.catcher.stroke_ended.connect(self.palette.ensure_focus)
         self.catcher.undo_requested.connect(self.on_undo_stroke)
+        self.catcher.wheel_scrolled.connect(self.overlay.handle_external_wheel)
+        self.overlay.set_wheel_ignore_rects_provider(
+            lambda: [self.palette.frameGeometry()] if self.palette.isVisible() else []
+        )
 
         self.palette.submitted.connect(self.on_command_submitted)
         self.palette.cancelled.connect(self.cancel_summon)
@@ -445,6 +449,7 @@ class SkyboardController:
         self.palette.clear_strokes_clicked.connect(self.overlay.clear_user_strokes)
         self.palette.reply_previewed.connect(self._on_reply_previewed)
         self.palette.reply_copied.connect(lambda txt: set_clipboard_text(txt))
+        self.palette.banner_scroll_requested.connect(self.overlay.scroll_banner)
 
         self.sig.auto_advance_fired.connect(self.on_auto_advance)
         self.sig.gate_fired.connect(self.on_gate_fired)
@@ -1780,6 +1785,7 @@ class SkyboardController:
 
     def shutdown(self) -> None:
         self._cfg_timer.stop()
+        self.overlay.uninstall_wheel_hook()
         self.peer_link.stop()
         self.config_ui.stop()
         self.av.stop()
