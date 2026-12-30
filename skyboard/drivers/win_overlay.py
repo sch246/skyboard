@@ -536,10 +536,10 @@ class ColorKeyOverlay(QWidget):
                         if not ignored:
                             local = self.mapFromGlobal(gpos)
                             if self._banner_box_rect.contains(QPointF(local.x(), local.y())):
-                                ms = ctypes.cast(lParam, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
+                                ms = _MSLLHOOKSTRUCT.from_address(int(lParam))
                                 delta = int(ctypes.c_short((ms.mouseData >> 16) & 0xFFFF).value)
                                 if delta != 0:
-                                    self.scroll_banner(delta)
+                                    QTimer.singleShot(0, lambda d=delta: self.scroll_banner(d))
                                     return 1
                     except Exception:
                         pass
@@ -547,7 +547,9 @@ class ColorKeyOverlay(QWidget):
 
             self._mouse_hook_proc = _HOOKPROC(_proc)
             self._mouse_hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._mouse_hook_proc, None, 0)
-        except Exception:
+            print(f"[WheelHook] installed={bool(self._mouse_hook)} handle={self._mouse_hook}", flush=True)
+        except Exception as e:
+            print(f"[WheelHook] failed: {e}", flush=True)
             self._mouse_hook = None
 
     def uninstall_wheel_hook(self) -> None:
@@ -597,7 +599,7 @@ class ColorKeyOverlay(QWidget):
         if active:
             self._fade_deadline = 0.0
             self._set_layer_alpha(255)
-            self.update()
+        self.update()
 
     def add_stroke_start(self, nx: float, ny: float) -> None:
         self._fade_deadline = 0.0
@@ -741,7 +743,8 @@ class ColorKeyOverlay(QWidget):
         track_reserve = 10  # thin right-edge scroll indicator lane
         max_banner_w = max(360, min(self.width() - 80, 860))
         max_text_w = max(240, max_banner_w - pad_x * 2 - track_reserve)
-        max_banner_h = max(200, int(self.height() * 0.40))
+        cap_ratio = 0.34 if self._summon_active else 0.40
+        max_banner_h = max(200, int(self.height() * cap_ratio))
 
         base_flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap)
         r1 = fm1.boundingRect(QRect(0, 0, max_text_w, 2000), base_flags, main_line)
@@ -763,7 +766,9 @@ class ColorKeyOverlay(QWidget):
             sub_ideal_w = int(math.ceil(min(float(max_text_w), sub_doc.idealWidth())))
 
         content_w = max(r1.width(), sub_ideal_w)
-        tw = min(max_banner_w, max(180, content_w + pad_x * 2 + track_reserve + 6))
+        est_total_h = pad_y * 2 + h1 + ((gap + full_sub_h) if sub_line else 0)
+        min_w = 420 if (sub_line and est_total_h > max_banner_h) else 180
+        tw = min(max_banner_w, max(min_w, content_w + pad_x * 2 + track_reserve + 6))
         actual_text_w = max(120, int(tw - pad_x * 2 - track_reserve))
         if sub_line and sub_doc is not None and actual_text_w != max_text_w:
             sub_doc = self._get_sub_doc(sub_line, actual_text_w, f2)
@@ -1231,6 +1236,10 @@ class CommandPalette(QWidget):
             "QListWidget::item { padding: 4px 10px; border-bottom: 1px solid #172542; }"
             "QListWidget::item:selected { background: #0E7490; color: #ECFEFF; }"
             "QListWidget::item:hover:!selected { background: #1E293B; }"
+            "QListWidget QScrollBar:vertical { background: #0F172A; width: 6px; margin: 2px 1px; border: none; }"
+            "QListWidget QScrollBar::handle:vertical { background: #38BDF8; min-height: 24px; border-radius: 3px; }"
+            "QListWidget QScrollBar::add-line:vertical, QListWidget QScrollBar::sub-line:vertical { height: 0px; }"
+            "QListWidget QScrollBar::add-page:vertical, QListWidget QScrollBar::sub-page:vertical { background: transparent; }"
         )
         self.comp_list.hide()
         self.comp_list.itemClicked.connect(self._on_completion_clicked)

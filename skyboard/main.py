@@ -478,7 +478,7 @@ class SkyboardController:
                         if s:
                             records.append({"ts": "", "text": s, "kind": "command" if s.startswith("/") else "prompt", "window": ""})
             elif self._history_path.exists():
-                for ln in self._history_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                for ln in self._history_path.read_text(encoding="utf-8-sig", errors="ignore").splitlines():
                     ln = ln.strip()
                     if not ln:
                         continue
@@ -609,7 +609,7 @@ class SkyboardController:
         records: list[dict[str, Any]] = []
         try:
             if self._reply_history_path.exists():
-                for ln in self._reply_history_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                for ln in self._reply_history_path.read_text(encoding="utf-8-sig", errors="ignore").splitlines():
                     ln = ln.strip()
                     if not ln:
                         continue
@@ -647,9 +647,9 @@ class SkyboardController:
             return
         rec: dict[str, Any] = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "user": (user_text or "").strip()[:320],
-            "reply": rep[:400],
-            "detail": (detail or "").strip()[:600],
+            "user": (user_text or "").strip()[:2000],
+            "reply": rep[:600],
+            "detail": (detail or "").strip()[:12000],
             "provider": self.agent.provider_name,
             "episode_id": self.agent.episode_id,
         }
@@ -1520,8 +1520,8 @@ class SkyboardController:
             rest = "\n".join(lines[1:]) if len(lines) > 1 else (first[110:] if len(first) > 110 else "")
             detail = rest.strip()
         hint = f"按 {self.overlay.summon_label} 重试 / ↓ 查历史复制 / {self.overlay.panic_label} 清屏"
-        full_detail = f"{detail[:460]}\n{hint}" if detail else hint
-        return head[:160], full_detail
+        full_detail = f"{detail[:2000]}\n{hint}" if detail else hint
+        return head[:200], full_detail
 
     def on_step_error(self, gen: int, err: str, user_text: str = "") -> None:
         if gen != self.req_gen:
