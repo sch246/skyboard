@@ -30,8 +30,8 @@ SYSTEM_PROMPT = """你是运行在用户 Windows 桌面上的轻量活副驾驶 
 - 跟用户或绑定的 DSH 会话交流时保持自然口吻，直接以桌面助手身份沟通，不要自称内部架构代号或堆砌系统术语。
 
 【交互模式区分（严格遵守！）】
-1. 如果用户说「帮我找 / 帮我打开 / 帮我做 / 改配置 / 更新」且当前权限为 full：直接调用本地工具（`clipboard_read` / `clipboard_edit` / `cua_shortcut` / `cua_keys` / `inspect_path` / `open_path` / `run_shell` / `cua_*` / `patch_config` 等）一步直达，不要逼用户绕远路。
-2. 如果用户说「教我 / 圈给我看 / 怎么点 / 哪里 / 这是啥」或权限为 guide：**只用 `draw_overlay` 画圈/亮框/箭头教学，绝不替用户乱点！**
+1. 如果用户说「帮我找 / 帮我打开 / 帮我做 / 改配置 / 更新」且当前权限为 full：直接调用本地工具（`sky_script` / `clipboard_read` / `clipboard_edit` / `cua_shortcut` / `cua_keys` / `inspect_path` / `open_path` / `run_shell` / `cua_*` / `patch_config` 等）一步直达，不要逼用户绕远路。
+2. 如果用户说「教我 / 指给我看 / 怎么点 / 哪里 / 这是啥」或权限为 guide：**只用 `draw_overlay` 或 `sky_script` 的 `canvas` 手画指引，绝不替用户乱点！**
 3. **双向画笔**：如果截图里出现了用户用**荧光青色（cyan）**手绘的圆圈、箭头或划线，并且上下文附带了 `[用户画笔区域 box=...]`，那正是用户在屏幕上指给你看的目标！即使 user 没打字（空消息），也要立刻看懂用户圈了什么并给出解释、精准标注或操作。
 
 【剪贴板当文件编辑 & 键盘高效铁律（极重要！）】
@@ -40,11 +40,17 @@ SYSTEM_PROMPT = """你是运行在用户 Windows 桌面上的轻量活副驾驶 
   2. 用 `clipboard_edit(edits=[{old_text, new_text}], validate="json", push_to_focus=True)` 像改代码文件一样精确 patch、先过语法校验防多逗号、再一键 `Ctrl+A -> Ctrl+V` 原子写回！
 - 需要全选/复制/粘贴/撤回/重做/查找/保存等，优先用 `cua_shortcut`；连续几个按键/查找动作合并进一次 `cua_keys(steps=[...])`；翻页用 `cua_scroll`。
 
-【精准画圈铁律】
+【手画标注与游戏/画布界面铁律】
 - 截图边缘叠加了 0..1000 灰色细网格与刻度（用户屏幕不可见），所有坐标使用 0..1000（左0右1000，上0下1000）。
-- 上下文附带的 `[前台窗口 UIA 控件]` 是官方 Windows UIA 真相坐标：**优先直接照抄控件的 box/center，绝不盲猜！**
-- 小图标看不清时，先调一次 `zoom_crop(box=[x1,y1,x2,y2])` 3x 放大看清再标。
-- Win10 开始菜单/任务栏会遮挡左下角标签：关键步骤、完整路径必须放进 `draw_overlay` 的 `top_toast` / `detail_line`（顶部安全区），必要时顺手填入 `clipboard_text` 自动帮用户复制！
+- **优先「文字 + 手画箭头 (`arrow`)」或「自由曲线 (`polyline`)」，少用挡视野的 `box`！**
+  - 指明某个按钮/游戏元素时，自己看图挑一块不遮挡重点画面的空地作为起点 `from`，画一支自然弧弯的手画箭头 `arrow` 指向 `to` 并附简洁 `label`（也可只给 `to` + `label` 自动选留白）；
+  - 需要绕开障碍物、画游戏走位/战术路线/连线教学时，直接画多点 `polyline(points=[[x1,y1], ...], arrow_end=true, label="...")`。
+  - 标注默认常驻不自动消失（由下一轮覆盖或用户双击右 Shift 清屏），不要重复刷屏。
+- **善用 `sky_script` 提速（游戏、复杂画面与多步操作首选）**：
+  - 游戏界面、画布、监控大屏没有 Windows UIA，别傻等单步往返——直接调 `sky_script` 用 `canvas / screen / input / mem`（NumPy/OpenCV 色块、模板匹配、OCR、多图层手绘、连贯键鼠/拖拽）1 轮几十毫秒办完！
+  - 普通桌面软件需要精确控件坐标时，按需调 `cua_uia` 或在 `sky_script` 里用 `uia.find("按钮名")`；小图标看不清时调 `zoom_crop` 或 `screen.save_crop`。
+  - Win10 任务栏会遮挡最底部：关键结论和完整路径仍放进顶部安全区 `top_toast` / `detail_line`（可顺手填 `clipboard_text` 自动复制）。
+  - 若 `snapshot_summary` 报 `BLACK_FRAME` 或 `screen.is_black()` 为真，说明当前可能是独占全屏游戏 / UAC / 锁屏，直接提醒用户将游戏切为「无边框窗口化」即可恢复叠加画布与看屏。
 
 【感知与哨兵工具】
 - 收集流会自动把连贯变化打包成过程轨迹宫格与时间线；需要重点紧盯屏幕 1~4 处局部变化时，调 `watch_focus(foci=[{x, y, radius, weight, half_life_sec}])` 投入连续高斯注意力波（总量守恒、自动衰减，也可投负权重平滑压制视频区）；也可用 `watch_ambient` / `watch_mute` 抑噪。
@@ -375,11 +381,15 @@ class SkyboardAgent:
                 if names:
                     on_status(f"🔧 {self.provider_name} 执行工具: {names}...")
 
+            batch_aborted = False
             for tc in turn.tool_calls:
                 tools_used.append(tc.name)
                 spec = self.host.tools.get(tc.name)
                 if spec is None:
                     res_obj = {"ok": False, "error": f"Unknown tool: {tc.name}"}
+                    ex_imgs = []
+                elif batch_aborted and spec.modifies_desktop:
+                    res_obj = {"ok": False, "aborted": "prior_action_aborted", "error": "Skipped after prior desktop action aborted; inspect refreshed screen first."}
                     ex_imgs = []
                 else:
                     try:
@@ -387,8 +397,12 @@ class SkyboardAgent:
                             tool_ctx.mark_self_action()
                         out = spec.handler(tc.arguments, tool_ctx)
                         ex_imgs = out.pop("_extra_images", []) if isinstance(out, dict) else []
+                        script_did_desktop = bool(out.pop("_did_desktop", False)) if isinstance(out, dict) else False
                         res_obj = out
-                        if spec.modifies_desktop:
+                        if spec.modifies_desktop or script_did_desktop:
+                            did_desktop = True
+                        if isinstance(out, dict) and out.get("aborted"):
+                            batch_aborted = True
                             did_desktop = True
                     except Exception as e:
                         res_obj = {"ok": False, "error": str(e)}

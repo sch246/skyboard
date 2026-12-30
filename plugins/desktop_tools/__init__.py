@@ -27,8 +27,8 @@ def register(host) -> None:
     host.register_tool(
         name="draw_overlay",
         description=(
-            "更新屏幕顶部安全区的文字提示卡片（可选自动复制文本到剪贴板），并在需要指路时绘制画圈/亮框/箭头/气泡指引。"
-            "注意：普通聊天、问答、解释、确认进度时不要画框，annotations 留空 [] 或省略即可；仅当明确要指明屏幕具体控件位置时才填 annotations。"
+            "更新屏幕顶部安全区的文字提示卡片（可选自动复制文本到剪贴板），并在需要指路/解说画面时绘制手画箭头、自由曲线路线或文字标记。"
+            "注意：普通聊天/问答/确认进度时 annotations 留空 []；需要指明位置时**优先用文字+手画箭头(arrow)或自由曲线(polyline)**，尽量少用挡视野的 box。"
         ),
         parameters={
             "type": "object",
@@ -44,18 +44,32 @@ def register(host) -> None:
                 "transient": {"type": "boolean", "description": "仅用于极短暂的系统状态确认；普通对话回答请保持 false"},
                 "annotations": {
                     "type": "array",
-                    "description": "可选屏幕标注。普通对话/问答/解释必须留空 []！只有需要指出具体按钮/区域位置时才填写。",
+                    "description": (
+                        "可选手画屏幕标注（默认常驻不自动消失，直到覆盖或清屏）。普通对话必须留空 []！"
+                        "首选 arrow（传 to=[x,y] + label='文字'，from 可省略也可自己指定空地起点）或 polyline（传多点 points=[[x1,y1],...] + arrow_end=true 画绕障曲线/游戏走位）。"
+                    ),
                     "items": {
                         "type": "object",
                         "properties": {
-                            "type": {"type": "string", "enum": ["circle", "box", "arrow", "callout"]},
-                            "center": {"type": "array", "items": {"type": "integer"}},
-                            "radius": {"type": "integer"},
-                            "box": {"type": "array", "items": {"type": "integer"}},
-                            "from": {"type": "array", "items": {"type": "integer"}},
-                            "to": {"type": "array", "items": {"type": "integer"}},
-                            "pos": {"type": "array", "items": {"type": "integer"}},
+                            "type": {"type": "string", "enum": ["arrow", "polyline", "text", "circle", "box", "callout"]},
+                            "to": {"type": "array", "items": {"type": "number"}, "description": "arrow 指向的目标 [x, y] (0..1000)"},
+                            "from": {"type": "array", "items": {"type": "number"}, "description": "arrow 可选起点 [x, y] (0..1000)，由你看图选空地放文字；省略则自动选近处留白"},
+                            "points": {
+                                "type": "array",
+                                "items": {"type": "array", "items": {"type": "number"}},
+                                "description": "polyline 自由手画路径点列 [[x1,y1], [x2,y2], ...] (0..1000)，适合曲线指路与游戏路线",
+                            },
+                            "arrow_end": {"type": "boolean", "description": "polyline 末端是否甩出手画箭尖（默认 true）"},
+                            "bend": {"type": "number", "description": "可选手画弧弯系数（如 0.14 或 -0.14），不填自动自然轻弯"},
+                            "width": {"type": "number", "description": "可选笔触宽度（默认 4.2）"},
+                            "tip_gap": {"type": "number", "description": "箭尖离目标点的像素呼吸缝（默认 9px，不糊按钮字样）"},
+                            "label_pos": {"type": "array", "items": {"type": "number"}, "description": "可选显式指定文字标签中心 [x, y]"},
+                            "center": {"type": "array", "items": {"type": "number"}},
+                            "radius": {"type": "number"},
+                            "box": {"type": "array", "items": {"type": "number"}},
+                            "pos": {"type": "array", "items": {"type": "number"}},
                             "label": {"type": "string"},
+                            "text": {"type": "string"},
                             "color": {"type": "string"},
                         },
                         "required": ["type"],
@@ -430,6 +444,32 @@ def register(host) -> None:
             },
         },
         handler=lambda args, ctx: ctx.find_text(str(args.get("query") or ""), args.get("region")),
+        plugin_id="desktop_tools",
+    )
+
+    host.register_tool(
+        name="sky_script",
+        description=(
+            "在 Skyboard 进程内直接执行短 Python 脚本（毫秒级直通，特别适合游戏界面、复杂手绘路线/多图层画板、颜色/模板视觉定位、多步连贯操作）。"
+            "已预注入句柄："
+            "canvas（.arrow/.polyline/.text/.circle/.box/.set_banner/.clear/.commit，坐标 0..1000）、"
+            "screen（.frame/.grab/.crop/.find_color/.match_template/.ocr/.diff/.save_crop/.is_black）、"
+            "input（.click/.move/.drag/.key/.shortcut/.keys/.scroll/.type_text/.sleep/.foreground）、"
+            "clipboard（.read/.edit/.write）、uia（.controls/.find，普通 App 可用、游戏里返回空）、"
+            "mem（同会话跨脚本持久字典）以及 np/cv2/math/time/json/re/Path。可赋值 result = {...} 返回摘要。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "code": {"type": "string", "description": "要执行的 Python 代码；画图后自动 commit，需要返回结构化数据可赋值给 result"},
+                "timeout_sec": {"type": "number", "description": "超时秒数（默认 12，最大 45）"},
+            },
+            "required": ["code"],
+        },
+        handler=lambda args, ctx: ctx.run_script(
+            str(args.get("code") or ""),
+            timeout_sec=float(args.get("timeout_sec") or 12.0),
+        ),
         plugin_id="desktop_tools",
     )
 

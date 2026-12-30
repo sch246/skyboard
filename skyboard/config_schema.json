@@ -2,6 +2,7 @@
   "version": 1,
   "groups": [
     { "id": "hotkey", "title": "快捷键", "description": "支持双击修饰键（右 Ctrl / 右 Shift / 右 Alt）与标准组合键，不与 uTools/DSH 冲突。" },
+    { "id": "overlay", "title": "手画画布与标注", "description": "手画箭头/自由曲线笔触动效与标注停留策略（默认常驻不自动消失）。" },
     { "id": "general", "title": "核心与上下文", "description": "默认模型、权限边界、64K KV-Cache 软上限与渐隐时长。" },
     { "id": "perception", "title": "收集流与反应流感知", "description": "Collector + 高斯波注意力场 + DeltaBuffer + Gate (DROP/HOLD/FIRE) 与可选 L1 影子语义探测。" },
     { "id": "telemetry", "title": "多时间尺度日志与在线学习", "description": "记录脱敏特征帧、隐式用户反馈与快/慢双权门控网络，用于跨周演进与离线训练。" },
@@ -62,6 +63,44 @@
       "min": 200,
       "max": 850,
       "step": 20
+    },
+    {
+      "key": "overlay.annotation_auto_fade_sec",
+      "group": "overlay",
+      "type": "number",
+      "label": "标注自动消失时长 (秒，0=关闭)",
+      "description": "默认 0（常驻不自动消失，直到下一轮新标注覆盖或双击右 Shift 清屏）；设为正数则在 N 秒后自动清除屏幕标注。",
+      "default": 0,
+      "min": 0,
+      "max": 600,
+      "step": 5
+    },
+    {
+      "key": "overlay.draw_animation_ms",
+      "group": "overlay",
+      "type": "int",
+      "label": "手画一笔画出动效 (ms，0=瞬显)",
+      "description": "手画箭头与自由曲线的落笔展开时长，默认 280ms；画完即静止零额外 CPU 消耗。",
+      "default": 280,
+      "min": 0,
+      "max": 1200,
+      "step": 40
+    },
+    {
+      "key": "overlay.default_arrow_color",
+      "group": "overlay",
+      "type": "string",
+      "label": "默认手画笔色 (Hex)",
+      "description": "未指定颜色时的默认手画箭头/曲线颜色（如 #FF453A 珊瑚红、#22C55E 翠绿、#FACC15 亮黄）。",
+      "default": "#FF453A"
+    },
+    {
+      "key": "general.auto_inject_uia",
+      "group": "general",
+      "type": "bool",
+      "label": "每轮自动注入全量 UIA 树",
+      "description": "默认关闭（游戏/画布界面无 UIA 且免污染上下文；需要精确桌面控件时 Agent 按需调 cua_uia 或 sky_script 的 uia.find）。",
+      "default": false
     },
     {
       "key": "general.default_provider",

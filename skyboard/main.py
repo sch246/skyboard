@@ -58,6 +58,7 @@ from skyboard.drivers.win_overlay import (
 )
 from skyboard.peer_link import PeerLinkServer
 from skyboard.plugins import PluginHost, load_enabled_plugins
+from skyboard.script_runtime import ScriptRuntime
 from skyboard.state import consume_reboot_envelope, consume_recovery_notice, write_reboot_envelope
 from skyboard.telemetry import TelemetryLogger
 
@@ -93,6 +94,9 @@ class _Signals(QObject):
     transient_toast = pyqtSignal(str, str)
     peer_present = pyqtSignal(list, str, str, bool)
     peer_command = pyqtSignal(str, dict, object)
+    script_layer_changed = pyqtSignal(str, list, bool)
+    script_layer_cleared = pyqtSignal(object)
+    script_banner = pyqtSignal(str, str)
 
 
 class _ToolRuntimeContext:
@@ -130,11 +134,25 @@ class _ToolRuntimeContext:
         items = self.ctrl.cua.get_foreground_uia_compact(self.cur_hwnd, app_query=app_query)
         return {"ok": True, "count": len(items), "controls": items[:35]}
 
-    def cua_click(self, x: int, y: int, double: bool, right: bool) -> dict[str, Any]:
+    def cua_uia_structured(self, app_query: str = "") -> list[dict[str, Any]]:
+        return self.ctrl.cua.get_foreground_uia_structured(self.cur_hwnd, app_query=app_query)
+
+    def emit_script_layer(self, layer: str, items: list[dict[str, Any]], *, replace: bool = True) -> None:
+        self.ctrl.sig.script_layer_changed.emit(str(layer or "default"), list(items), bool(replace))
+
+    def clear_script_layers(self, layer: str | None = None) -> None:
+        self.ctrl.sig.script_layer_cleared.emit(layer)
+
+    def emit_script_banner(self, title: str, detail: str = "") -> None:
+        self.ctrl.sig.script_banner.emit(str(title or ""), str(detail or ""))
+
+    def run_script(self, code: str, timeout_sec: float = 12.0) -> dict[str, Any]:
+        return self.ctrl.script_rt.execute(code, self, timeout_sec=timeout_sec)
+
+    def cua_click(self, x: int, y: int, double: bool, right: bool, *, smooth: bool = True, check_fg: bool = True) -> dict[str, Any]:
         if (self.cfg.get("general") or {}).get("authority") != "full":
             return {"ok": False, "error": "authority is 'guide'; use draw_overlay instead of clicking"}
-        send_system_click(x, y, double=double, right=right)
-        return {"ok": True, "clicked": [x, y]}
+        return send_system_click(x, y, double=double, right=right, smooth=smooth, check_fg=check_fg)
 
     def cua_type(self, text: str, enter: bool, restore_clipboard: bool = True) -> dict[str, Any]:
         if (self.cfg.get("general") or {}).get("authority") != "full":
@@ -340,13 +358,18 @@ class SkyboardController:
         self.telemetry = TelemetryLogger(root, self.cfg)
 
         # Drivers
+        ov_cfg = self.cfg.get("overlay") or {}
         self.cua = CuaBridge(gen.get("cua_helper_path"))
         self.av = AVRingWatcher(self.cfg, telemetry=self.telemetry)
+        self.script_rt = ScriptRuntime()
         self.overlay = ColorKeyOverlay(
             summon_key=str(hk.get("summon") or "double_rctrl"),
             panic_key=str(hk.get("panic") or "double_rshift"),
             double_tap_ms=int(hk.get("double_tap_window_ms") or hk.get("double_rctrl_window_ms") or 420),
             default_fade_ms=int(gen.get("toast_fade_ms") or 1800),
+            annotation_auto_fade_sec=float(ov_cfg.get("annotation_auto_fade_sec", 0) or 0),
+            draw_animation_ms=int(ov_cfg.get("draw_animation_ms", 280)),
+            default_arrow_color=str(ov_cfg.get("default_arrow_color") or "#FF453A"),
         )
         self.catcher = SketchCatcher()
         self.palette = CommandPalette()
@@ -429,6 +452,9 @@ class SkyboardController:
         self.sig.transient_toast.connect(lambda t, d: self.overlay.show_transient_toast(t, d))
         self.sig.peer_present.connect(self._on_peer_present)
         self.sig.peer_command.connect(self._on_peer_command_qt)
+        self.sig.script_layer_changed.connect(lambda layer, items, rep: self.overlay.set_script_layer(layer, items, replace=rep))
+        self.sig.script_layer_cleared.connect(lambda layer: self.overlay.clear_script_layers(layer))
+        self.sig.script_banner.connect(lambda title, detail: self.overlay.set_banner_text(title, detail))
 
     def _load_input_history(self) -> list[dict[str, Any]]:
         """Load append-only JSONL rich command/prompt history (auto-migrating legacy JSON if present)."""
@@ -933,11 +959,15 @@ class SkyboardController:
         if self.host.memory is not None and hasattr(self.host.memory, "apply_config"):
             self.host.memory.apply_config(new_cfg)
         self.peer_link.apply_config(new_cfg)
+        ov_cfg = new_cfg.get("overlay") or {}
         self.overlay.apply_hotkey_config(
             summon_key=str(hk.get("summon") or "double_rctrl"),
             panic_key=str(hk.get("panic") or "double_rshift"),
             double_tap_ms=int(hk.get("double_tap_window_ms") or 420),
             default_fade_ms=int(gen.get("toast_fade_ms") or 1800),
+            annotation_auto_fade_sec=float(ov_cfg.get("annotation_auto_fade_sec", 0) or 0),
+            draw_animation_ms=int(ov_cfg.get("draw_animation_ms", 280)),
+            default_arrow_color=str(ov_cfg.get("default_arrow_color") or "#FF453A"),
         )
         self.palette.set_hotkey_labels(self.overlay.summon_label)
 
@@ -1184,6 +1214,7 @@ class SkyboardController:
             self.req_gen += 1
             self.av.disarm_watch()
             self.av.cancel_wait_sentinel()
+            self.script_rt.reset_mem()
             self.agent.reset_episode()
             self._last_banner_title = ""
             self._last_banner_detail = ""
@@ -1347,13 +1378,14 @@ class SkyboardController:
         self.av.disarm_watch()
         self.av.set_reactor_busy(True)
         if not silent_busy:
-            self.overlay.set_busy(f"⏳ {self.agent.provider_name} 正在看屏与读 UIA...")
+            self.overlay.set_busy(f"⏳ {self.agent.provider_name} 正在看屏思考...")
 
         def worker():
             try:
                 self.tool_ctx.set_frame(bgr, hwnd)
                 win_rect = get_window_norm_rect(hwnd)
-                uia = self.cua.get_foreground_uia_compact(hwnd) if self.cua.ready else []
+                auto_uia = bool((self.cfg.get("general") or {}).get("auto_inject_uia", False))
+                uia = self.cua.get_foreground_uia_compact(hwnd) if (auto_uia and self.cua.ready) else []
                 img_b64, _ = encode_model_frame(bgr, active_rect=win_rect, user_strokes=user_strokes)
                 stroke_boxes = stroke_bounding_boxes(user_strokes)
 
@@ -1363,7 +1395,7 @@ class SkyboardController:
                     nt = win32gui.GetWindowText(nh) if nh else ""
                     self.tool_ctx.set_frame(nb, nh)
                     nr = get_window_norm_rect(nh)
-                    nu = self.cua.get_foreground_uia_compact(nh) if self.cua.ready else []
+                    nu = self.cua.get_foreground_uia_compact(nh) if (auto_uia and self.cua.ready) else []
                     nb64, _ = encode_model_frame(nb, active_rect=nr)
                     return nb64, nt, nr, nu
 
@@ -1627,7 +1659,8 @@ class SkyboardController:
                 hwnd = win32gui.GetForegroundWindow() if hasattr(ctypes, "windll") else 0
                 title = win32gui.GetWindowText(hwnd) if hwnd else ""
                 win_rect = get_window_norm_rect(hwnd) if hwnd else None
-                uia = self.cua.get_foreground_uia_compact(hwnd) if (hwnd and self.cua.ready) else []
+                auto_uia = bool((self.cfg.get("general") or {}).get("auto_inject_uia", False))
+                uia = self.cua.get_foreground_uia_compact(hwnd) if (auto_uia and hwnd and self.cua.ready) else []
                 img_b64 = ""
                 screen_note = ""
                 try:
@@ -1641,7 +1674,7 @@ class SkyboardController:
                     nh = win32gui.GetForegroundWindow() if hasattr(ctypes, "windll") else 0
                     nt = win32gui.GetWindowText(nh) if nh else ""
                     nr = get_window_norm_rect(nh) if nh else None
-                    nu = self.cua.get_foreground_uia_compact(nh) if (nh and self.cua.ready) else []
+                    nu = self.cua.get_foreground_uia_compact(nh) if (auto_uia and nh and self.cua.ready) else []
                     try:
                         nb = grab_screen_bgr()
                         self.tool_ctx.set_frame(nb, nh)

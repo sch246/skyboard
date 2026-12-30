@@ -4,12 +4,18 @@
 [general]
 default_provider = "deepseek"
 authority = "full"                  # "full" = autonomous local tools allowed; "guide" = highlight-only unless asked
+auto_inject_uia = false             # false = zero UIA noise in games/chat; Agent calls cua_uia / sky_script uia.find on demand
 context_soft_limit_tokens = 65536   # real prompt_tokens hysteresis watermark (90% -> 65% block compaction, keeps KV cache hot!)
 context_compact_target_ratio = 0.65
 reply_linger_sec = 0                # 0 = keep AI reply visible indefinitely until next turn or panic clear; >0 = fade after N sec
 toast_fade_ms = 1800                # auto-fade system transient toasts (e.g. cleared/reloaded) to 100% transparent
-max_tool_rounds = 4                 # max autonomous tool rounds per user trigger
+max_tool_rounds = 6                 # max autonomous tool rounds per user trigger
 cua_helper_path = ""                # optional path to official dsh-cua-windows.exe
+
+[overlay]
+annotation_auto_fade_sec = 0        # 0 = OFF (default): annotations stay until replaced or panic-cleared; >0 = auto-clear after N sec
+draw_animation_ms = 280             # 0 = instant; >0 = smooth hand-drawn stroke reveal duration (ms)
+default_arrow_color = "#FF453A"     # default hand-drawn marker ink color
 
 [hotkey]
 summon = "double_rctrl"             # double-tap Right Ctrl triggers Summon/Sketch mode & 2nd double-tap submits

@@ -7,6 +7,7 @@ import ctypes
 import ctypes.wintypes as wt
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -21,6 +22,10 @@ from skyboard.drivers.screen import get_screen_size
 if hasattr(ctypes, "windll"):
     _user32 = ctypes.windll.user32
     _kernel32 = ctypes.windll.kernel32
+    _user32.GetForegroundWindow.argtypes = []
+    _user32.GetForegroundWindow.restype = wt.HWND
+    _user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
+    _user32.GetCursorPos.restype = wt.BOOL
     _user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
     _user32.GetWindowThreadProcessId.restype = wt.DWORD
     _kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
@@ -85,14 +90,80 @@ SHORTCUT_MAP: dict[str, tuple[str, list[str]]] = {
 }
 
 
-def send_system_click(nx: int, ny: int, *, double: bool = False, right: bool = False) -> None:
-    if _user32 is None:
-        return
+def _norm_to_screen_px(nx: int, ny: int) -> tuple[int, int]:
     sw, sh = get_screen_size()
     px = max(0, min(sw - 1, int(nx * sw / 1000)))
     py = max(0, min(sh - 1, int(ny * sh / 1000)))
-    _user32.SetCursorPos(px, py)
-    time.sleep(0.03)
+    return px, py
+
+
+def send_smooth_move(nx: int, ny: int, *, duration_ms: int | None = None) -> None:
+    """
+    Minimum-jerk quintic pointer glide with subtle wrist bow (SkydivePointerMotion),
+    giving human-readable cursor movement capped around ~220ms.
+    """
+    if _user32 is None:
+        return
+    tx, ty = _norm_to_screen_px(nx, ny)
+    pt = wt.POINT()
+    if not _user32.GetCursorPos(ctypes.byref(pt)):
+        _user32.SetCursorPos(tx, ty)
+        return
+    sx, sy = int(pt.x), int(pt.y)
+    dx, dy = float(tx - sx), float(ty - sy)
+    dist = math.hypot(dx, dy)
+    if dist < 8.0:
+        _user32.SetCursorPos(tx, ty)
+        return
+    dur_ms = int(duration_ms) if duration_ms is not None else int(min(220.0, max(75.0, 85.0 + 4.8 * math.sqrt(dist))))
+    steps = max(6, min(28, dur_ms // 8))
+    bow = min(dist * 0.06, 20.0)
+    nx_p, ny_p = -dy / dist, dx / dist
+    side = 1.0 if dx >= 0 else -1.0
+    t0 = time.perf_counter()
+    dur_s = dur_ms / 1000.0
+    for i in range(1, steps + 1):
+        u = i / steps
+        # Quintic minimum-jerk: 10u^3 - 15u^4 + 6u^5
+        s = u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
+        arc = math.sin(math.pi * s) * bow * side
+        cx = int(round(sx + dx * s + nx_p * arc))
+        cy = int(round(sy + dy * s + ny_p * arc))
+        _user32.SetCursorPos(cx, cy)
+        target_t = t0 + dur_s * u
+        rem = target_t - time.perf_counter()
+        if rem > 0.001:
+            time.sleep(rem)
+    _user32.SetCursorPos(tx, ty)
+
+
+def send_system_click(
+    nx: int,
+    ny: int,
+    *,
+    double: bool = False,
+    right: bool = False,
+    smooth: bool = True,
+    check_fg: bool = True,
+) -> dict[str, Any]:
+    if _user32 is None:
+        return {"ok": False, "error": "Win32 unavailable"}
+    fg_before = int(_user32.GetForegroundWindow() or 0) if check_fg else 0
+    px, py = _norm_to_screen_px(nx, ny)
+    if smooth:
+        send_smooth_move(nx, ny)
+    else:
+        _user32.SetCursorPos(px, py)
+        time.sleep(0.025)
+    if check_fg and fg_before:
+        fg_after = int(_user32.GetForegroundWindow() or 0)
+        if fg_after and fg_after != fg_before:
+            return {
+                "ok": False,
+                "aborted": "foreground_changed",
+                "clicked": [nx, ny],
+                "error": "Foreground window changed mid-glide; click aborted so you can inspect the new window.",
+            }
     down, up = (0x0008, 0x0010) if right else (0x0002, 0x0004)
     for _ in range(2 if double else 1):
         _user32.mouse_event(down, 0, 0, 0, 0)
@@ -100,6 +171,32 @@ def send_system_click(nx: int, ny: int, *, double: bool = False, right: bool = F
         _user32.mouse_event(up, 0, 0, 0, 0)
         if double:
             time.sleep(0.05)
+    return {"ok": True, "clicked": [nx, ny]}
+
+
+def send_drag(
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    *,
+    duration_ms: int = 220,
+    button: str = "left",
+) -> dict[str, Any]:
+    if _user32 is None:
+        return {"ok": False, "error": "Win32 unavailable"}
+    down, up = (0x0008, 0x0010) if button == "right" else (0x0002, 0x0004)
+    sx, sy = _norm_to_screen_px(x1, y1)
+    _user32.SetCursorPos(sx, sy)
+    time.sleep(0.025)
+    _user32.mouse_event(down, 0, 0, 0, 0)
+    time.sleep(0.025)
+    try:
+        send_smooth_move(x2, y2, duration_ms=max(80, int(duration_ms)))
+        time.sleep(0.02)
+    finally:
+        _user32.mouse_event(up, 0, 0, 0, 0)
+    return {"ok": True, "dragged": [[x1, y1], [x2, y2]]}
 
 
 def send_mouse_scroll(notches: int, nx: int | None = None, ny: int | None = None) -> None:
@@ -344,7 +441,8 @@ class CuaBridge:
             pass
         return ""
 
-    def get_foreground_uia_compact(self, target_hwnd: int, app_query: str = "") -> list[str]:
+    def get_foreground_uia_structured(self, target_hwnd: int, app_query: str = "") -> list[dict[str, Any]]:
+        """Return structured UIA controls (`name`, `box`, `center`, `raw`) for `sky_script` and `cua_uia`."""
         if not self.ready:
             return []
         try:
@@ -393,7 +491,8 @@ class CuaBridge:
             })
             tree = st.get("tree") or ""
             pat = re.compile(r"bounds=\[(-?\d+),(-?\d+),(\d+),(\d+)\]")
-            out: list[str] = []
+            quote_pat = re.compile(r'"([^"]+)"')
+            out: list[dict[str, Any]] = []
             for raw_line in tree.splitlines():
                 m = pat.search(raw_line)
                 if not m:
@@ -411,13 +510,25 @@ class CuaBridge:
                 nx2 = max(0, min(1000, int((bx + bw) * 1000 / max(1, sw))))
                 ny2 = max(0, min(1000, int((by + bh) * 1000 / max(1, sh))))
                 clean = re.sub(r"\s+", " ", pat.sub("", raw_line).strip())[:80]
-                out.append(f"{clean} => box=[{nx1},{ny1},{nx2},{ny2}] center=[{(nx1+nx2)//2},{(ny1+ny2)//2}]")
+                qm = quote_pat.search(clean)
+                out.append({
+                    "name": qm.group(1) if qm else "",
+                    "raw": clean,
+                    "box": [nx1, ny1, nx2, ny2],
+                    "center": [(nx1 + nx2) // 2, (ny1 + ny2) // 2],
+                })
                 if len(out) >= 40:
                     break
             return out
         except Exception as e:
             print(f"[CUA] uia warn: {e}", flush=True)
             return []
+
+    def get_foreground_uia_compact(self, target_hwnd: int, app_query: str = "") -> list[str]:
+        return [
+            f"{it['raw']} => box={it['box']} center={it['center']}"
+            for it in self.get_foreground_uia_structured(target_hwnd, app_query=app_query)
+        ]
 
     def release_held_inputs(self) -> None:
         if not self.ready:

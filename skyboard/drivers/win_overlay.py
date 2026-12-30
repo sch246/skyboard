@@ -22,7 +22,7 @@ import time
 from typing import Any, Callable
 
 from PyQt6.QtCore import QAbstractNativeEventFilter, QEvent, QPointF, QRect, QRectF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPen, QTextCursor
+from PyQt6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPen, QPolygonF, QTextCursor
 from PyQt6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -34,6 +34,8 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from skyboard.drivers.ink_engine import build_annotation_geometry
 
 if hasattr(ctypes, "windll"):
     import win32con
@@ -325,11 +327,17 @@ class ColorKeyOverlay(QWidget):
         double_tap_ms: int | None = None,
         double_rctrl_ms: int = 420,
         default_fade_ms: int = 1800,
+        annotation_auto_fade_sec: float = 0.0,
+        draw_animation_ms: int = 280,
+        default_arrow_color: str = "#FF453A",
     ):
         super().__init__()
         tap_ms = double_tap_ms if double_tap_ms is not None else double_rctrl_ms
         self.double_tap_sec = max(0.20, tap_ms / 1000.0)
         self.default_fade_sec = max(0.5, default_fade_ms / 1000.0)
+        self.annotation_auto_fade_sec = max(0.0, float(annotation_auto_fade_sec))
+        self.draw_animation_sec = max(0.0, int(draw_animation_ms) / 1000.0)
+        self.default_arrow_color = str(default_arrow_color or "#FF453A")
         self._hwnd = 0
 
         self.setWindowFlags(
@@ -344,6 +352,10 @@ class ColorKeyOverlay(QWidget):
         self.setGeometry(QApplication.primaryScreen().geometry())
 
         self.annotations: list[dict] = []
+        self.script_layers: dict[str, list[dict]] = {}
+        self._ann_born_ts: float = 0.0
+        self._ann_expire_ts: float = 0.0
+        self._layer_born_ts: dict[str, float] = {}
         self.user_strokes: list[list[tuple[float, float]]] = []
         self.top_toast: str = ""
         self.detail_line: str = ""
@@ -377,10 +389,21 @@ class ColorKeyOverlay(QWidget):
         panic_key: str,
         double_tap_ms: int = 420,
         default_fade_ms: int | None = None,
+        annotation_auto_fade_sec: float | None = None,
+        draw_animation_ms: int | None = None,
+        default_arrow_color: str | None = None,
     ) -> None:
         self.double_tap_sec = max(0.20, int(double_tap_ms) / 1000.0)
         if default_fade_ms is not None:
             self.default_fade_sec = max(0.5, int(default_fade_ms) / 1000.0)
+        if annotation_auto_fade_sec is not None:
+            self.annotation_auto_fade_sec = max(0.0, float(annotation_auto_fade_sec))
+            if self.annotation_auto_fade_sec <= 0.0:
+                self._ann_expire_ts = 0.0
+        if draw_animation_ms is not None:
+            self.draw_animation_sec = max(0.0, int(draw_animation_ms) / 1000.0)
+        if default_arrow_color:
+            self.default_arrow_color = str(default_arrow_color)
         self._summon_det.configure(summon_key, self.double_tap_sec)
         self._panic_det.configure(panic_key, self.double_tap_sec)
         self.summon_label = hotkey_display_name(summon_key)
@@ -455,23 +478,62 @@ class ColorKeyOverlay(QWidget):
         fade_sec: float | None = None,
         keep_user_strokes: bool = False,
     ) -> None:
+        now = time.monotonic()
         self.busy_text = ""
         self.annotations = annotations or []
+        self._ann_born_ts = now if self.annotations else 0.0
+        self._ann_expire_ts = (
+            (now + self.annotation_auto_fade_sec)
+            if (self.annotations and self.annotation_auto_fade_sec > 0.0)
+            else 0.0
+        )
         if not keep_user_strokes:
             self.user_strokes = []
         self.top_toast = top_toast or ""
         self.detail_line = detail_line or ""
         self._set_layer_alpha(255)
-        if transient and not self.annotations:
+        if transient and not self.annotations and not self.script_layers:
             hold = fade_sec if fade_sec is not None else self.default_fade_sec
-            self._fade_deadline = time.monotonic() + hold
+            self._fade_deadline = now + hold
         else:
             self._fade_deadline = 0.0
+        self.update()
+
+    def set_script_layer(self, layer: str, items: list[dict], *, replace: bool = True) -> None:
+        """Upsert a named layer drawn by Agent `sky_script` (independent of top HUD banner)."""
+        now = time.monotonic()
+        key = str(layer or "default")
+        if replace or key not in self.script_layers:
+            self.script_layers[key] = list(items)
+        else:
+            self.script_layers[key].extend(items)
+        if not self.script_layers[key]:
+            self.script_layers.pop(key, None)
+            self._layer_born_ts.pop(key, None)
+        else:
+            self._layer_born_ts[key] = now
+            self._fade_deadline = 0.0
+            self._set_layer_alpha(255)
+            if self.annotation_auto_fade_sec > 0.0:
+                self._ann_expire_ts = now + self.annotation_auto_fade_sec
+        self.update()
+
+    def clear_script_layers(self, layer: str | None = None) -> None:
+        if layer is None:
+            self.script_layers.clear()
+            self._layer_born_ts.clear()
+        else:
+            self.script_layers.pop(str(layer), None)
+            self._layer_born_ts.pop(str(layer), None)
         self.update()
 
     def show_transient_toast(self, top_toast: str, detail_line: str = "", *, clear_annotations: bool = False) -> None:
         if clear_annotations:
             self.annotations = []
+            self.script_layers.clear()
+            self._layer_born_ts.clear()
+            self._ann_born_ts = 0.0
+            self._ann_expire_ts = 0.0
             self.user_strokes = []
         self.busy_text = ""
         self.top_toast = top_toast
@@ -573,6 +635,14 @@ class ColorKeyOverlay(QWidget):
         self.pulse_phase = (self.pulse_phase + 0.16) % 6.28318
         now = time.monotonic()
 
+        # Optional auto-clear for annotations (OFF by default when annotation_auto_fade_sec == 0)
+        if self._ann_expire_ts > 0.0 and now >= self._ann_expire_ts:
+            self._ann_expire_ts = 0.0
+            self.annotations = []
+            self.script_layers.clear()
+            self._layer_born_ts.clear()
+            self.update()
+
         # Smooth auto-fade for transient toasts
         if self._fade_deadline > 0.0:
             rem = self._fade_deadline - now
@@ -582,7 +652,7 @@ class ColorKeyOverlay(QWidget):
                 self.detail_line = ""
                 self._set_layer_alpha(255)
                 self.update()
-            elif rem < self._fade_duration and not self.annotations and not self.user_strokes:
+            elif rem < self._fade_duration and not self.annotations and not self.script_layers and not self.user_strokes:
                 frac = max(0.0, min(1.0, rem / self._fade_duration))
                 self._set_layer_alpha(int(255 * frac))
 
@@ -622,14 +692,112 @@ class ColorKeyOverlay(QWidget):
         self._last_lbtn = lbtn
         self._last_enter = ent
 
-        if self.annotations or self.busy_text:
+        # Repaint only while actually animating (hand-drawn stroke reveal or pulsing boxes / busy) — 0 idle CPU in games!
+        animating = bool(self.busy_text)
+        if not animating and self.draw_animation_sec > 0.0:
+            if self.annotations and (now - self._ann_born_ts) < self.draw_animation_sec + 0.08:
+                animating = True
+            elif any((now - ts) < self.draw_animation_sec + 0.08 for ts in self._layer_born_ts.values()):
+                animating = True
+        if not animating and any(it.get("type") == "box" for it in self.annotations):
+            animating = True
+        if animating:
             self.update()
+
+    def _draw_hand_label(self, p: QPainter, rx: float, ry: float, rw: float, rh: float, text: str, accent: QColor):
+        font = QFont("Microsoft YaHei UI", 10, QFont.Weight.Bold)
+        p.setFont(font)
+        # High-contrast dark ink card with colored accent bar/border — crisp over both dark games and bright apps
+        p.setPen(QPen(accent, 2))
+        p.setBrush(QBrush(QColor(15, 23, 42)))
+        p.drawRect(QRectF(rx, ry, rw, rh))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(accent))
+        p.drawRect(QRectF(rx, ry, 4.0, rh))
+        p.setPen(QColor(248, 250, 252))
+        p.drawText(QRectF(rx + 9.0, ry, rw - 14.0, rh), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+
+    def _paint_annotation_batch(
+        self,
+        p: QPainter,
+        items: list[dict],
+        born_ts: float,
+        now: float,
+        pulse: float,
+        occupied: list[tuple[float, float, float, float]],
+        top_safe: float,
+    ) -> None:
+        if not items:
+            return
+        font = QFont("Microsoft YaHei UI", 10, QFont.Weight.Bold)
+        fm = QFontMetrics(font)
+
+        def _measure(txt: str) -> tuple[float, float]:
+            return (float(fm.horizontalAdvance(txt)), float(fm.height()))
+
+        if self.draw_animation_sec > 0.0 and born_ts > 0.0:
+            prog = max(0.05, min(1.0, (now - born_ts) / self.draw_animation_sec))
+        else:
+            prog = 1.0
+
+        halo_color = QColor(11, 18, 32)
+        for it in items:
+            t = str(it.get("type") or "").strip().lower()
+            col = QColor(it.get("color") or self.default_arrow_color)
+            lbl = str(it.get("label") or it.get("text") or "").strip()
+
+            if t == "box" and len(it.get("box") or []) == 4:
+                rc = self.to_rect(it["box"])
+                p.setPen(QPen(halo_color, 6))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRect(rc)
+                p.setPen(QPen(col, 3))
+                p.drawRect(rc.adjusted(-pulse * 2.0, -pulse * 2.0, pulse * 2.0, pulse * 2.0))
+                if lbl:
+                    tw, th = _measure(lbl)
+                    lw, lh = min(460.0, tw + 24.0), max(28.0, th + 10.0)
+                    ly = (rc.top() - lh - 6.0) if rc.top() > top_safe + lh + 6.0 else (rc.bottom() + 6.0)
+                    lx = max(10.0, min(rc.left(), self.width() - lw - 10.0))
+                    ly = max(top_safe, min(ly, self.height() - lh - 46.0))
+                    self._draw_hand_label(p, lx, ly, lw, lh, lbl, col)
+                    occupied.append((lx, ly, lw, lh))
+                continue
+
+            strokes, labels = build_annotation_geometry(
+                it,
+                float(self.width()),
+                float(self.height()),
+                progress=prog,
+                occupied=occupied,
+                measure_text_fn=_measure,
+                top_safe=top_safe,
+                default_color=self.default_arrow_color,
+            )
+            for st in strokes:
+                scol = QColor(st.color)
+                p.setPen(Qt.PenStyle.NoPen)
+                # Pass 1: ALL outer halos first so shaft & both arrowhead wings fuse seamlessly
+                p.setBrush(QBrush(halo_color))
+                if st.halo:
+                    p.drawPolygon(QPolygonF([QPointF(x, y) for x, y in st.halo]))
+                for w_halo, _ in st.wings:
+                    p.drawPolygon(QPolygonF([QPointF(x, y) for x, y in w_halo]))
+                # Pass 2: ALL bright marker ink on top
+                p.setBrush(QBrush(scol))
+                if st.ink:
+                    p.drawPolygon(QPolygonF([QPointF(x, y) for x, y in st.ink]))
+                for _, w_ink in st.wings:
+                    p.drawPolygon(QPolygonF([QPointF(x, y) for x, y in w_ink]))
+            for lb in labels:
+                rx, ry, rw, rh = lb.rect
+                self._draw_hand_label(p, rx, ry, rw, rh, lb.text, QColor(lb.color))
 
     def paintEvent(self, _ev):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         p.fillRect(self.rect(), CK_QCOLOR)
         pulse = (math.sin(self.pulse_phase) + 1.0) * 0.5
+        now = time.monotonic()
 
         # 1. User's vivid cyan freehand strokes (bidirectional canvas!)
         for st in self.user_strokes:
@@ -649,51 +817,20 @@ class ColorKeyOverlay(QWidget):
                 for i in range(len(pts) - 1):
                     p.drawLine(pts[i], pts[i + 1])
 
-        # 2. AI guidance annotations (coral red / emerald green)
-        for it in self.annotations:
-            t = it.get("type")
-            col = QColor(it.get("color") or "#FF3B30")
-            lbl = str(it.get("label") or it.get("text") or "")
-
-            if t == "circle" and len(it.get("center") or []) == 2:
-                c = self.to_pt(it["center"][0], it["center"][1])
-                r = max(16.0, float(it.get("radius") or 26) * self.width() / 1000.0)
-                p.setPen(QPen(QColor(255, 255, 255), 6))
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                p.drawEllipse(c, r, r)
-                p.setPen(QPen(col, 4))
-                p.drawEllipse(c, r + pulse * 5.0, r + pulse * 5.0)
-                if lbl:
-                    ly = (c.y() - r - 30) if it["center"][1] > 840 else (c.y() + r + 8)
-                    self._draw_tag(p, c.x() - 60, ly, lbl, col)
-
-            elif t == "box" and len(it.get("box") or []) == 4:
-                rc = self.to_rect(it["box"])
-                p.setPen(QPen(QColor(255, 255, 255), 6))
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                p.drawRect(rc)
-                p.setPen(QPen(col, 4))
-                p.drawRect(rc.adjusted(-pulse * 3, -pulse * 3, pulse * 3, pulse * 3))
-                if lbl:
-                    ly = (rc.top() - 28) if it["box"][3] > 860 else (rc.top() - 26 if rc.top() > 86 else rc.bottom() + 6)
-                    self._draw_tag(p, rc.left(), ly, lbl, col)
-
-            elif t == "arrow" and len(it.get("from") or []) == 2 and len(it.get("to") or []) == 2:
-                a = self.to_pt(it["from"][0], it["from"][1])
-                b = self.to_pt(it["to"][0], it["to"][1])
-                p.setPen(QPen(QColor(255, 255, 255), 6))
-                p.drawLine(a, b)
-                p.setPen(QPen(col, 4))
-                p.drawLine(a, b)
-                angle = math.atan2(b.y() - a.y(), b.x() - a.x())
-                head = 16.0
-                p.drawLine(b, QPointF(b.x() - head * math.cos(angle - 0.48), b.y() - head * math.sin(angle - 0.48)))
-                p.drawLine(b, QPointF(b.x() - head * math.cos(angle + 0.48), b.y() - head * math.sin(angle + 0.48)))
-
-            elif t == "callout" and len(it.get("pos") or []) == 2:
-                pos = self.to_pt(it["pos"][0], it["pos"][1])
-                cy = pos.y() if it["pos"][1] < 860 else min(pos.y() - 70, self.height() - 140)
-                self._draw_callout(p, pos.x(), cy, lbl)
+        # 2. AI hand-drawn guidance annotations + script canvas layers
+        occupied: list[tuple[float, float, float, float]] = []
+        top_safe = float(self.banner_bottom_y()) + 8.0
+        self._paint_annotation_batch(p, self.annotations, self._ann_born_ts, now, pulse, occupied, top_safe)
+        for layer_name, layer_items in self.script_layers.items():
+            self._paint_annotation_batch(
+                p,
+                layer_items,
+                self._layer_born_ts.get(layer_name, 0.0),
+                now,
+                pulse,
+                occupied,
+                top_safe,
+            )
 
         # 3. Top-center Win10-safe auto-wrapping HUD banner — stays UNMOVED even while CommandPalette is open
         # so Double-RCtrl looks like an input bar sliding seamlessly right beneath Skyboard's reply!

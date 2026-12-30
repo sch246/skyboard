@@ -570,6 +570,8 @@ class AVRingWatcher:
         self.dropped_count = 0
         self.fired_count = 0
         self.last_gate_prob = 0.0
+        self._black_streak = 0
+        self.black_frame_suspect = False
 
         # Callback: receives `DeltaBundle` on FIRE
         self.on_gate_fire: Callable[[DeltaBundle], None] | None = None
@@ -854,9 +856,10 @@ class AVRingWatcher:
                     w_s = f", wait={'gone:' if ws['gone'] else 'text:'}{ws['text']}"
                 else:
                     w_s = f", wait={ws['mode']}"
+            bf_s = ", BLACK_FRAME(UAC/独占全屏/断连)" if self.black_frame_suspect else ""
             return (
                 f"buf={len(self.delta_buffer)}ev, dyn_cells={self.dynamic_cells}/144, "
-                f"fired={self.fired_count}/drop={self.dropped_count}, audio={aud}({self.audio_rms_recent:.3f}){f_s}{w_s}"
+                f"fired={self.fired_count}/drop={self.dropped_count}, audio={aud}({self.audio_rms_recent:.3f}){f_s}{w_s}{bf_s}"
             )
 
     def get_recent_keyframes(self, seconds: int = 8) -> list[dict[str, str]]:
@@ -890,6 +893,19 @@ class AVRingWatcher:
                 bgr = grab_screen_bgr()
                 thumb = cv2.resize(bgr, (480, 270), interpolation=cv2.INTER_AREA)
                 gray90 = cv2.cvtColor(cv2.resize(thumb, (160, 90), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+
+                # Consecutive black-frame / exclusive-fullscreen / UAC guard (SkydiveSafetyGuard)
+                if float(gray90.mean()) < 2.0 and float(gray90.std()) < 1.5:
+                    with self._lock:
+                        self._black_streak += 1
+                        if self._black_streak >= 3:
+                            self.black_frame_suspect = True
+                    time.sleep(0.45)
+                    continue
+                elif self._black_streak:
+                    with self._lock:
+                        self._black_streak = 0
+                        self.black_frame_suspect = False
 
                 # Store compact JPEG into 30s AV ring every ~0.5s
                 _, enc = cv2.imencode(".jpg", cv2.resize(bgr, (960, 540), interpolation=cv2.INTER_AREA), [int(cv2.IMWRITE_JPEG_QUALITY), 65])
@@ -1130,7 +1146,10 @@ class AVRingWatcher:
                     elif self.on_auto_advance is not None and fire_bundle.trigger_reason == "auto_advance":
                         self.on_auto_advance()
             except Exception:
-                pass
+                with self._lock:
+                    self._black_streak += 1
+                    if self._black_streak >= 3:
+                        self.black_frame_suspect = True
             time.sleep(max(0.05, 0.38 - (time.monotonic() - t0)))
 
     def _audio_loop(self) -> None:
