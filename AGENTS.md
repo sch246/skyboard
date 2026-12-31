@@ -21,4 +21,4 @@ Skyboard is designed so the copilot itself can safely inspect, configure, extend
 
 1. Always run `python supervisor.py --check` before requesting exit code `233`.
 2. Never write API keys, personal domains, or private IPs into tracked files; put them in gitignored `skyboard.toml` or environment variables (`api_key_env`).
-3. Keep `skyboard/drivers/win_overlay.py` transient toasts auto-fading (`<= 2.0s`) so Double-Esc always leaves a spotless screen.
+3. Keep `skyboard/drivers/win_overlay.py` transient toasts auto-fading (`<= 2.0s`) so Double-RShift always leaves a spotless screen.

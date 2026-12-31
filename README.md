@@ -1,25 +1,40 @@
 # Skyboard
 
-**Skyboard** is a lightweight, keyboard-first, self-evolving desktop visual copilot for Windows (inspired by OpenAI Skydive, Yuzu's self-reboot continuation, and DeepSeek Harness).
+Skyboard is a lightweight, keyboard-first desktop visual copilot for Windows 10/11 written in Python.
 
-Instead of being another heavy Electron voice clone, Skyboard focuses on four things existing desktop agents miss:
+It tries to solve a narrow desktop-agent problem without pulling in Electron or requiring a microphone: letting you point directly on screen with a pen, keep the agent's context prefix warm across turns, run fast multi-step visual scripts on UIs that have no accessibility tree, and hand off longer work to a separate session only when needed.
 
-1. **Bidirectional Screen Canvas (双向画笔) — No Mic Needed**
-   - **Double-tap Right `Ctrl`** enters Summon/Sketch mode: type a request, **sketch glowing cyan circles/arrows directly on your screen** to show the AI what you mean (right-click undoes a stroke; toggle passthrough or hold `Alt` to interact with apps underneath), then press **`Enter` or double-tap Right `Ctrl` again** to submit — even with zero text typed.
-   - The AI receives a capture-cloaked clean screen composited with your strokes and their exact normalized `[0..1000]` bounding boxes, and replies with red/green click-through guidance circles or direct tool actions.
-   - **`Esc`** cancels sketch mode; **double-tap `Esc`** clears everything immediately; transient status toasts **auto-fade to 100% transparent** after ~1.8s with zero visual residue.
+## Design & Core Tradeoffs
 
-2. **Multi-API Vision + KV-Cache-Friendly Agent Loop**
-   - Direct `openai_compat` (DeepSeek native vision, OpenAI, OpenRouter, Ollama/vLLM) and `gemini` providers — configurable per profile in `skyboard.toml` with optional per-provider proxy.
-   - Keeps system prompt + tool definitions prefix-locked and appends plain-text turns while **stripping only older screenshots** (no forced per-step summarization that breaks prefix KV cache).
+A desktop overlay agent runs into a few conflicting constraints:
 
-3. **Self-Evolving Supervisor (`exit code 233` + Auto-Rollback + Continuation)**
-   - Run through `supervisor.py`: the copilot can inspect/patch its own config, install plugins, or pull updates (`git pull`), validate syntax/config before restarting, write a cross-process resume envelope (`state/reboot_resume.json`), and exit with code **`233`**.
-   - The new process boots cleanly and resumes the interrupted task automatically. If a bad config/update crashes repeatedly within 8 seconds, `supervisor.py` automatically rolls back to `state/last_good_config.toml` and alerts you on the top HUD banner.
+- **Invisible to itself, visible to you.** The overlay must stay sharp and click-through over live apps while remaining hidden from the agent's own screenshots. Skyboard uses Win32 `LWA_COLORKEY` + `WDA_EXCLUDEFROMCAPTURE` (`0x11`) rather than `Qt.WA_TranslucentBackground` (on Windows 10 19045, combining translucent backgrounds with `SetWindowDisplayAffinity` fails with `ERROR_NOT_ENOUGH_MEMORY`).
+- **Keep annotations readable vs. leave a clean screen.** Drawn guidance persists by default (`overlay.annotation_auto_fade_sec = 0`) so it does not vanish while you are reading or clicking through a flow. Only transient system toasts (e.g. cleared/reloaded) auto-fade in ~1.8s. Double-tap Right `Shift` clears the screen immediately.
+- **Fast turn latency vs. full context.** `skyboard/agent.py` keeps the system prompt and tool definitions prefix-locked and strips only older screenshots instead of summarizing every turn, keeping provider prefix KV caches intact. UIA trees are not auto-injected on every turn (`general.auto_inject_uia = false`) so games and plain chat do not burn tokens on irrelevant accessibility dumps; desktop flows query UIA on demand.
+- **Simple primitives vs. rigid heuristics.** Rather than encoding app-specific box-avoidance rules, `skyboard/drivers/ink_engine.py` handles pure geometry (two-pass halo-then-ink curves and arrowheads with no colorkey fringing) while spatial judgment stays with the vision model.
 
-4. **Pluggable Memory (Local / Remote DSH Intent Tree) & Plugin Slots**
-   - Built-in plugins live in `plugins/` (`memory_intent`, `desktop_tools`, `self_ops`); drop third-party plugins into `user_plugins/<id>/` with a `plugin.json` manifest (or let Skyboard fetch & verify from GitHub).
-   - Connect an optional local or remote **DeepSeek Harness (DSH)** bridge to share long-horizon tasks and session handoffs across machines.
+## What Is Implemented
+
+- **Capture-cloaked bidirectional canvas (`skyboard/drivers/win_overlay.py`, `ink_engine.py`)**
+  - Double-tap Right `Ctrl` enters Summon/Sketch mode: type a prompt and/or draw cyan freehand circles and arrows directly on screen (right-click undoes a stroke; hold `Alt` or toggle passthrough to interact with windows underneath). Press `Enter` or double-tap Right `Ctrl` again to submit—even with no text typed.
+  - Model replies render in a wheel-scrollable top Markdown HUD banner with click-through hand-drawn ink arrows/polylines (default persistent; opt-in auto-fade via `overlay.annotation_auto_fade_sec`).
+- **In-process script runtime (`skyboard/script_runtime.py`)**
+  - `sky_script` injects `canvas`, `screen`, `input`, `clipboard`, `uia`, and episode-scoped `mem` so the agent can inspect pixels/templates with NumPy/OpenCV, draw custom routes or layers, and run multi-step input flows in a single turn.
+- **Dual-stream perception (`skyboard/drivers/av_ring.py`, `win_ocr.py`)**
+  - 30s BitBlt video ring with a 16×9 temporal variance mask and adaptive 2×2–5×5 storyboard sheets (preserving deltas since the last trigger, up to 75 frames across sheets), plus consecutive black-frame detection for exclusive-fullscreen apps and ctypes WASAPI loopback.
+  - Lazy-started warm PowerShell worker wrapping WinRT `Windows.Media.Ocr.OcrEngine` for offline `zh-Hans-CN` + `en-US` OCR and fuzzy text-wait matching.
+- **Multi-provider direct APIs & config UI (`skyboard/providers.py`, `config_ui.py`)**
+  - `openai_compat` (DeepSeek native vision, OpenAI, OpenRouter, Ollama/vLLM) and `gemini` (including `thoughtSignature` preservation and optional per-provider HTTP proxy).
+  - On-demand localhost schema configuration page via `/ui` (zero resident overhead; saves atomically and hot-reloads).
+- **Self-reboot supervisor (`supervisor.py`)**
+  - Frozen thin wrapper handling `--check` offline preflight, planned exit code `233` self-reboots with resume state (`state/reboot_resume.json`), and rapid-crash rollback to `state/last_good_config.toml`.
+- **Plugins (`plugins/`, `user_plugins/`)**
+  - Built-in plugins: `memory_intent`, `desktop_tools`, `self_ops`. Third-party plugins are loaded from `user_plugins/<id>/` via `plugin.json`.
+- **Optional DSH Session-Bus bridge & mailbox (`skyboard/mailbox.py`, `peer_link.py`)**
+  - Connects to a local or remote DeepSeek Harness (DSH) `session-bus` endpoint (or runs completely standalone when disabled).
+  - Persistent local mailbox (`state/mailbox/messages.jsonl`) with idempotent dedup across real-time Peer-Link push and background polling; ingesting mail does not interrupt active desktop work or mutate the current context prefix.
+  - Supports `queue`, `steer` (inject at next step without cancelling the current step), and `inject` delivery, asynchronous bound subagent dispatch (results return to the mailbox), and multi-device routing (`skyboard-desktop`, `active:skyboard`, `group:skyboard`).
+  - Peer-Link HTTP server (`/api/status`, `/api/history`, `/api/screen`, `/api/clipboard`, `/api/message`, `/api/mailbox`, `/api/mailbox/push`, `/api/command`, `/api/bind`) authenticated via bearer token (`SKYBOARD_PEER_TOKEN`).
 
 ## Quick Start (Windows 10/11)
 
@@ -27,19 +42,59 @@ Instead of being another heavy Electron voice clone, Skyboard focuses on four th
 # 1. Install dependencies (Python 3.11+)
 pip install PyQt6 opencv-python-headless numpy pywin32 tomli-w
 
-# 2. Copy config template and set your API key env var (e.g. DEEPSEEK_API_KEY)
+# 2. Copy the config template (skyboard.toml is gitignored)
 copy skyboard.example.toml skyboard.toml
 
-# 3. Verify syntax & config offline
+# 3. Set your provider API key env var (e.g. DEEPSEEK_API_KEY or GEMINI_API_KEY)
+#    or configure providers via /ui after launch
+
+# 4. Run offline syntax & config check
 python supervisor.py --check
 
-# 4. Launch Skyboard under the self-healing supervisor
+# 5. Start Skyboard under the supervisor
 python supervisor.py
 ```
 
-## Hotkeys & Slash Commands
+## Hotkeys
 
 - **Double-tap Right `Ctrl`** (fallback `Ctrl+Alt+Space`): Enter Summon/Sketch mode; press **`Enter`** or **Double-tap Right `Ctrl`** again to submit.
-- **Left-drag in Sketch mode**: Draw cyan highlight strokes for the AI; **Right-click**: Undo last stroke; **Hold `Alt`** or click **`透传`**: Interact with desktop windows before submitting.
-- **`Esc`**: Cancel Summon/Sketch mode; **Double-tap `Esc`**: Panic stop, clear overlay, and release held inputs (toast auto-fades cleanly).
-- Slash commands in the palette: `/provider <name>`, `/new`, `/shot`, `/handoff [note]`, `/reboot`, `/auto on|off`, `/plugins`, `/quit`.
+- **Left-drag in Sketch mode**: Draw cyan highlight strokes; **Right-click**: Undo last stroke; **Hold `Alt`**: Interact with windows underneath before submitting.
+- **`Esc`**: Cancel Summon/Sketch mode.
+- **Double-tap Right `Shift`**: Panic stop, release held inputs, and clear overlay (leaves no residue). Default avoids colliding with `Esc` or `Ctrl+Esc`; configurable under `[hotkey]` in `skyboard.toml`.
+
+## Slash Commands
+
+Core:
+- `/ui` — Open the on-demand localhost config page (saves and hot-reloads)
+- `/provider <name>` — Switch model provider without restarting
+- `/set <key> <value>` — Hot-edit a config key
+- `/auto on|off` / `/probe on|off` — Toggle auto-watch or optional L1 proactive probe
+- `/status` / `/plugins` / `/shot` / `/toml` — Inspect runtime state, plugins, cloak screenshot check, or open `skyboard.toml`
+- `/new` / `/reboot` / `/quit` — Reset episode, trigger `233` self-reboot, or exit
+
+Optional DSH & mailbox bridge:
+- `/bind <session_id>` — Bind or inspect the DSH session
+- `/sessions [query]` — List active DSH sessions (with running state) and switch bindings
+- `/peers [group]` — List registered Skyboard peer devices, online status, and bindings
+- `/dsh [@device] <msg>` — Queue a message to the bound session or a peer device
+- `/steer [@device] <msg>` — Send a `steer` message into a running session at its next step
+- `/subagent <task>` — Spawn a bound subagent asynchronously (result returns to the mailbox)
+- `/mail [all|read <id>|ack|reply <id> <msg>]` — Browse, read, acknowledge, or reply to local mailbox messages
+- `/handoff [note]` — Archive a session summary to `session-bus`
+
+## Scope & Limitations
+
+- **Windows 10/11 only.** Overlay cloaking, color-keying, offline OCR, and audio loopback rely on Win32 / WinRT / WASAPI APIs; Linux/macOS are not supported.
+- **Exclusive fullscreen is not supported.** Games or apps running in exclusive fullscreen must be switched to borderless windowed mode for the overlay to composite. The perception ring detects consecutive black frames to flag this cleanly.
+- **Optional external components.** Both DSH (`session-bus`) and `dsh-cua-windows.exe` (`general.cua_helper_path`) are optional. Skyboard works standalone with only Python, the packages above, and an LLM API key (or local Ollama).
+- **Trust boundary for `authority = "full"`.** The default `authority = "full"` allows autonomous local desktop, clipboard, shell, and config edits. It is meant for personal, trusted desktops only; switch to `authority = "guide"` if you want highlight-only guidance without automated clicks or shell calls.
+- **Not a general sandbox or packaged installer.** There is currently no signed executable/installer or background daemon packaging; you run it directly from source via `python supervisor.py`.
+
+## Repository Notes
+
+- [AGENTS.md](AGENTS.md) maps the module boundaries and invariants for contributors and self-editing agents.
+- [docs/decisions/2026-12-30-agent-native-ink-and-script.md](docs/decisions/2026-12-30-agent-native-ink-and-script.md) records the key UX and runtime decisions behind the ink engine, persistent annotations, and `sky_script`.
+
+## License
+
+[MIT](LICENSE)
