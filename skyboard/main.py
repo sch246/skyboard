@@ -56,6 +56,7 @@ from skyboard.drivers.win_overlay import (
     VK_SPACE,
     hotkey_display_name,
 )
+from skyboard.mailbox import MailboxService, mail_preview, sender_display, short_mail_id
 from skyboard.peer_link import PeerLinkServer
 from skyboard.plugins import PluginHost, load_enabled_plugins
 from skyboard.script_runtime import ScriptRuntime
@@ -97,6 +98,10 @@ class _Signals(QObject):
     script_layer_changed = pyqtSignal(str, list, bool)
     script_layer_cleared = pyqtSignal(object)
     script_banner = pyqtSignal(str, str)
+    mailbox_toast = pyqtSignal(str)
+    mailbox_unread_changed = pyqtSignal(int)
+    sessions_refreshed = pyqtSignal()
+    peers_refreshed = pyqtSignal()
 
 
 class _ToolRuntimeContext:
@@ -357,6 +362,9 @@ class SkyboardController:
         self._agent_lock = threading.Lock()
         self.clip_buf = ClipboardDocumentBuffer(self.state_dir)
         self._dsh_sessions_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
+        self._dsh_sessions_fetching: bool = False
+        self._dsh_peers_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
+        self._dsh_peers_fetching: bool = False
 
         # Telemetry & Multi-Timescale Fast/Slow Gate Learner
         self.telemetry = TelemetryLogger(root, self.cfg)
@@ -393,9 +401,18 @@ class SkyboardController:
         self.palette.set_history_provider(self._search_input_history)
         self.palette.set_reply_history_provider(self._search_reply_history)
 
+        # Local persistent mailbox + DSH push/pull dual-track sync (initialized before plugins so memory_intent can bind)
+        self.mailbox = MailboxService(
+            root,
+            self.cfg,
+            on_new_mail=self._on_mailbox_new_mail,
+            on_unread_changed=lambda n: self.sig.mailbox_unread_changed.emit(n),
+        )
+
         # Plugins & Agent
         self.tool_ctx = _ToolRuntimeContext(self)
         self.host = PluginHost(root, self.cfg, self.tool_ctx)
+        self.host.register_mailbox(self.mailbox)
         load_enabled_plugins(self.host)
         self.agent = SkyboardAgent(root, self.cfg, self.host)
         self.av.set_episode_provider(lambda: self.agent.episode_id)
@@ -408,7 +425,7 @@ class SkyboardController:
             get_runtime_stats=self._runtime_stats,
         )
 
-        # Authenticated bidirectional Peer-Link HTTP server (DSH slow-brain -> Skyboard fast-brain)
+        # Authenticated bidirectional Peer-Link HTTP server (DSH session -> Skyboard)
         self.peer_link = PeerLinkServer(
             root,
             self.cfg,
@@ -419,6 +436,8 @@ class SkyboardController:
             handle_message=self._peer_handle_message,
             handle_command=self._peer_handle_command,
             handle_bind=self._peer_handle_bind,
+            handle_mailbox_push=self._peer_handle_mailbox_push,
+            get_mailbox=self._peer_get_mailbox,
         )
 
         # Lightweight TOML mtime watcher for Ctrl+S hot-reload
@@ -435,6 +454,7 @@ class SkyboardController:
         self.overlay.alt_state_changed.connect(self.on_alt_changed)
 
         self.catcher.stroke_started.connect(self.overlay.add_stroke_start)
+        self.catcher.stroke_started.connect(lambda _x, _y: self.mailbox.mark_human_active())
         self.catcher.stroke_moved.connect(self.overlay.add_stroke_point)
         self.catcher.stroke_ended.connect(self.palette.ensure_focus)
         self.catcher.undo_requested.connect(self.on_undo_stroke)
@@ -464,6 +484,10 @@ class SkyboardController:
         self.sig.script_layer_changed.connect(lambda layer, items, rep: self.overlay.set_script_layer(layer, items, replace=rep))
         self.sig.script_layer_cleared.connect(lambda layer: self.overlay.clear_script_layers(layer))
         self.sig.script_banner.connect(lambda title, detail: self.overlay.set_banner_text(title, detail))
+        self.sig.mailbox_toast.connect(lambda txt: self.overlay.show_corner_toast(txt))
+        self.sig.mailbox_unread_changed.connect(self._on_mailbox_unread_changed)
+        self.sig.sessions_refreshed.connect(self._on_sessions_refreshed)
+        self.sig.peers_refreshed.connect(self._on_peers_refreshed)
 
     def _load_input_history(self) -> list[dict[str, Any]]:
         """Load append-only JSONL rich command/prompt history (auto-migrating legacy JSON if present)."""
@@ -742,7 +766,12 @@ class SkyboardController:
 
         builtin_cmds: list[tuple[str, str, bool]] = [
             ("/ui", "打开本地 Schema 可视化配置台（保存即热更）", True),
-            ("/dsh ", "直接发实时消息给绑定的 DSH 会话", False),
+            ("/dsh ", "向绑定 DSH 会话排队发消息", False),
+            ("/steer ", "向绑定 DSH 会话运行中直接插话（不打断当前步）", False),
+            ("/subagent ", "为绑定 DSH 会话异步启动子代理（结果自动回邮箱）", False),
+            ("/sessions", "列出活跃 DSH 会话（可附关键词或直接切换）", True),
+            ("/peers", "查看同组/全部 Skyboard 设备在线状态与绑定会话", True),
+            ("/mail ", "浏览未读/全部邮件、阅读或原路回信", False),
             ("/bind ", "绑定或查看 DSH 会话", False),
             ("/status", "查看模型、KV 缓存命中、感知流与 DSH 绑定状态", True),
             ("/set ", "热改任意配置键：/set <键> <值>", False),
@@ -795,38 +824,198 @@ class SkyboardController:
                 if not arg_q or o.startswith(arg_q)
             ]
 
-        # Level 2: /bind -> list live DSH sessions (cached 6s so typing stays instant)
-        if cmd_low == "/bind":
+        # Level 2: /bind & /sessions -> list live DSH sessions asynchronously (never blocks Qt main thread!)
+        if cmd_low in ("/bind", "/sessions"):
             arg_q = rest.strip().lower()
             now = time.monotonic()
             cached_ts, cached_items = self._dsh_sessions_cache
-            if (now - cached_ts) > 6.0 and self.host.memory is not None and hasattr(self.host.memory, "list_dsh_sessions"):
-                try:
-                    res = self.host.memory.list_dsh_sessions(limit=15)
-                    cached_items = list(res.get("sessions") or res.get("items") or [])
-                    self._dsh_sessions_cache = (now, cached_items)
-                except Exception:
-                    pass
+            if (now - cached_ts) > 6.0:
+                self._refresh_dsh_sessions_async()
             cur_sid = str((self.cfg.get("dsh_bridge") or {}).get("session_id") or "")
             out_b: list[dict[str, Any]] = []
+            if cmd_low == "/sessions":
+                q_cmd = f"/sessions {rest.strip()}".strip()
+                out_b.append({
+                    "insert": q_cmd,
+                    "label": q_cmd,
+                    "desc": "列出匹配的活跃会话" if rest.strip() else "列出全部活跃会话",
+                    "submit": True,
+                })
             for s in cached_items:
                 sid = str(s.get("sessionId") or s.get("id") or "")
                 title = str(s.get("title") or "").strip()
-                ws = str(s.get("workspaceTitle") or s.get("workspacePath") or "").strip()
+                ws = str(s.get("workspaceTitle") or s.get("cwd") or s.get("workspacePath") or "").strip()
+                running = bool(s.get("running", False))
                 if not sid:
                     continue
                 if arg_q and arg_q not in sid.lower() and arg_q not in title.lower() and arg_q not in ws.lower():
                     continue
-                mark = " [已绑定]" if sid == cur_sid else ""
+                run_dot = "●" if running else "○"
+                mark = " [已绑定]" if sid == cur_sid else (" [切换绑定]" if cmd_low == "/sessions" else "")
+                ws_short = Path(ws).name if ("/" in ws or "\\" in ws) else ws[:14]
+                ws_tag = f" · {ws_short}" if ws_short else ""
                 out_b.append({
                     "insert": f"/bind {sid}",
-                    "label": sid[:14],
-                    "desc": f"{title[:34] or '(无标题)'}{mark}",
+                    "label": f"{run_dot} {sid[:12]}",
+                    "desc": f"{title[:26] or '(无标题)'}{ws_tag}{mark}",
                     "submit": True,
                 })
             if not out_b:
                 out_b.append({"insert": "/bind ", "label": "/bind <session_id>", "desc": "输入目标 DSH Session ID", "submit": False})
             return out_b
+
+        # Level 2: /peers -> list Skyboard peer devices asynchronously (never blocks Qt main thread!)
+        if cmd_low == "/peers":
+            arg_q = rest.strip().lower()
+            now = time.monotonic()
+            cached_ts, cached_items = self._dsh_peers_cache
+            if (now - cached_ts) > 6.0:
+                self._refresh_dsh_peers_async()
+            self_id = self.mailbox.mailbox_id()
+            out_p: list[dict[str, Any]] = []
+            list_cmd = f"/peers {rest.strip()}".strip()
+            out_p.append({
+                "insert": list_cmd,
+                "label": list_cmd,
+                "desc": "列出指定分组设备" if rest.strip() else "列出全部已注册设备",
+                "submit": True,
+            })
+            for m in cached_items:
+                mid = str(m.get("mailboxId") or "").strip()
+                grp = str(m.get("group") or "").strip()
+                bsid = str(m.get("boundSessionId") or "").strip()
+                online = bool(m.get("online", False))
+                is_self = bool(m.get("isSelf") or (mid and mid == self_id))
+                if not mid:
+                    continue
+                if arg_q and arg_q not in mid.lower() and arg_q not in grp.lower() and arg_q not in bsid.lower():
+                    continue
+                dot = "●" if online else "○"
+                tags: list[str] = []
+                if is_self:
+                    tags.append("本机")
+                if grp:
+                    tags.append(grp)
+                if bsid:
+                    tags.append(f"绑定 {bsid[:10]}")
+                unread = int(m.get("unreadCount") or 0)
+                if unread > 0:
+                    tags.append(f"未读 {unread}")
+                if is_self:
+                    out_p.append({
+                        "insert": list_cmd,
+                        "label": f"{dot} {mid}",
+                        "desc": " · ".join(tags) or "本机",
+                        "submit": True,
+                    })
+                else:
+                    out_p.append({
+                        "insert": f"/dsh @{mid} ",
+                        "label": f"{dot} {mid}",
+                        "desc": (" · ".join(tags) + " · 回车填入传话") if tags else "回车填入传话",
+                        "submit": False,
+                    })
+            return out_p
+
+        # Level 2: /mail [all|read <id>|ack|reply <id> <msg>]
+        if cmd_low == "/mail":
+            today = time.strftime("%Y-%m-%d")
+
+            def _short_ts(ts_val: str) -> str:
+                if ts_val.startswith(today) and len(ts_val) >= 16:
+                    return ts_val[11:16]
+                return ts_val[5:10] if len(ts_val) >= 10 else ""
+
+            sub = rest.strip()
+            sub_low = sub.lower()
+            out_m: list[dict[str, Any]] = []
+
+            if sub_low.startswith("reply "):
+                after = sub[6:].strip()
+                if " " in after:
+                    return []  # User is typing the reply message body
+                q = after.lower()
+                for m in self.mailbox.list_messages(unread_only=False, limit=12):
+                    full_id = m["id"]
+                    short_id = short_mail_id(full_id)
+                    snd = sender_display(m)
+                    if q and q not in full_id.lower() and q not in snd.lower():
+                        continue
+                    dot = "●" if not m.get("read") else "○"
+                    out_m.append({
+                        "insert": f"/mail reply {full_id} ",
+                        "label": f"{dot} {short_id} · {snd[:16]}",
+                        "desc": mail_preview(m, 40),
+                        "submit": False,
+                    })
+                return out_m
+
+            if sub_low.startswith("read "):
+                q = sub[5:].strip().lower()
+                for m in self.mailbox.list_messages(unread_only=False, limit=12):
+                    full_id = m["id"]
+                    snd = sender_display(m)
+                    prev = mail_preview(m, 42)
+                    if q and q not in full_id.lower() and q not in snd.lower() and q not in prev.lower():
+                        continue
+                    dot = "●" if not m.get("read") else "○"
+                    out_m.append({
+                        "insert": f"/mail read {full_id}",
+                        "label": f"{dot} {snd[:16]}",
+                        "desc": f"{_short_ts(m.get('ts', ''))} · {prev}",
+                        "submit": True,
+                    })
+                return out_m
+
+            if sub_low == "all" or sub_low.startswith("all "):
+                q = sub[3:].strip().lower()
+                # Keep the list command first so pressing Enter on `/mail all` never silently marks/reads the 1st mail!
+                out_m.append({
+                    "insert": text.strip(),
+                    "label": "/mail all",
+                    "desc": "在顶部展开全部邮件列表",
+                    "submit": True,
+                })
+                for m in self.mailbox.list_messages(unread_only=False, limit=12):
+                    full_id = m["id"]
+                    snd = sender_display(m)
+                    prev = mail_preview(m, 42)
+                    if q and q not in full_id.lower() and q not in snd.lower() and q not in prev.lower():
+                        continue
+                    dot = "●" if not m.get("read") else "○"
+                    out_m.append({
+                        "insert": f"/mail read {full_id}",
+                        "label": f"{dot} {snd[:16]}",
+                        "desc": f"{_short_ts(m.get('ts', ''))} · {prev}",
+                        "submit": True,
+                    })
+                return out_m
+
+            # Default `/mail ` view: unread mails right in the dropdown + lightweight actions
+            unread_total = self.mailbox.unread_count()
+            unread_items = self.mailbox.list_messages(unread_only=True, limit=6)
+            for m in unread_items:
+                full_id = m["id"]
+                snd = sender_display(m)
+                prev = mail_preview(m, 42)
+                if sub_low and sub_low not in full_id.lower() and sub_low not in snd.lower() and sub_low not in prev.lower():
+                    continue
+                out_m.append({
+                    "insert": f"/mail read {full_id}",
+                    "label": f"● {snd[:16]}",
+                    "desc": f"{_short_ts(m.get('ts', ''))} · {prev}",
+                    "submit": True,
+                })
+            actions: list[tuple[str, str, str, bool]] = [
+                ("/mail all", "/mail all", "浏览最近全部邮件（含已读）", True),
+                ("/mail reply ", "/mail reply <id> <消息>", "原路回信", False),
+            ]
+            if unread_total > 0:
+                actions.insert(1, ("/mail ack", "/mail ack", f"全部标为已读 ({unread_total})", True))
+            for ins, lbl, desc, submit in actions:
+                if not sub_low or sub_low in ins.lower() or sub_low in desc.lower():
+                    out_m.append({"insert": ins, "label": lbl, "desc": desc, "submit": submit})
+            return out_m
 
         # Level 2: /provider
         if cmd_low == "/provider":
@@ -967,6 +1156,7 @@ class SkyboardController:
         self.av.apply_config(new_cfg)
         if self.host.memory is not None and hasattr(self.host.memory, "apply_config"):
             self.host.memory.apply_config(new_cfg)
+        self.mailbox.apply_config(new_cfg)
         self.peer_link.apply_config(new_cfg)
         ov_cfg = new_cfg.get("overlay") or {}
         self.overlay.apply_hotkey_config(
@@ -1003,6 +1193,7 @@ class SkyboardController:
         threading.Thread(target=self.cua.start, daemon=True).start()
         self.av.start()
         self.peer_link.start(self.cfg)
+        self.mailbox.start()
         self._cfg_timer.start(1500)
 
         # Snapshot last_good config after successful boot
@@ -1054,7 +1245,94 @@ class SkyboardController:
         else:
             self.open_summon()
 
+    def _refresh_dsh_sessions_async(self) -> None:
+        if self._dsh_sessions_fetching:
+            return
+        if self.host.memory is None or not hasattr(self.host.memory, "list_dsh_sessions"):
+            return
+        self._dsh_sessions_fetching = True
+
+        def _bg():
+            try:
+                res = self.host.memory.list_dsh_sessions(limit=20)
+                if res.get("ok", True):
+                    items = list(res.get("sessions") or res.get("items") or [])
+                    self._dsh_sessions_cache = (time.monotonic(), items)
+                    self.sig.sessions_refreshed.emit()
+                else:
+                    self._dsh_sessions_cache = (time.monotonic(), self._dsh_sessions_cache[1])
+            except Exception:
+                self._dsh_sessions_cache = (time.monotonic(), self._dsh_sessions_cache[1])
+            finally:
+                self._dsh_sessions_fetching = False
+
+        threading.Thread(target=_bg, daemon=True, name="skyboard-sessions-cache").start()
+
+    def _on_sessions_refreshed(self) -> None:
+        if not self.palette.isVisible():
+            return
+        cur = self.palette.input.toPlainText().lower()
+        if cur.startswith("/bind ") or cur.startswith("/sessions "):
+            self.palette.refresh_completions()
+
+    def _refresh_dsh_peers_async(self) -> None:
+        if self._dsh_peers_fetching:
+            return
+        if self.host.memory is None or not hasattr(self.host.memory, "list_dsh_peers"):
+            return
+        self._dsh_peers_fetching = True
+
+        def _bg():
+            try:
+                res = self.host.memory.list_dsh_peers()
+                if res.get("ok", True):
+                    items = list(res.get("peers") or res.get("mailboxes") or [])
+                    self._dsh_peers_cache = (time.monotonic(), items)
+                    self.sig.peers_refreshed.emit()
+                else:
+                    self._dsh_peers_cache = (time.monotonic(), self._dsh_peers_cache[1])
+            except Exception:
+                self._dsh_peers_cache = (time.monotonic(), self._dsh_peers_cache[1])
+            finally:
+                self._dsh_peers_fetching = False
+
+        threading.Thread(target=_bg, daemon=True, name="skyboard-peers-cache").start()
+
+    def _on_peers_refreshed(self) -> None:
+        if not self.palette.isVisible():
+            return
+        cur = self.palette.input.toPlainText().lower()
+        if cur.startswith("/peers "):
+            self.palette.refresh_completions()
+
+    def _on_mailbox_new_mail(self, mail: dict[str, Any], _unread: int, batch_count: int) -> None:
+        """Non-intrusive corner toast on incoming mail; never grabs _agent_lock or overwrites HUD banner."""
+        snd = sender_display(mail)
+        prev = mail_preview(mail, 36)
+        extra = f" (+{batch_count - 1})" if batch_count > 1 else ""
+        self.sig.mailbox_toast.emit(f"📬 {snd}: {prev}{extra}")
+
+    def _on_mailbox_unread_changed(self, _unread: int) -> None:
+        if self.palette.isVisible():
+            self.palette.update_base_status(self._build_palette_status())
+
+    def _build_palette_status(self) -> str:
+        cua_s = "CUA在线" if self.cua.ready else "CUA离线"
+        soft_k = int((self.cfg.get("general") or {}).get("context_soft_limit_tokens") or 65536) / 1000.0
+        tok_s = (
+            f"tok {self.agent.last_prompt_tokens / 1000:.1f}k/{soft_k:.0f}k · 缓{int(self.agent.total_cached_tokens * 100 / max(1, self.agent.total_prompt_tokens))}%"
+            if self.agent.total_prompt_tokens
+            else f"新对话(上限{soft_k:.0f}k)"
+        )
+        unread = self.mailbox.unread_count()
+        mail_tag = f" · 📬 {unread}" if unread > 0 else ""
+        return (
+            f"{self.agent.provider_name}({self.agent.provider.model}) · {cua_s} · {tok_s}{mail_tag} · "
+            f"Shift+Enter / \\+Enter 换行 · ↓回答 ↑输入 · /命令"
+        )
+
     def open_summon(self) -> None:
+        self.mailbox.mark_human_active()
         self.av.disarm_watch()
         self.av.set_summon_open(True)
         self.summon_open = True
@@ -1067,17 +1345,7 @@ class SkyboardController:
             self.overlay.set_banner_text(self._last_banner_title, self._last_banner_detail)
         self.overlay.set_summon_active(True)
 
-        cua_s = "CUA在线" if self.cua.ready else "CUA离线"
-        soft_k = int((self.cfg.get("general") or {}).get("context_soft_limit_tokens") or 65536) / 1000.0
-        tok_s = (
-            f"tok {self.agent.last_prompt_tokens / 1000:.1f}k/{soft_k:.0f}k · 缓{int(self.agent.total_cached_tokens * 100 / max(1, self.agent.total_prompt_tokens))}%"
-            if self.agent.total_prompt_tokens
-            else f"新对话(上限{soft_k:.0f}k)"
-        )
-        st = (
-            f"{self.agent.provider_name}({self.agent.provider.model}) · {cua_s} · {tok_s} · "
-            f"Shift+Enter / \\+Enter 换行 · ↓回答 ↑输入 · /命令"
-        )
+        st = self._build_palette_status()
         self.catcher.activate_catcher()
         self.palette.summon(st, anchor_y=self.overlay.banner_bottom_y())
 
@@ -1145,6 +1413,7 @@ class SkyboardController:
         QTimer.singleShot(350, QApplication.quit)
 
     def on_command_submitted(self, text: str) -> None:
+        self.mailbox.mark_human_active()
         self.summon_open = False
         self.av.set_summon_open(False)
         self.catcher.deactivate_catcher()
@@ -1172,8 +1441,10 @@ class SkyboardController:
             st = self._runtime_stats()
             tm = st.get("telemetry") or {}
             gn = tm.get("gate_net") or {}
+            unread = self.mailbox.unread_count()
+            mail_s = f" · 📬 {unread}" if unread > 0 else ""
             self.overlay.show_transient_toast(
-                f"{st['provider']}({st['model']}) · tok {st['last_prompt_tokens']/1000:.1f}k/{st['soft_limit_tokens']/1000:.0f}k · 缓{st['cache_hit_pct']}% · 压缩{st['compactions']}次",
+                f"{st['provider']}({st['model']}) · tok {st['last_prompt_tokens']/1000:.1f}k/{st['soft_limit_tokens']/1000:.0f}k · 缓{st['cache_hit_pct']}% · 压缩{st['compactions']}次{mail_s}",
                 f"感知: {st['perception']} | 日志:{tm.get('events',0)}ev/{tm.get('feedback',0)}fb 门控更新:{gn.get('n_updates',0)}",
             )
             return
@@ -1258,27 +1529,175 @@ class SkyboardController:
                     self.overlay.show_transient_toast(f"切换失败: {str(e)[:50]}", "")
             return
         if low.startswith("/dsh"):
-            msg = text[4:].strip()
+            raw_msg = text[4:].strip()
+            target_sid = ""
+            msg = raw_msg
+            if raw_msg.startswith("@"):
+                parts = raw_msg[1:].split(None, 1)
+                target_sid = parts[0].strip() if parts else ""
+                msg = parts[1].strip() if len(parts) > 1 else ""
             if not msg:
                 bi = self.host.memory.bridge_info() if (self.host.memory and hasattr(self.host.memory, "bridge_info")) else {}
+                tgt_hint = target_sid or bi.get("session_title") or bi.get("session_id") or "未绑定（先 /bind）"
                 self.overlay.show_transient_toast(
-                    "用法: /dsh <发给主控 DSH 会话的消息>",
-                    f"当前绑定: {bi.get('session_title') or bi.get('session_id') or '未绑定（先 /bind）'}",
+                    "用法: /dsh [@设备名] <消息>",
+                    f"目标: {tgt_hint}",
                 )
                 return
             if self.host.memory is None or not hasattr(self.host.memory, "send_to_dsh"):
                 self.overlay.show_transient_toast("未启用记忆/DSH 联动插件", "")
                 return
-            self.overlay.set_busy("📡 正在发送给绑定的主控 DSH 会话...")
+            self.overlay.set_busy(f"📡 正在发送给 {target_sid or '绑定的主控 DSH 会话'}...")
 
             def _bg_dsh():
-                r = self.host.memory.send_to_dsh(msg)
+                r = self.host.memory.send_to_dsh(msg, target_session=target_sid, mode="queue")
                 if r.get("ok"):
-                    self.sig.transient_toast.emit("✓ 已发给绑定的 DSH 会话", msg[:68])
+                    self.sig.transient_toast.emit(f"✓ 已发给 {target_sid or '绑定的 DSH 会话'}", msg[:68])
                 else:
                     self.sig.transient_toast.emit(f"发送失败: {str(r.get('error') or '')[:60]}", "请检查 /bind 与 dsh_bridge 配置")
 
             threading.Thread(target=_bg_dsh, daemon=True).start()
+            return
+        if low == "/steer" or low.startswith("/steer "):
+            raw_msg = text[6:].strip()
+            target_sid = ""
+            msg = raw_msg
+            if raw_msg.startswith("@"):
+                parts = raw_msg[1:].split(None, 1)
+                target_sid = parts[0].strip() if parts else ""
+                msg = parts[1].strip() if len(parts) > 1 else ""
+            if not msg:
+                bi = self.host.memory.bridge_info() if (self.host.memory and hasattr(self.host.memory, "bridge_info")) else {}
+                tgt_hint = target_sid or bi.get("session_title") or bi.get("session_id") or "未绑定（先 /bind）"
+                self.overlay.show_transient_toast(
+                    "用法: /steer [@设备名] <插话内容>",
+                    f"目标: {tgt_hint}",
+                )
+                return
+            if self.host.memory is None or not hasattr(self.host.memory, "send_to_dsh"):
+                self.overlay.show_transient_toast("未启用记忆/DSH 联动插件", "")
+                return
+            self.overlay.set_busy(f"⚡ 正在向 {target_sid or '绑定 DSH 会话'} 插话...")
+
+            def _bg_steer():
+                r = self.host.memory.send_to_dsh(msg, target_session=target_sid, mode="steer")
+                if r.get("ok"):
+                    self.sig.transient_toast.emit(f"✓ 已插话至 {target_sid or '绑定 DSH 会话'}", msg[:68])
+                else:
+                    self.sig.transient_toast.emit(f"插话失败: {str(r.get('error') or '')[:60]}", "请检查 /bind 与 dsh_bridge 配置")
+
+            threading.Thread(target=_bg_steer, daemon=True).start()
+            return
+        if low == "/subagent" or low.startswith("/subagent "):
+            task = text[9:].strip()
+            if not task:
+                self.overlay.show_transient_toast("用法: /subagent <交给绑定会话子代理的任务>", "结果完成后自动送达邮箱")
+                return
+            if self.host.memory is None or not hasattr(self.host.memory, "spawn_dsh_subagent"):
+                self.overlay.show_transient_toast("未启用记忆/DSH 联动插件", "")
+                return
+            self.overlay.set_busy("🚀 正在启动绑定 DSH 子代理...")
+
+            def _bg_sub():
+                r = self.host.memory.spawn_dsh_subagent(task, description=task[:28])
+                if r.get("ok"):
+                    cname = str(r.get("name") or r.get("childSessionId") or "")[:24]
+                    self.sig.transient_toast.emit(f"✓ 已启动子代理: {cname}", "后台运行中，结果完成后自动送达邮箱")
+                else:
+                    self.sig.transient_toast.emit(f"启动子代理失败: {str(r.get('error') or '')[:60]}", "请检查 /bind 与 dsh_bridge 配置")
+
+            threading.Thread(target=_bg_sub, daemon=True).start()
+            return
+        if low == "/sessions" or low.startswith("/sessions "):
+            q = text[9:].strip()
+            if self.host.memory is None or not hasattr(self.host.memory, "list_dsh_sessions"):
+                self.overlay.show_transient_toast("未启用记忆/DSH 联动插件", "")
+                return
+            self.overlay.set_busy("🔍 正在获取活跃 DSH 会话...")
+
+            def _bg_sessions():
+                r = self.host.memory.list_dsh_sessions(query=q, limit=12)
+                if not r.get("ok", True):
+                    self.sig.transient_toast.emit(f"获取会话失败: {str(r.get('error') or '')[:60]}", "")
+                    return
+                items = list(r.get("sessions") or r.get("items") or [])
+                if not q:
+                    self._dsh_sessions_cache = (time.monotonic(), items)
+                if not items:
+                    self.sig.transient_toast.emit("未找到匹配的活跃 DSH 会话", q[:50])
+                    return
+                cur_sid = str((self.cfg.get("dsh_bridge") or {}).get("session_id") or "")
+                lines: list[str] = []
+                for s in items[:10]:
+                    sid = str(s.get("sessionId") or s.get("id") or "")
+                    title = str(s.get("title") or "(无标题)").strip()
+                    ws = str(s.get("workspaceTitle") or s.get("cwd") or s.get("workspacePath") or "").strip()
+                    ws_short = Path(ws).name if ("/" in ws or "\\" in ws) else ws[:16]
+                    dot = "● 运行中" if s.get("running") else "○ 空闲"
+                    mark = " [已绑定]" if sid == cur_sid else ""
+                    ws_tag = f" · {ws_short}" if ws_short else ""
+                    lines.append(f"{dot}  `{sid[:12]}`  {title[:36]}{ws_tag}{mark}")
+                lines.append("\n输入 `/bind <id>` 可切换绑定会话")
+                head = f"DSH 活跃会话 ({len(items)})" + (f" · 筛选: {q}" if q else "")
+                self.sig.peer_present.emit([], head, "\n".join(lines), False)
+
+            threading.Thread(target=_bg_sessions, daemon=True).start()
+            return
+        if low == "/peers" or low.startswith("/peers "):
+            grp = text[6:].strip()
+            if self.host.memory is None or not hasattr(self.host.memory, "list_dsh_peers"):
+                self.overlay.show_transient_toast("未启用记忆/DSH 联动插件", "")
+                return
+            self.overlay.set_busy("🔍 正在查询在线设备...")
+
+            def _bg_peers():
+                r = self.host.memory.list_dsh_peers(group=grp)
+                if not r.get("ok", True):
+                    self.sig.transient_toast.emit(f"获取设备失败: {str(r.get('error') or '')[:60]}", "")
+                    return
+                items = list(r.get("peers") or r.get("mailboxes") or [])
+                if not grp:
+                    self._dsh_peers_cache = (time.monotonic(), items)
+                if not items:
+                    self.sig.transient_toast.emit("暂无已注册设备", grp[:40])
+                    return
+                self_id = str(r.get("selfMailboxId") or self.mailbox.mailbox_id())
+                active_id = str(r.get("activeMailboxId") or "")
+                lines: list[str] = []
+                for m in items[:12]:
+                    mid = str(m.get("mailboxId") or "")
+                    dot = "● 在线" if m.get("online") else "○ 离线"
+                    flags: list[str] = []
+                    if m.get("isSelf") or mid == self_id:
+                        flags.append("本机")
+                    if active_id and mid == active_id:
+                        flags.append("活跃")
+                    parts = [f"{dot}  `{mid}`" + (f" ({'·'.join(flags)})" if flags else "")]
+                    bsid = str(m.get("boundSessionId") or "").strip()
+                    if bsid:
+                        parts.append(f"会话 `{bsid[:10]}`")
+                    act = str(m.get("lastHumanActiveAt") or m.get("lastSeenAt") or "").strip()
+                    if act:
+                        try:
+                            from datetime import datetime as _dt
+
+                            dt_local = _dt.fromisoformat(act.replace("Z", "+00:00")).astimezone()
+                            parts.append(dt_local.strftime("%H:%M") if dt_local.strftime("%Y-%m-%d") == time.strftime("%Y-%m-%d") else dt_local.strftime("%m-%d"))
+                        except Exception:
+                            if len(act) >= 16:
+                                parts.append(act[11:16] if act[:10] == time.strftime("%Y-%m-%d") else act[5:10])
+                    unread = int(m.get("unreadCount") or 0)
+                    if unread > 0:
+                        parts.append(f"未读 {unread}")
+                    lines.append(" · ".join(parts))
+                lines.append("\n输入 `/dsh @<设备名> <消息>` 可向其它设备传话")
+                head = f"在线设备 ({sum(1 for x in items if x.get('online'))}/{len(items)})" + (f" · {grp}" if grp else "")
+                self.sig.peer_present.emit([], head, "\n".join(lines), False)
+
+            threading.Thread(target=_bg_peers, daemon=True).start()
+            return
+        if low == "/mail" or low.startswith("/mail "):
+            self._handle_slash_mail(text[5:].strip())
             return
         if low.startswith("/bind"):
             arg = text[5:].strip()
@@ -1334,6 +1753,101 @@ class SkyboardController:
         else:
             ev = "steer" if self.agent.step_count > 0 else "prompt"
             self._start_turn(ev, text, bgr, cur_hwnd, cur_title, strokes, delta_timeline=delta_tl, storyboards=sb_sheets)
+
+    def _handle_slash_mail(self, arg: str) -> None:
+        raw = (arg or "").strip()
+        low = raw.lower()
+        today = time.strftime("%Y-%m-%d")
+
+        def _short_ts(ts_val: str) -> str:
+            if ts_val.startswith(today) and len(ts_val) >= 16:
+                return ts_val[11:16]
+            return ts_val[5:10] if len(ts_val) >= 10 else ""
+
+        if low == "ack" or low.startswith("ack "):
+            target_id = raw[3:].strip()
+            if target_id:
+                res = self.mailbox.ack_messages(mail_ids=[target_id], sync_remote_ack=True)
+            else:
+                res = self.mailbox.ack_messages(all_messages=True, sync_remote_ack=True)
+            cnt = int(res.get("acked_count") or 0)
+            if res.get("not_found"):
+                self.overlay.show_transient_toast(f"未找到邮件: {target_id[:20]}", "")
+            elif cnt > 0:
+                self.overlay.show_transient_toast(f"✓ 已标记 {cnt} 封邮件已读", "")
+            else:
+                self.overlay.show_transient_toast("📬 邮箱已是最新，无未读邮件", "")
+            return
+
+        if low.startswith("read "):
+            mid = raw[5:].strip()
+            res = self.mailbox.read_message(mid, mark_read=True, sync_remote_ack=True)
+            if not res.get("ok"):
+                self.overlay.show_transient_toast(f"读取失败: {str(res.get('error') or '')[:60]}", "")
+                return
+            mail = res["mail"]
+            snd = sender_display(mail)
+            subj = str(mail.get("subject") or "").strip()
+            origin = "子代理" if mail.get("originKind") == "subagent" else "会话"
+            sid_short = short_mail_id(mail["id"])
+            head = f"📬 {snd} ({origin})" + (f" · {subj}" if subj else "")
+            meta_parts: list[str] = [f"ID: `{sid_short}`", f"时间: {mail.get('ts', '')[:19]}"]
+            if mail.get("fromWorkspace"):
+                meta_parts.append(f"工作区: {Path(str(mail['fromWorkspace'])).name}")
+            if mail.get("parentSessionId"):
+                meta_parts.append(f"父会话: `{str(mail['parentSessionId'])[:10]}`")
+            body = str(mail.get("text") or "").strip() or "(空正文)"
+            footer = f"\n\n---\n{' · '.join(meta_parts)}\n回信: `/mail reply {sid_short} <内容>`"
+            detail = body + footer
+            self._last_banner_title = head
+            self._last_banner_detail = detail
+            self.overlay.set_present([], head, detail, transient=False)
+            return
+
+        if low == "reply" or low.startswith("reply "):
+            parts = raw[5:].strip().split(None, 1)
+            if len(parts) < 2:
+                self.overlay.show_transient_toast("用法: /mail reply <mail_id> <回信内容>", "自动原路回信给原会话或子代理")
+                return
+            if self.host.memory is None or not hasattr(self.host.memory, "reply_to_mail"):
+                self.overlay.show_transient_toast("未启用记忆/DSH 联动插件", "")
+                return
+            mid, msg = parts[0].strip(), parts[1].strip()
+            self.overlay.set_busy("📮 正在原路回信...")
+
+            def _bg_reply():
+                r = self.host.memory.reply_to_mail(mid, msg, mode="queue", target="sender", mailbox=self.mailbox)
+                if r.get("ok"):
+                    dest = str(r.get("routed_to") or "")[:16]
+                    self.sig.transient_toast.emit(f"✓ 已原路回信至 {dest}", msg[:64])
+                else:
+                    self.sig.transient_toast.emit(f"回信失败: {str(r.get('error') or '')[:60]}", "")
+
+            threading.Thread(target=_bg_reply, daemon=True).start()
+            return
+
+        # `/mail` (unread) or `/mail all` (recent)
+        show_all = low == "all" or low.startswith("all ")
+        items = self.mailbox.list_messages(unread_only=not show_all, limit=12)
+        if not items:
+            empty_msg = "📬 邮箱为空" if show_all else "📬 暂无未读邮件（输入 /mail all 查看历史）"
+            self.overlay.show_transient_toast(empty_msg, "")
+            return
+        lines: list[str] = []
+        for m in items[:10]:
+            dot = "●" if not m.get("read") else "○"
+            short_id = short_mail_id(m["id"])
+            snd = sender_display(m)
+            ts_s = _short_ts(str(m.get("ts") or ""))
+            prev = mail_preview(m, 56)
+            lines.append(f"{dot} `{short_id}`  **{snd}** ({ts_s}) — {prev}")
+        lines.append("\n`/mail read <id>` 读全文 · `/mail reply <id> <内容>` 回信 · `/mail ack` 全标已读")
+        unread = self.mailbox.unread_count()
+        head = f"📬 邮箱（最近 {len(items)} 封，未读 {unread}）" if show_all else f"📬 未读邮件 ({unread})"
+        detail = "\n".join(lines)
+        self._last_banner_title = head
+        self._last_banner_detail = detail
+        self.overlay.set_present([], head, detail, transient=False)
 
     def on_auto_advance(self) -> None:
         if not self.auto_watch or self.summon_open or self.agent.step_count == 0:
@@ -1534,7 +2048,7 @@ class SkyboardController:
         # Keep error banner visible (non-transient) so user can read it or summon to inspect/copy!
         self.overlay.set_present(self.overlay.annotations, title, detail, transient=False)
 
-    # --- Peer-Link Server Handlers (Slow-Brain DSH -> Fast-Brain Skyboard) ---
+    # --- Peer-Link Server Handlers (DSH session -> Skyboard) ---
 
     def _on_peer_present(self, annotations: list, title: str, detail: str, transient: bool) -> None:
         self._last_banner_title = title
@@ -1613,7 +2127,38 @@ class SkyboardController:
             if (self.host.memory is not None and hasattr(self.host.memory, "bridge_info"))
             else {}
         )
+        st["mailbox"] = self.mailbox.status_info()
         return st
+
+    def _peer_get_mailbox(self, unread_only: bool, limit: int) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "mailbox_id": self.mailbox.mailbox_id(),
+            "unread_count": self.mailbox.unread_count(),
+            "total_count": self.mailbox.total_count(),
+            "messages": self.mailbox.list_messages(unread_only=unread_only, limit=limit),
+        }
+
+    def _peer_handle_mailbox_push(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Receive real-time DSH mailbox push: persist + corner toast only (zero agent lock / zero screenshot)."""
+        if not isinstance(body, dict):
+            return {"ok": False, "error": "Invalid mail payload"}
+        raw_mail = body.get("mail") if isinstance(body.get("mail"), dict) else body
+        if not isinstance(raw_mail, dict):
+            return {"ok": False, "error": "Invalid mail envelope"}
+        has_content = bool(
+            str(raw_mail.get("text") or raw_mail.get("body") or raw_mail.get("message") or raw_mail.get("subject") or "").strip()
+        )
+        if not has_content:
+            return {"ok": False, "error": "Empty mail envelope (missing mail.text/subject)"}
+        env, is_new = self.mailbox.ingest(raw_mail, notify=True)
+        return {
+            "ok": True,
+            "mailboxId": str(body.get("mailboxId") or self.mailbox.mailbox_id()),
+            "mail_id": env["id"],
+            "duplicate": not is_new,
+            "unread_count": self.mailbox.unread_count(),
+        }
 
     def _peer_get_history(self, limit: int) -> dict[str, Any]:
         return {
@@ -1664,12 +2209,17 @@ class SkyboardController:
                 new_cfg = patch_config_key(new_cfg, "dsh_bridge.session_title", str(body["session_title"]).strip())
             if "peer_label" in body and body["peer_label"] is not None:
                 new_cfg = patch_config_key(new_cfg, "dsh_bridge.peer_label", str(body["peer_label"]).strip())
+            if "mailbox_poll_sec" in body and body["mailbox_poll_sec"] is not None:
+                new_cfg = patch_config_key(new_cfg, "dsh_bridge.mailbox_poll_sec", float(body["mailbox_poll_sec"]))
+            if "mailbox_callback_url" in body and body["mailbox_callback_url"] is not None:
+                new_cfg = patch_config_key(new_cfg, "dsh_bridge.mailbox_callback_url", str(body["mailbox_callback_url"]).strip())
             if "enabled" in body:
                 new_cfg = patch_config_key(new_cfg, "dsh_bridge.enabled", bool(body["enabled"]))
             save_config(self.config_path, new_cfg)
             loaded = load_config(self.config_path)
             if self.host.memory is not None and hasattr(self.host.memory, "apply_config"):
                 self.host.memory.apply_config(loaded)
+            self.mailbox.apply_config(loaded)
             self.cfg = loaded
             self.tool_ctx.cfg = loaded
             self.agent.cfg = loaded
@@ -1690,10 +2240,25 @@ class SkyboardController:
         return dict(box.get("result") or {"ok": False, "error": "no result"})
 
     def _peer_handle_message(self, body: dict[str, Any]) -> dict[str, Any]:
+        mode = str(body.get("mode") or "chat").strip().lower()
+        if mode == "mail":
+            raw_mail = body.get("mail") if isinstance(body.get("mail"), dict) else body
+            if not isinstance(raw_mail, dict):
+                return {"ok": False, "error": "Invalid mail payload"}
+            if not str(raw_mail.get("text") or raw_mail.get("body") or raw_mail.get("message") or raw_mail.get("subject") or "").strip():
+                return {"ok": False, "error": "Empty mail envelope (missing mail.text/subject)"}
+            env, is_new = self.mailbox.ingest(raw_mail, notify=True)
+            return {
+                "ok": True,
+                "mode": "mail",
+                "mail_id": env["id"],
+                "duplicate": not is_new,
+                "unread_count": self.mailbox.unread_count(),
+            }
+
         text = str(body.get("text") or body.get("message") or "").strip()
         if not text:
             return {"ok": False, "error": "Empty message text"}
-        mode = str(body.get("mode") or "chat").strip().lower()
         sender = str(body.get("from") or "dsh").strip() or "dsh"
         silent = bool(body.get("silent", False))
         sync = bool(body.get("sync", True))
@@ -1786,6 +2351,7 @@ class SkyboardController:
     def shutdown(self) -> None:
         self._cfg_timer.stop()
         self.overlay.uninstall_wheel_hook()
+        self.mailbox.stop()
         self.peer_link.stop()
         self.config_ui.stop()
         self.av.stop()

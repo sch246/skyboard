@@ -6,7 +6,9 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import shutil
+import socket
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -90,6 +92,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "session_title": "",
         "auth_token_env": "",
         "peer_label": "skyboard",
+        "mailbox_group": "skyboard",
+        "mailbox_poll_sec": 12.0,
+        "mailbox_callback_url": "",
     },
     "peer_link": {
         "enabled": True,
@@ -163,6 +168,12 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
                 errs.append(f"providers.{name}.base_url is required")
             if p.get("kind") != "relay" and not p.get("model"):
                 errs.append(f"providers.{name}.model is required")
+
+    dsh = cfg.get("dsh_bridge")
+    if isinstance(dsh, dict) and "mailbox_poll_sec" in dsh:
+        poll = dsh.get("mailbox_poll_sec")
+        if isinstance(poll, bool) or not isinstance(poll, (int, float)) or poll < 0 or poll > 600:
+            errs.append("dsh_bridge.mailbox_poll_sec must be between 0 and 600")
     return errs
 
 
@@ -299,6 +310,32 @@ def resolve_api_key(prov: dict[str, Any], root: Path | None = None) -> str:
         if val:
             return val
     return ""
+
+
+def resolve_peer_label(cfg: dict[str, Any], hostname: str | None = None) -> str:
+    """Resolve stable collision-free Skyboard peer label / mailbox ID.
+
+    - Explicit concrete labels (e.g. ``skyboard-laptop``) are preserved verbatim.
+    - Empty or generic ``"skyboard"`` (case-insensitive) derives ``skyboard-<sanitized-hostname>``.
+    """
+    dsh = (cfg or {}).get("dsh_bridge") or {}
+    raw = str(dsh.get("peer_label") or "").strip()
+    if raw and raw.lower() != "skyboard":
+        return raw
+    host = (hostname if hostname is not None else socket.gethostname() or "").strip()
+    sanitized = re.sub(r"[^a-z0-9]+", "-", host.lower()).strip("-")
+    if len(sanitized) > 24:
+        sanitized = sanitized[:24].rstrip("-")
+    if not sanitized:
+        sanitized = "local"
+    return f"skyboard-{sanitized}"
+
+
+def resolve_mailbox_group(cfg: dict[str, Any]) -> str:
+    """Return normalized logical mailbox group name (defaults to ``"skyboard"``)."""
+    dsh = (cfg or {}).get("dsh_bridge") or {}
+    grp = str(dsh.get("mailbox_group") or "").strip()
+    return grp or "skyboard"
 
 
 def get_config_key(cfg: dict[str, Any], dotted_key: str, default: Any = None) -> Any:

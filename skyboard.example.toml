@@ -78,11 +78,14 @@ local_dir = "state/memory"
 
 [dsh_bridge]
 enabled = false
-bus_url = ""                   # e.g. "http://127.0.0.1:3082/api/session-bus" or remote Tailscale URL
+bus_url = ""                   # e.g. "http://127.0.0.1:<port>/api/session-bus" or remote Tailscale URL
 session_id = ""                # bound DSH session id (switchable live via /bind or POST /api/bind)
 session_title = ""             # display title of bound DSH session
-peer_label = "skyboard"        # sender label shown in DSH session-bus messages
+peer_label = "skyboard"        # sender label & DSH mailboxId ("" or "skyboard" auto-derives skyboard-<hostname>; explicit e.g. "skyboard-laptop" kept)
+mailbox_group = "skyboard"     # logical group for active:<group> / group:<group> routing & /peers discovery
 auth_token_env = ""            # optional bearer token env var for DSH
+mailbox_poll_sec = 12.0        # background pull interval for unread DSH mailbox messages (0 = push-only + 30s heartbeat)
+mailbox_callback_url = ""      # optional explicit push callback URL (blank auto-discovers loopback or Tailscale/LAN IP when peer token is set)
 
 [peer_link]
 enabled = true                 # zero-dep HTTP peer server for DSH -> Skyboard chat, status & 233 reboot

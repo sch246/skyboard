@@ -4,7 +4,7 @@ Windows 10/11 Bidirectional Screen Canvas & Smooth Auto-Fade HUD:
 - ColorKeyOverlay: WDA_EXCLUDEFROMCAPTURE (0x11) + LWA_COLORKEY click-through layer rendering:
   * AI's red/green circles, boxes, arrows, callouts, and top-center anti-occlusion banner;
   * User's vivid cyan freehand sketch strokes (drawn live during Summon/Sketch mode);
-  * Smooth whole-window alpha fade-out (LWA_COLORKEY | LWA_ALPHA) for transient toasts (e.g. Double-Esc cleared!).
+  * Smooth whole-window alpha fade-out (LWA_COLORKEY | LWA_ALPHA) for transient toasts (e.g. Double-RShift cleared!).
 - SketchCatcher: WDA_EXCLUDEFROMCAPTURE + LWA_ALPHA (subtle 5% tint) full-screen non-activating mouse catcher
   shown ONLY during Summon-Sketch mode so the user can sketch anywhere while typing in CommandPalette,
   right-click to undo a stroke, or toggle passthrough (or hold Alt) to interact with desktop windows underneath!
@@ -461,6 +461,10 @@ class ColorKeyOverlay(QWidget):
         self._current_alpha: int = 255
         self._summon_active: bool = False
 
+        # Non-intrusive top-right corner toast (e.g. incoming mail alert; never overwrites main HUD banner)
+        self._corner_toast_text: str = ""
+        self._corner_toast_deadline: float = 0.0
+
         # Configurable zero-hook key detectors
         self._summon_det = _TapDetector(summon_key, self.double_tap_sec)
         self._panic_det = _TapDetector(panic_key, self.double_tap_sec)
@@ -700,12 +704,26 @@ class ColorKeyOverlay(QWidget):
             self._ann_born_ts = 0.0
             self._ann_expire_ts = 0.0
             self.user_strokes = []
+            self._corner_toast_text = ""
+            self._corner_toast_deadline = 0.0
         self.busy_text = ""
         self.top_toast = top_toast
         self.detail_line = detail_line
         self._banner_scroll_y = 0
         self._set_layer_alpha(255)
         self._fade_deadline = time.monotonic() + self.default_fade_sec
+        self.update()
+
+    def show_corner_toast(self, text: str, *, duration_ms: int | None = None) -> None:
+        """Show a sleek auto-fading corner notification (<= 2.0s) without touching the top HUD main banner."""
+        msg = " ".join((text or "").split()).strip()
+        if not msg:
+            return
+        dur = (float(duration_ms) / 1000.0) if duration_ms is not None else min(self.default_fade_sec, 2.0)
+        dur = max(0.5, min(2.0, dur))
+        self._corner_toast_text = msg
+        self._corner_toast_deadline = time.monotonic() + dur
+        self._set_layer_alpha(255)
         self.update()
 
     def _get_sub_doc(self, sub_line: str, text_w: int, font: QFont) -> QTextDocument:
@@ -861,7 +879,13 @@ class ColorKeyOverlay(QWidget):
             self._layer_born_ts.clear()
             self.update()
 
-        # Smooth auto-fade for transient toasts
+        # Auto-expire non-intrusive corner toast (never touches main HUD banner or layer alpha)
+        if self._corner_toast_deadline > 0.0 and now >= self._corner_toast_deadline:
+            self._corner_toast_deadline = 0.0
+            self._corner_toast_text = ""
+            self.update()
+
+        # Smooth auto-fade for transient toasts (never fade the whole layer while a corner toast is visible)
         if self._fade_deadline > 0.0:
             rem = self._fade_deadline - now
             if rem <= 0.0:
@@ -870,6 +894,8 @@ class ColorKeyOverlay(QWidget):
                 self.detail_line = ""
                 self._set_layer_alpha(255)
                 self.update()
+            elif self._corner_toast_text:
+                self._set_layer_alpha(255)
             elif rem < self._fade_duration and not self.annotations and not self.script_layers and not self.user_strokes:
                 frac = max(0.0, min(1.0, rem / self._fade_duration))
                 self._set_layer_alpha(int(255 * frac))
@@ -1108,6 +1134,31 @@ class ColorKeyOverlay(QWidget):
                 p.setFont(QFont("Microsoft YaHei UI", 8))
                 p.setPen(QColor("#38BDF8"))
                 p.drawText(footer_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, hint)
+            p.restore()
+
+        # 4. Non-intrusive top-right corner toast (e.g. incoming mail alert; solid rect -> zero colorkey fringing)
+        if self._corner_toast_text:
+            cf = QFont("Microsoft YaHei UI", 9)
+            cfm = QFontMetrics(cf)
+            max_cw = max(180, min(360, self.width() // 3))
+            elided = cfm.elidedText(self._corner_toast_text, Qt.TextElideMode.ElideRight, max_cw - 24)
+            cw = min(max_cw, cfm.horizontalAdvance(elided) + 24)
+            ch = 30.0
+            cx = float(self.width()) - float(cw) - 16.0
+            cy = 12.0
+            if layout is not None:
+                b_rect: QRectF = layout["box_rect"]
+                if cx < b_rect.right() + 12.0:
+                    cy = b_rect.bottom() + 6.0
+            c_rect = QRectF(cx, cy, float(cw), ch)
+            p.setPen(QPen(QColor("#38BDF8"), 1))
+            p.setBrush(QBrush(QColor(15, 23, 42)))
+            p.drawRect(c_rect)
+            p.save()
+            p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+            p.setFont(cf)
+            p.setPen(QColor(226, 232, 240))
+            p.drawText(QRectF(cx + 10.0, cy, float(cw) - 20.0, ch), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
             p.restore()
         p.end()
 
@@ -1641,6 +1692,17 @@ class CommandPalette(QWidget):
         self.input.setPlaceholderText(
             "输入回复（Shift+Enter 或 \\+Enter 换行）、/ 命令补全、↓ 回答历史、↑ 输入历史，或圈画"
         )
+
+    def update_base_status(self, status_text: str) -> None:
+        """Quietly refresh status bar text (e.g. unread mail badge) without disturbing input or open popups."""
+        self._base_status_text = status_text
+        if self.isVisible() and not self._list_mode:
+            self.status_label.setText(status_text)
+
+    def refresh_completions(self) -> None:
+        """Re-run slash completion in place when async cache data arrives."""
+        if self.isVisible() and self._get_input_text().startswith("/"):
+            self._on_text_changed()
 
     def ensure_focus(self):
         if not self.isVisible():

@@ -52,6 +52,10 @@ class PluginHost:
         self.loaded: list[PluginManifest] = []
         self.errors: dict[str, str] = {}
         self.memory: Any = None  # registered by memory plugin
+        self.mailbox: Any = None  # local persistent mailbox service
+
+    def register_mailbox(self, mailbox: Any) -> None:
+        self.mailbox = mailbox
 
     def register_tool(
         self,

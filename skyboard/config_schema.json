@@ -337,7 +337,7 @@
       "group": "dsh_bridge",
       "type": "string",
       "label": "DSH Session Bus URL",
-      "description": "例如 http://127.0.0.1:3082/api/session-bus 或 Tailscale HTTPS 网关地址",
+      "description": "例如 http://127.0.0.1:<port>/api/session-bus 或 Tailscale HTTPS 网关地址",
       "default": ""
     },
     {
@@ -352,9 +352,36 @@
       "key": "dsh_bridge.peer_label",
       "group": "dsh_bridge",
       "type": "string",
-      "label": "本机名称标签",
-      "description": "发消息到 DSH 会话时显示的来源名（如 skyboard-win6）。",
+      "label": "本机名称与邮箱 ID",
+      "description": "留空或填 skyboard 时自动按主机名派生防撞名（如 skyboard-desktop）；显式填写具体名（如 skyboard-laptop）则原样保留。",
       "default": "skyboard"
+    },
+    {
+      "key": "dsh_bridge.mailbox_group",
+      "group": "dsh_bridge",
+      "type": "string",
+      "label": "多设备逻辑分组",
+      "description": "同组设备支持 active:<组名>（自动找最近活跃机）、group:<组名> 广播及 /peers 互见（默认 skyboard）。",
+      "default": "skyboard"
+    },
+    {
+      "key": "dsh_bridge.mailbox_poll_sec",
+      "group": "dsh_bridge",
+      "type": "number",
+      "label": "邮箱后台拉取间隔 (秒，0=仅推送)",
+      "description": "兜底拉取 DSH 未读邮件的间隔秒数（默认 12 秒，网络异常自动退避不刷屏；0 或 >30 秒仍每 ~30 秒轻量心跳续命）。",
+      "default": 12.0,
+      "min": 0,
+      "max": 600,
+      "step": 2
+    },
+    {
+      "key": "dsh_bridge.mailbox_callback_url",
+      "group": "dsh_bridge",
+      "type": "string",
+      "label": "邮箱实时推送回调 URL (可选)",
+      "description": "留空时本机自动直连；跨机且配置 SKYBOARD_PEER_TOKEN 时自动探测 Tailscale/内网 IP，无法判断则退回稳健拉取。",
+      "default": ""
     },
     {
       "key": "peer_link.enabled",

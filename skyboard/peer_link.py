@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-Skyboard Peer-Link HTTP Server (Zero-Dependency Fast-Brain <-> Slow-Brain Bridge).
+Skyboard Peer-Link HTTP Server (Zero-Dependency Bidirectional DSH Bridge).
 
-Enables true event-driven bidirectional communication between a remote/local slow-brain
+Enables true event-driven bidirectional communication between a remote/local DSH session
 (such as a bound DSH session over Tailscale or localhost) and this live Skyboard worker:
   - GET  /api/status            : runtime health, provider/model, KV cache, bound DSH session, last reply
   - GET  /api/history?limit=20  : recent assistant replies & user inputs
   - GET  /api/screen            : fresh cloaked desktop screenshot (JPEG b64) + active window
   - GET  /api/clipboard         : current clipboard snapshot (text/files/image)
-  - POST /api/message           : chat/instruct/notify Skyboard directly (sync reply OR async callback via DSH session-bus!)
+  - POST /api/message           : chat/instruct/notify/mail Skyboard directly (sync reply, async callback, or non-intrusive mailbox)
+  - POST /api/mailbox/push      : receive real-time DSH mailbox push envelopes (persisted without interrupting desktop)
+  - GET  /api/mailbox           : inspect local mailbox unread/recent messages
   - POST /api/command           : remote control (reboot [233], reload, new, provider, set, probe, panic)
   - POST /api/bind              : dynamically bind/unbind a DSH session (persisted to skyboard.toml)
 
@@ -51,6 +53,8 @@ class PeerLinkServer:
         handle_message: Callable[[dict[str, Any]], dict[str, Any]],
         handle_command: Callable[[str, dict[str, Any]], dict[str, Any]],
         handle_bind: Callable[[dict[str, Any]], dict[str, Any]],
+        handle_mailbox_push: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        get_mailbox: Callable[[bool, int], dict[str, Any]] | None = None,
     ):
         self.root = root
         self.cfg = cfg
@@ -61,6 +65,8 @@ class PeerLinkServer:
         self.handle_message = handle_message
         self.handle_command = handle_command
         self.handle_bind = handle_bind
+        self.handle_mailbox_push = handle_mailbox_push
+        self.get_mailbox = get_mailbox
 
         self._lock = threading.Lock()
         self._server: _ReusableThreadingHTTPServer | None = None
@@ -213,6 +219,12 @@ class PeerLinkServer:
                         q = str((qs.get("query") or [""])[0])
                         self._send(200, outer.get_clipboard(sl, ml, q))
                         return
+                    if path == "/api/mailbox" and outer.get_mailbox is not None:
+                        uo_raw = str((qs.get("unread_only") or qs.get("unreadOnly") or ["true"])[0]).strip().lower()
+                        unread_only = uo_raw not in ("0", "false", "no")
+                        limit = max(1, min(100, int((qs.get("limit") or ["20"])[0])))
+                        self._send(200, outer.get_mailbox(unread_only, limit))
+                        return
                     self._send(404, {"ok": False, "error": f"Unknown GET route: {path}"})
                 except Exception as e:
                     self._send(500, {"ok": False, "error": str(e)})
@@ -239,6 +251,13 @@ class PeerLinkServer:
                         return
                     if path == "/api/bind":
                         res = outer.handle_bind(body)
+                        self._send(200 if res.get("ok", True) else 400, res)
+                        return
+                    if path == "/api/mailbox/push":
+                        if outer.handle_mailbox_push is None:
+                            self._send(501, {"ok": False, "error": "mailbox push handler not enabled"})
+                            return
+                        res = outer.handle_mailbox_push(body)
                         self._send(200 if res.get("ok", True) else 400, res)
                         return
                     self._send(404, {"ok": False, "error": f"Unknown POST route: {path}"})
