@@ -377,11 +377,86 @@ def register(host) -> None:
     )
 
     host.register_tool(
+        name="attention",
+        description=(
+            "统一视听注意力积木与等待哨兵（视觉与音频共享同一套 Base 底盘 + Dynamic Overlay 动态叠加语法，按积木 kind 自动分流）：\n"
+            "- action='status'：一次查看当前视觉+音频全部注意力积木、灵敏度、动态底噪与语音策略；\n"
+            "- action='preset'：切换视觉配方(passive/watchful/gaming/quiet)或音频配方(wake_default/wake_with_followup/dictation_relaxed/manual_only)；\n"
+            "- action='add' / 'remove' / 'clear_overlays'：在默认底盘(layer='base')上热叠加(layer='overlay', 支持 ttl_s/once 自动恢复)或移除任意视听积木：\n"
+            "  * 视觉积木：attention_boost / heartbeat / total_change / change_rate / suppress_region(max_rate) / suppress_while_text / text_appear / text_gone；\n"
+            "  * 音频积木：audio_wake_word(action='wake'|'interrupt'|'stop', phrases=[...]) / audio_end_of_turn(silence_debounce_sec) / audio_attention_boost(allow_followup_without_wake) / audio_suppress / audio_voiceprint_gate / audio_energy_spike；\n"
+            "- action='wait'：非阻塞挂起屏幕哨兵，等待文字出现/消失(text, gone, region/near)、画面变化(change)、停稳(settle)或窗口标题(window)；\n"
+            "- action='focus' / 'mute' / 'ambient'：投射高斯注意力焦点(foci)、静音区域(box)或标记常态背景。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "preset", "add", "remove", "clear_overlays", "clear", "wait", "focus", "mute", "ambient"],
+                    "description": "操作类型（默认 status）",
+                },
+                "modality": {
+                    "type": "string",
+                    "enum": ["all", "visual", "audio"],
+                    "description": "目标模态：all(默认，按积木 kind 与 preset 名自动路由) | visual | audio",
+                },
+                "layer": {
+                    "type": "string",
+                    "enum": ["overlay", "base"],
+                    "description": "overlay=动态叠加层(默认，支持 ttl_s/once)；base=修改默认底盘",
+                },
+                "preset": {"type": "string", "description": "视觉或音频预设配方名"},
+                "blocks": {
+                    "type": "array",
+                    "description": "要添加或替换的视听积木列表（每项含 kind 及对应参数，可同批混传视觉与音频积木）",
+                    "items": {"type": "object"},
+                },
+                "remove": {"type": "array", "items": {"type": "string"}, "description": "按 name 移除指定积木"},
+                "persist": {"type": "boolean", "description": "修改 layer='base' 时是否写回 skyboard.toml"},
+                "foci": {"type": "array", "items": {"type": "object"}, "description": "action='focus' 时的 1~4 个高斯焦点 [{x,y,radius,weight,half_life_sec}]"},
+                "box": {"type": "array", "items": {"type": "integer"}, "description": "action='mute' 时的 [x1,y1,x2,y2] 0..1000 静音框"},
+                "clear": {"type": "boolean", "description": "清空旧积木或焦点"},
+                "mode": {"type": "string", "enum": ["change", "settle", "window", "text"], "description": "action='wait' 时的等待模式"},
+                "text": {"type": "string", "description": "action='wait' 时要等待出现或消失的文字"},
+                "gone": {"type": "boolean", "description": "action='wait' 配合 text：false=等出现(默认)，true=等消失"},
+                "region": {"type": "array", "items": {"type": "integer"}, "description": "action='wait' 时的 [x1,y1,x2,y2] 0..1000 位置框"},
+                "near": {"type": "array", "items": {"type": "integer"}, "description": "action='wait' 时的 [x,y] 0..1000 中心点"},
+                "radius": {"type": "integer", "description": "配合 near 的 0..1000 半径（默认 120）"},
+                "window_contains": {"type": "string", "description": "action='wait' 且 mode='window' 时的窗口标题关键字"},
+                "timeout_sec": {"type": "number", "description": "action='wait' 的最长等待秒数（默认 30，最大 180）"},
+            },
+        },
+        handler=lambda args, ctx: ctx.attention(
+            action=str(args.get("action") or "status"),
+            modality=str(args.get("modality") or "all"),
+            layer=str(args.get("layer") or "overlay"),
+            preset=str(args.get("preset") or ""),
+            blocks=list(args.get("blocks") or args.get("add") or []),
+            remove=list(args.get("remove") or []),
+            persist=args.get("persist"),
+            foci=args.get("foci"),
+            box=args.get("box"),
+            clear=bool(args.get("clear", False)),
+            mode=str(args.get("mode") or "change"),
+            text=str(args.get("text") or ""),
+            gone=bool(args.get("gone", False)),
+            region=args.get("region"),
+            near=args.get("near"),
+            radius=int(args.get("radius") or 120),
+            window_contains=str(args.get("window_contains") or ""),
+            timeout_sec=float(args.get("timeout_sec") or 30.0),
+        ),
+        plugin_id="desktop_tools",
+    )
+
+    host.register_tool(
         name="watch_ambient",
         description="把当前屏幕上重复闪烁的背景动画/进度条/视频动态记入常态基线，避免收集流误触发。",
         parameters={"type": "object", "properties": {}},
         handler=lambda _args, ctx: ctx.watch_ambient(),
         plugin_id="desktop_tools",
+        hidden=True,
     )
 
     host.register_tool(
@@ -399,6 +474,7 @@ def register(host) -> None:
         },
         handler=lambda args, ctx: ctx.watch_mute(args.get("box")),
         plugin_id="desktop_tools",
+        hidden=True,
     )
 
     host.register_tool(
@@ -431,6 +507,7 @@ def register(host) -> None:
         },
         handler=lambda args, ctx: ctx.watch_focus(list(args.get("foci") or []), clear=bool(args.get("clear", True))),
         plugin_id="desktop_tools",
+        hidden=True,
     )
 
     host.register_tool(
@@ -463,6 +540,7 @@ def register(host) -> None:
             status=bool(args.get("status", False)),
         ),
         plugin_id="desktop_tools",
+        hidden=True,
     )
 
     host.register_tool(
@@ -538,6 +616,7 @@ def register(host) -> None:
             status=bool(args.get("status", False)),
         ),
         plugin_id="desktop_tools",
+        hidden=True,
     )
 
     host.register_tool(
@@ -610,6 +689,7 @@ def register(host) -> None:
             timeout_sec=float(args.get("timeout_sec") or 30.0),
         ),
         plugin_id="desktop_tools",
+        hidden=True,
     )
 
     host.register_tool(
@@ -656,6 +736,7 @@ def register(host) -> None:
         parameters={"type": "object", "properties": {}},
         handler=lambda _args, ctx: ctx.audio_devices(),
         plugin_id="desktop_tools",
+        hidden=True,
     )
 
     host.register_tool(
@@ -748,6 +829,7 @@ def register(host) -> None:
         parameters={"type": "object", "properties": {}},
         handler=lambda _args, ctx: ctx.audio_inputs(),
         plugin_id="desktop_tools",
+        hidden=True,
     )
 
     host.register_tool(
@@ -852,6 +934,7 @@ def register(host) -> None:
             tone_only=bool(args.get("tone_only", False)),
         ),
         plugin_id="desktop_tools",
+        hidden=True,
     )
 
     host.register_tool(

@@ -29,17 +29,20 @@ from skyboard.drivers.hotkey_engine import (
     parse_hotkey_spec,
 )
 from skyboard.drivers.voice_engine import (
+    AdaptiveVadTracker,
     AudioEndOfTurnBlock,
     AudioPassthroughRouter,
     AudioVoiceprintGateBlock,
     AudioWakeWordBlock,
     VoiceDaemon,
+    VoiceLatencyRecorder,
+    VoiceTurnCoordinator,
     VoiceUtterance,
     VoiceprintStore,
     make_audio_attention_preset,
     phrase_to_kws_line,
 )
-from skyboard.providers import GeminiProvider, OpenAICompatProvider
+from skyboard.providers import GeminiProvider, OpenAICompatProvider, _HttpPool
 
 
 def _tone_pcm16(duration_sec: float = 0.10, amp: float = 0.25, sr: int = 16000, freq: float = 440.0) -> bytes:
@@ -508,6 +511,814 @@ class TestVoiceAttentionAndVoiceprint(unittest.TestCase):
         res_err = asr.transcribe_wav_bytes(tone)
         self.assertFalse(res_err["ok"])
         self.assertTrue(bool(res_err.get("error")))
+
+    def test_dynamic_adaptive_vad_tracks_quiet_and_noisy_mics(self):
+        vad = AdaptiveVadTracker()
+        # 1. Quiet mic (like Blue Snowball): ambient floor ~0.0016, soft speech ~0.0085 (< static 0.012!)
+        for _ in range(20):
+            sp, thr, fl = vad.update_and_classify(0.0016, dynamic=True, fallback_threshold=0.012, snr_ratio=2.4)
+            self.assertFalse(sp)
+        self.assertLess(vad.noise_floor, 0.0025)
+        self.assertLess(thr, 0.0065)
+        sp_soft, _thr2, _fl2 = vad.update_and_classify(0.0085, dynamic=True, fallback_threshold=0.012, snr_ratio=2.4)
+        self.assertTrue(sp_soft)
+        # Drop back to ambient -> exits speech cleanly
+        sp_end, _, _ = vad.update_and_classify(0.0018, dynamic=True, fallback_threshold=0.012, snr_ratio=2.4)
+        self.assertFalse(sp_end)
+
+        # 2. Switch to noisy mic -> reset adapts upward (~0.010 floor -> threshold ~0.024)
+        vad.reset()
+        for _ in range(25):
+            sp_n, thr_n, _ = vad.update_and_classify(0.010, dynamic=True, fallback_threshold=0.012, snr_ratio=2.4)
+        self.assertGreater(vad.noise_floor, 0.008)
+        self.assertGreater(thr_n, 0.018)
+        # Ambient 0.011 must NOT trigger speech on the noisy mic, while 0.035 DOES
+        sp_amb, _, _ = vad.update_and_classify(0.011, dynamic=True, fallback_threshold=0.012, snr_ratio=2.4)
+        self.assertFalse(sp_amb)
+        sp_loud, _, _ = vad.update_and_classify(0.035, dynamic=True, fallback_threshold=0.012, snr_ratio=2.4)
+        self.assertTrue(sp_loud)
+
+    def test_wake_only_silence_commits_promptly_and_no_deadzone_hang(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = copy.deepcopy(DEFAULT_CONFIG)
+            kws = _MockKws()
+            captured: list[VoiceUtterance] = []
+            done_evt = threading.Event()
+            daemon = VoiceDaemon(
+                Path(td),
+                cfg,
+                on_utterance=lambda u: (captured.append(u), done_evt.set()),
+                kws_backend=kws,
+            )
+            # Calibrate quiet noise floor
+            t = 10.0
+            for _ in range(10):
+                daemon.process_pcm_chunk(_tone_pcm16(0.10, amp=0.002), now=t)
+                t += 0.1
+            # Trigger wake word "哈基米"
+            kws.next_hit = "哈基米"
+            r = daemon.process_pcm_chunk(_tone_pcm16(0.10, amp=0.15), now=t)
+            self.assertEqual(r["state"], "wake_triggered")
+            t += 0.1
+            # One tiny 0.1s breath blip (< min_speech_sec 0.25s), then 2.2s silence -> must commit wake_only ~2.0s!
+            daemon.process_pcm_chunk(_tone_pcm16(0.10, amp=0.05), now=t)
+            t += 0.1
+            committed = False
+            for _ in range(25):
+                rr = daemon.process_pcm_chunk(_tone_pcm16(0.10, amp=0.0015), now=t)
+                t += 0.1
+                if rr["state"] == "committed":
+                    committed = True
+                    break
+            self.assertTrue(committed)
+            self.assertTrue(done_evt.wait(timeout=2.0))
+            self.assertEqual(captured[0].stop_reason, "wake_only")
+            self.assertEqual(captured[0].wake_keyword, "哈基米")
+
+            # Also verify non-wake toggle mode with a 0.1s blip does NOT deadlock (exits no_speech_timeout)
+            daemon.start_capture(source="hotkey", mode="toggle")
+            daemon.process_pcm_chunk(_tone_pcm16(0.10, amp=0.08), now=t)
+            t += 0.1
+            timed_out = False
+            for _ in range(50):
+                rr = daemon.process_pcm_chunk(_tone_pcm16(0.10, amp=0.0015), now=t)
+                t += 0.1
+                if rr["state"] == "no_speech_timeout":
+                    timed_out = True
+                    break
+            self.assertTrue(timed_out)
+
+    def test_post_commit_continuation_barge_in_and_tts_echo_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = copy.deepcopy(DEFAULT_CONFIG)
+            # Even in manual_only mode (no wake word), continuation window must keep stream alive briefly then close!
+            cfg["voice"]["attention_blocks"] = [b.to_spec() for b in make_audio_attention_preset("manual_only")]
+            cfg["voice"]["continuation_window_sec"] = 4.0
+            captured: list[VoiceUtterance] = []
+            cont_gaps: list[float] = []
+            ev1 = threading.Event()
+            ev2 = threading.Event()
+
+            def _on_u(u: VoiceUtterance):
+                captured.append(u)
+                if len(captured) == 1:
+                    ev1.set()
+                elif len(captured) == 2:
+                    ev2.set()
+
+            daemon = VoiceDaemon(
+                Path(td),
+                cfg,
+                on_utterance=_on_u,
+                on_continuation_started=lambda g: cont_gaps.append(g),
+                kws_backend=_MockKws(),
+            )
+            self.assertFalse(daemon._needs_continuous_stream_locked(now=1.0))
+
+            # Utterance 1 via toggle -> speech + silence_debounce commit
+            daemon.start_capture(source="hotkey", mode="toggle")
+            t = 20.0
+            for _ in range(5):
+                daemon.process_pcm_chunk(_tone_pcm16(0.10, amp=0.18), now=t)
+                t += 0.1
+            committed1 = False
+            for _ in range(15):
+                r = daemon.process_pcm_chunk(_silence_pcm16(0.10), now=t)
+                t += 0.1
+                if r["state"] == "committed":
+                    committed1 = True
+                    break
+            self.assertTrue(committed1)
+            self.assertTrue(ev1.wait(timeout=2.0))
+            # Continuation window is now armed -> keeps stream open!
+            self.assertTrue(daemon.status(now=t)["continuation_watching"])
+            self.assertTrue(daemon._needs_continuous_stream_locked(now=t))
+
+            # Single 100ms click must NOT false-trigger continuation
+            r_click = daemon.process_pcm_chunk(_tone_pcm16(0.10, amp=0.18), now=t)
+            self.assertEqual(r_click["state"], "idle")
+            t += 0.1
+            daemon.process_pcm_chunk(_silence_pcm16(0.10), now=t)
+            t += 0.1
+
+            # TTS echo guard must suppress continuation completely
+            daemon.set_tts_speaking(True)
+            for _ in range(3):
+                r_tts = daemon.process_pcm_chunk(_tone_pcm16(0.10, amp=0.20), now=t)
+                self.assertEqual(r_tts["state"], "idle")
+                t += 0.1
+            self.assertFalse(daemon.is_capturing())
+            daemon.set_tts_speaking(False, cooldown_sec=0.0)
+
+            # User resumes speaking (2 consecutive chunks) -> triggers continuation + barge_in!
+            daemon.process_pcm_chunk(_tone_pcm16(0.10, amp=0.18), now=t)
+            t += 0.1
+            r_cont = daemon.process_pcm_chunk(_tone_pcm16(0.10, amp=0.18), now=t)
+            self.assertEqual(r_cont["state"], "continuation_triggered")
+            self.assertEqual(len(cont_gaps), 1)
+            self.assertTrue(daemon.is_capturing())
+            self.assertGreaterEqual(daemon.status(now=t)["eot_stats"]["barge_ins"], 1)
+            t += 0.1
+
+            # Finish Utterance 2 -> silence commits second utterance
+            for _ in range(4):
+                daemon.process_pcm_chunk(_tone_pcm16(0.10, amp=0.18), now=t)
+                t += 0.1
+            for _ in range(20):
+                r2 = daemon.process_pcm_chunk(_silence_pcm16(0.10), now=t)
+                t += 0.1
+                if r2["state"] == "committed":
+                    break
+            self.assertTrue(ev2.wait(timeout=2.0))
+            self.assertEqual(captured[1].source, "continuation")
+
+            # After continuation window expires (+5s), manual_only closes continuous stream (0% idle CPU)
+            daemon.process_pcm_chunk(_silence_pcm16(0.10), now=t + 5.0)
+            self.assertFalse(daemon.status(now=t + 5.0)["continuation_watching"])
+            self.assertFalse(daemon._needs_continuous_stream_locked(now=t + 5.0))
+
+            # Explicit hold_release must NOT arm continuation window
+            daemon.start_capture(source="hotkey", mode="hold")
+            for _ in range(4):
+                daemon.process_pcm_chunk(_tone_pcm16(0.10, amp=0.18), now=t + 6.0)
+            daemon.stop_capture(reason="hold_release")
+            self.assertFalse(daemon.status(now=t + 6.2)["continuation_watching"])
+
+    def test_voice_turn_coordinator_stitching_races_and_async_inbox(self):
+        c = VoiceTurnCoordinator()
+
+        # Timeline A: Utterance 1 already submitted to LLM -> user keeps talking -> interrupts & stitches!
+        d1 = c.on_voice_result(
+            text="帮我看看",
+            audios=[],
+            stop_reason="silence_debounce",
+            source="hotkey",
+            voice_trace={"id": 1},
+            daemon_capturing=False,
+        )
+        self.assertEqual(d1["action"], "submit_now")
+        c.mark_turn_started(1, voice_origin=True, text=d1["text"], audios=[], stop_reason="silence_debounce")
+
+        info = c.on_continuation_started()
+        self.assertTrue(info["interrupted_voice_turn"])
+        self.assertFalse(c.turn_in_flight)
+
+        d2 = c.on_voice_result(
+            text="这个报错怎么修",
+            audios=[],
+            stop_reason="silence_debounce",
+            source="continuation",
+            voice_trace={"id": 2},
+            daemon_capturing=False,
+        )
+        self.assertEqual(d2["action"], "submit_now")
+        self.assertTrue(d2["stitched"])
+        self.assertEqual(d2["text"], "帮我看看，这个报错怎么修")
+
+        # Timeline B: Utterance 1 ASR finishes AFTER continuation already started (out-of-order / race)
+        c.reset_all()
+        c.on_continuation_started()
+        r_early = c.on_voice_result(
+            text="打开设置",
+            audios=[],
+            stop_reason="silence_debounce",
+            source="hotkey",
+            voice_trace={"id": 3},
+            daemon_capturing=True,
+        )
+        self.assertEqual(r_early["action"], "stitched_pending")
+        r_cont = c.on_voice_result(
+            text="把音量调低一点",
+            audios=[],
+            stop_reason="silence_debounce",
+            source="continuation",
+            voice_trace={"id": 4},
+            daemon_capturing=False,
+        )
+        self.assertEqual(r_cont["action"], "submit_now")
+        self.assertEqual(r_cont["text"], "打开设置，把音量调低一点")
+
+        # Timeline C: Non-voice turn is busy -> 2 voice utterances arrive -> accumulated asynchronously & merged on done!
+        c.reset_all()
+        c.mark_turn_started(10, voice_origin=False)
+        q1 = c.on_voice_result(
+            text="顺便看一下邮箱",
+            audios=[],
+            stop_reason="silence_debounce",
+            source="hotkey",
+            voice_trace={"id": 5},
+            daemon_capturing=False,
+        )
+        self.assertEqual(q1["action"], "queued_async")
+        self.assertEqual(q1["inbox_count"], 1)
+        q2 = c.on_voice_result(
+            text="有新消息提醒我",
+            audios=[],
+            stop_reason="silence_debounce",
+            source="hotkey",
+            voice_trace={"id": 6},
+            daemon_capturing=False,
+        )
+        self.assertEqual(q2["action"], "queued_async")
+        self.assertEqual(q2["inbox_count"], 2)
+        # Stale gen finishes -> ignored
+        self.assertIsNone(c.on_turn_finished(9, daemon_capturing=False))
+        # Current gen finishes -> flushes merged inbox!
+        flushed = c.on_turn_finished(10, daemon_capturing=False)
+        self.assertIsNotNone(flushed)
+        self.assertEqual(flushed["count"], 2)
+        self.assertEqual(flushed["text"], "顺便看一下邮箱，有新消息提醒我")
+
+        # Timeline D: Interrupted partial utterance recovered if continuation capture turns out empty
+        c.reset_all()
+        c.mark_turn_started(20, voice_origin=True, text="刚才那句话", stop_reason="silence_debounce")
+        c.on_continuation_started()
+        rec = c.on_continuation_capture_aborted()
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["action"], "submit_now")
+        self.assertEqual(rec["text"], "刚才那句话")
+
+    def test_voice_latency_recorder_and_stale_keepalive_retry(self):
+        with tempfile.TemporaryDirectory() as td:
+            rec = VoiceLatencyRecorder(Path(td) / "voice_latency.jsonl")
+            utt = VoiceUtterance(
+                source="hotkey",
+                wav_bytes=b"",
+                duration_sec=1.6,
+                speech_sec=0.8,
+                rms=0.015,
+                stop_reason="silence_debounce",
+                speech_end_mono=100.0,
+                commit_mono=100.8,
+                audio_stats={
+                    "device": "Blue Snowball",
+                    "dynamic_vad": True,
+                    "noise_floor_rms": 0.0016,
+                    "effective_vad_threshold": 0.0042,
+                    "rms_max": 0.025,
+                },
+            )
+            tr = rec.begin_utterance(utt, asr_ms=260, asr_ok=True, asr_text="测试一下")
+            rec.bind_active_turn(1, tr)
+            rec.record_tts_call({
+                "text_len": 8,
+                "backend": "hachimic",
+                "synth_ms": 850,
+                "audio_dur_sec": 1.4,
+                "play_start_mono": 103.2,
+                "played": True,
+            })
+            row = rec.finish_turn(
+                tr,
+                provider="deepseek",
+                model="deepseek-flash",
+                screen_prep_ms=45,
+                llm_total_ms=1100,
+                rounds=1,
+                tools_used=["speak"],
+                ok=True,
+            )
+            self.assertIsNotNone(row)
+            self.assertEqual(row["eot_wait_ms"], 800)
+            self.assertEqual(row["asr_ms"], 260)
+            self.assertEqual(row["first_audio_ms"], 3200)
+            sm = rec.summarize(limit=10)
+            self.assertEqual(sm["count"], 1)
+            self.assertEqual(sm["metrics"]["asr_ms"]["avg"], 260)
+            self.assertAlmostEqual(sm["avg_noise_floor_rms"], 0.0016, places=4)
+
+        # Verify _HttpPool retries once cleanly on stale keep-alive socket drop
+        pool = _HttpPool(timeout_sec=5.0)
+        calls = {"n": 0, "cleared": 0}
+
+        class _Resp:
+            status = 200
+            data = b'{"ok":true}'
+
+        class _FakePool:
+            def clear(self):
+                calls["cleared"] += 1
+
+            def request(self, *_a, **_kw):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise ConnectionResetError("Connection aborted: write operation timed out")
+                return _Resp()
+
+        pool._pool = _FakePool()
+        status, text = pool.post_json("http://127.0.0.1:9999/test", {"a": 1}, {})
+        self.assertEqual(status, 200)
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(calls["cleared"], 1)
+
+    def test_segment_ledger_out_of_order_asr_epoch_backpressure_and_overlap_dedup(self):
+        c = VoiceTurnCoordinator(max_inbox_segments=3, max_inbox_audio_bytes=100)
+
+        # 1. TRUE out-of-order ASR: seg 1 starts & goes ASR_PENDING, seg 2 (continuation) starts,
+        #    seg 2 ASR finishes FIRST -> MUST wait! Then seg 1 finishes -> stitched in strict [1, 2] order!
+        ep = c.current_epoch()
+        c.register_capture_started(1, source="hotkey")
+        ep1 = c.mark_segment_asr_pending(1, source="hotkey")
+        c.on_continuation_started(segment_id=2)
+        ep2 = c.mark_segment_asr_pending(2, source="continuation")
+        self.assertEqual(ep, ep1)
+        self.assertEqual(ep, ep2)
+
+        r2_first = c.on_voice_result(
+            text="调低一点",
+            audios=[],
+            stop_reason="silence_debounce",
+            source="continuation",
+            voice_trace={"seg": 2},
+            daemon_capturing=False,
+            segment_id=2,
+            epoch=ep2,
+        )
+        self.assertEqual(r2_first["action"], "stitched_pending")
+
+        r1_late = c.on_voice_result(
+            text="帮我把音量",
+            audios=[],
+            stop_reason="silence_debounce",
+            source="hotkey",
+            voice_trace={"seg": 1},
+            daemon_capturing=False,
+            segment_id=1,
+            epoch=ep1,
+        )
+        self.assertEqual(r1_late["action"], "submit_now")
+        self.assertEqual(r1_late["text"], "帮我把音量，调低一点")
+        self.assertEqual(r1_late["segment_ids"], [1, 2])
+
+        # 2. Chained double continuation (seg 10 -> 11 -> 12) arriving in order [12, 10, 11] + boundary overlap dedup
+        c.reset_all()
+        ep = c.current_epoch()
+        c.register_capture_started(10, source="wake_word")
+        c.mark_segment_asr_pending(10, source="wake_word")
+        c.on_continuation_started(segment_id=11)
+        c.mark_segment_asr_pending(11, source="continuation")
+        c.on_continuation_started(segment_id=12)
+        c.mark_segment_asr_pending(12, source="continuation")
+
+        self.assertEqual(
+            c.on_voice_result(text="然后发送", audios=[], stop_reason="silence_debounce", source="continuation", voice_trace=None, daemon_capturing=False, segment_id=12, epoch=ep)["action"],
+            "stitched_pending",
+        )
+        self.assertEqual(
+            c.on_voice_result(text="帮我整理笔记", audios=[], stop_reason="silence_debounce", source="wake_word", voice_trace=None, daemon_capturing=False, segment_id=10, epoch=ep)["action"],
+            "stitched_pending",
+        )
+        r_chain = c.on_voice_result(
+            text="理笔记并总结重点",
+            audios=[],
+            stop_reason="silence_debounce",
+            source="continuation",
+            voice_trace=None,
+            daemon_capturing=False,
+            segment_id=11,
+            epoch=ep,
+        )
+        self.assertEqual(r_chain["action"], "submit_now")
+        # Overlap "理笔记" between seg 10 ("帮我整理笔记") and seg 11 ("理笔记并总结重点") deduplicated!
+        self.assertEqual(r_chain["text"], "帮我整理笔记，并总结重点，然后发送")
+
+        # 3. Panic/interrupt bumps epoch -> stale ASR callback from older epoch is cleanly ignored!
+        old_ep = c.current_epoch()
+        c.register_capture_started(20, source="hotkey")
+        c.mark_segment_asr_pending(20, source="hotkey")
+        new_ep = c.reset_all()
+        self.assertGreater(new_ep, old_ep)
+        stale = c.on_voice_result(
+            text="旧的延迟识别",
+            audios=[],
+            stop_reason="silence_debounce",
+            source="hotkey",
+            voice_trace=None,
+            daemon_capturing=False,
+            segment_id=20,
+            epoch=old_ep,
+        )
+        self.assertEqual(stale["action"], "ignore_stale")
+
+        # 4. Bounded async_inbox backpressure (max_inbox_segments=3) drops oldest cleanly
+        c.mark_turn_started(50, voice_origin=False)
+        for idx in range(4):
+            q = c.on_voice_result(
+                text=f"补充{idx}",
+                audios=[],
+                stop_reason="silence_debounce",
+                source="hotkey",
+                voice_trace=None,
+                daemon_capturing=False,
+                segment_id=30 + idx,
+                epoch=new_ep,
+            )
+            self.assertEqual(q["action"], "queued_async")
+            if idx == 3:
+                self.assertEqual(q["inbox_count"], 3)
+                self.assertEqual(q["dropped_oldest"], 1)
+        flushed = c.on_turn_finished(50, daemon_capturing=False)
+        self.assertIsNotNone(flushed)
+        self.assertEqual(flushed["text"], "补充1，补充2，补充3")
+
+    def test_device_switch_resets_vad_and_media_collector_dynamic_vad(self):
+        from skyboard.drivers.media import VadChunkCollector
+
+        # 1. VoiceDaemon resets adaptive noise floor immediately on device switch (even when stopped)
+        from skyboard.config import DEFAULT_CONFIG
+        with tempfile.TemporaryDirectory() as td:
+            cfg = copy.deepcopy(DEFAULT_CONFIG)
+            cfg["voice"]["input_device"] = "NoisyMic"
+            d = VoiceDaemon(Path(td), cfg)
+            # Calibrate high ambient floor (~0.04 RMS via amp=0.056)
+            noisy = _tone_pcm16(0.1, amp=0.056)
+            for i in range(25):
+                d.process_pcm_chunk(noisy, now=1.0 + i * 0.1)
+            self.assertGreater(d._vad.noise_floor, 0.025)
+            # Switch device -> noise floor resets to 0.0 so a quiet new mic is never starved
+            cfg2 = copy.deepcopy(cfg)
+            cfg2["voice"]["input_device"] = "QuietSnowball"
+            d.apply_config(cfg2)
+            self.assertEqual(d._vad.noise_floor, 0.0)
+
+        # 2. Media VadChunkCollector uses shared AdaptiveVadTracker to detect quiet mic speech cleanly
+        col = VadChunkCollector(
+            sample_rate=16000,
+            channels=1,
+            max_sec=10.0,
+            vad_silence_sec=0.4,
+            vad_threshold=0.015,
+            dynamic_vad=True,
+        )
+        # 500ms quiet floor (0.0008 RMS) + 500ms quiet speech (0.008 RMS, below static 0.015!) + 500ms quiet tail
+        for _ in range(5):
+            col.feed(_tone_pcm16(0.1, amp=0.0011))
+        for _ in range(5):
+            col.feed(_tone_pcm16(0.1, amp=0.0115))
+        self.assertTrue(col.speech_detected)
+        stopped = False
+        for _ in range(6):
+            if col.feed(_tone_pcm16(0.1, amp=0.0011)):
+                stopped = True
+                break
+        self.assertTrue(stopped)
+        self.assertEqual(col.stop_reason, "vad_silence")
+
+    def test_unified_attention_and_config_tools_hide_legacy_aliases(self):
+        from skyboard.plugins import PluginHost, load_enabled_plugins
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = copy.deepcopy(DEFAULT_CONFIG)
+            cfg_path = Path(td) / "skyboard.toml"
+            save_config(cfg_path, cfg)
+
+            calls: list[tuple[str, dict[str, Any]]] = []
+
+            class _FakeCtx:
+                def __init__(self):
+                    self.cfg = cfg
+                    self.config_path = cfg_path
+
+                def active_provider_name(self):
+                    return "deepseek"
+
+                def attention(self, **kw):
+                    calls.append(("attention", kw))
+                    return {"ok": True, "routed": kw}
+
+                def watch_blocks(self, **kw):
+                    calls.append(("watch_blocks", kw))
+                    return {"ok": True}
+
+            host = PluginHost(Path("/root/skyboard"), cfg, _FakeCtx())
+            load_enabled_plugins(host)
+            visible_names = {s["name"] for s in host.tool_schemas()}
+            all_names = set(host.tools.keys())
+
+            # Unified tools are exposed in LLM schema
+            self.assertIn("attention", visible_names)
+            self.assertIn("config", visible_names)
+
+            # 11 fragmented legacy tools are hidden from LLM prompt yet remain callable!
+            legacy = {
+                "watch_ambient", "watch_mute", "watch_focus", "watch_blocks", "voice_blocks",
+                "wait_screen", "audio_devices", "audio_inputs", "audio_config",
+                "get_config", "patch_config",
+            }
+            for nm in legacy:
+                self.assertNotIn(nm, visible_names, f"{nm} should be hidden from LLM tool_schemas()")
+                self.assertIn(nm, all_names, f"{nm} must remain callable as backward-compat alias")
+
+            # Invoke unified attention & config handlers directly
+            res_a = host.tools["attention"].handler(
+                {"action": "add", "blocks": [{"kind": "audio_suppress", "ttl_s": 30}, {"kind": "heartbeat", "interval_s": 60}]},
+                host.runtime,
+            )
+            self.assertTrue(res_a["ok"])
+            self.assertEqual(len(res_a["routed"]["blocks"]), 2)
+
+            res_c = host.tools["config"].handler(
+                {"action": "set", "patch": {"voice.speak_mode": "off"}, "persist": True},
+                host.runtime,
+            )
+            self.assertTrue(res_c["ok"])
+            self.assertEqual(host.runtime.cfg["voice"]["speak_mode"], "off")
+
+            res_g = host.tools["config"].handler({"action": "get", "key": "voice.speak_mode"}, host.runtime)
+            self.assertTrue(res_g["ok"])
+            self.assertEqual(res_g["value"], "off")
+
+    def test_neural_audio_models_silero_vad_and_smart_turn_v3_eot(self):
+        import numpy as np
+        from skyboard.drivers.audio_models import SileroVadOnnx, SmartTurnV3Onnx, whisper_log_mel_80
+
+        # 1. Verify Whisper-compatible 80-bin log-Mel spectrogram (left-padded 8s -> [1, 80, 800]) + gain invariance (do_normalize=True)
+        t = np.linspace(0, 1.0, 16000, endpoint=False, dtype=np.float32)
+        tone = 0.25 * np.sin(2.0 * np.pi * 440.0 * t)
+        mel = whisper_log_mel_80(tone)
+        mel_quiet = whisper_log_mel_80(tone * 0.05)  # 20x quieter mic gain
+        self.assertEqual(mel.shape, (1, 80, 800))
+        self.assertEqual(mel.dtype, np.float32)
+        self.assertTrue(np.all(np.isfinite(mel)))
+        # Left-padded -> trailing 100 frames (the 1s tone) must have strictly higher energy than leading silence
+        self.assertGreater(float(mel[0, :, -100:].max()), float(mel[0, :, :100].max()) + 0.5)
+        self.assertGreater(float(mel[0, :, -100:].mean()), float(mel[0, :, :100].mean()) + 0.05)
+        # do_normalize=True makes features nearly identical across 20x mic gain difference!
+        self.assertLess(float(np.abs(mel - mel_quiet).max()), 1e-2)
+
+        # 2. Verify SileroVadOnnx v5 rolling 64-sample context (576 samples/frame) & state update
+        class _Meta:
+            def __init__(self, name, shape):
+                self.name = name
+                self.shape = shape
+
+        seen_shapes = []
+        seen_tails = []
+
+        class _FakeSileroV5:
+            def get_inputs(self):
+                return [_Meta("input", [1, None]), _Meta("state", [2, 1, 128]), _Meta("sr", [])]
+
+            def run(self, _out, feeds):
+                x = feeds["input"]
+                seen_shapes.append(tuple(x.shape))
+                seen_tails.append(float(np.abs(x[0, :64]).mean()))
+                rms = float(np.sqrt(np.mean(x * x)))
+                p = 0.92 if rms > 0.05 else 0.04
+                return [np.array([[p]], dtype=np.float32), feeds["state"] + 0.01]
+
+        silero = SileroVadOnnx(session=_FakeSileroV5())
+        self.assertEqual(silero.version, "v5")
+        p1 = silero.process_pcm16(_tone_pcm16(amp=0.20, duration_sec=0.10))  # 1600 samples -> 3 frames (1536) + 64 remainder
+        self.assertGreater(p1, 0.8)
+        self.assertEqual(seen_shapes[0], (1, 576))
+        self.assertEqual(seen_tails[0], 0.0)       # first frame context is zeros
+        self.assertGreater(seen_tails[1], 0.0)     # second frame carries non-zero 64-sample rolling context!
+        silero.reset()
+        self.assertEqual(silero.last_prob, 0.0)
+
+        # 3. Verify SmartTurnV3Onnx early commit (p=0.88) vs patient hold (p=0.12) in VoiceDaemon
+        class _FakeSmartTurnSession:
+            def __init__(self, prob: float):
+                self.prob = prob
+                self.calls = 0
+
+            def get_inputs(self):
+                return [_Meta("input_features", [1, 80, 800])]
+
+            def run(self, _out, feeds):
+                self.calls += 1
+                self.last_shape = tuple(feeds["input_features"].shape)
+                return [np.array([[self.prob]], dtype=np.float32)]
+
+        class _FakeSileroToggle:
+            def __init__(self):
+                self.prob = 0.0
+                self.resets = 0
+
+            def reset(self):
+                self.resets += 1
+
+            def process_pcm16(self, _pcm):
+                return self.prob
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = copy.deepcopy(DEFAULT_CONFIG)
+            cfg["voice"]["attention_blocks"] = [
+                {
+                    "kind": "audio_end_of_turn",
+                    "name": "eot",
+                    "enabled": True,
+                    "silence_debounce_sec": 1.0,
+                    "min_speech_sec": 0.25,
+                    "adaptive": False,
+                }
+            ]
+            # 3a. High completion probability (0.88) -> commits early at ~0.5s (< 1.0s base debounce!)
+            emitted_fast = []
+            st_fast_sess = _FakeSmartTurnSession(0.88)
+            st_fast = SmartTurnV3Onnx(session=st_fast_sess)
+            sv = _FakeSileroToggle()
+            d_fast = VoiceDaemon(
+                Path(td),
+                cfg,
+                on_utterance=lambda u: emitted_fast.append(u),
+                silero_vad_backend=sv,
+                smart_turn_backend=st_fast,
+            )
+            st = d_fast.status()
+            self.assertEqual(st["vad_backend"], "silero_onnx")
+            self.assertEqual(st["eot_backend"], "smart_turn_v3_onnx")
+
+            d_fast.start_capture(source="hotkey", mode="toggle")
+            t_now = 100.0
+            # Loud keyboard clack with Silero prob=0.05 must NOT count as speech!
+            sv.prob = 0.05
+            d_fast.process_pcm_chunk(_tone_pcm16(amp=0.25, duration_sec=0.10), now=t_now)
+            self.assertEqual(d_fast._capture_speech_sec, 0.0)
+
+            # Real speech (0.4s) then silence
+            sv.prob = 0.85
+            for _ in range(4):
+                t_now += 0.1
+                d_fast.process_pcm_chunk(_tone_pcm16(amp=0.10, duration_sec=0.10), now=t_now)
+            sv.prob = 0.05
+            for _ in range(5):  # 0.5s silence -> Smart Turn p=0.88 compresses 1.0s -> 0.45s -> commits!
+                t_now += 0.1
+                d_fast.process_pcm_chunk(_tone_pcm16(amp=0.001, duration_sec=0.10), now=t_now)
+            self.assertEqual(len(emitted_fast), 1)
+            self.assertGreaterEqual(st_fast_sess.calls, 1)
+            self.assertEqual(st_fast_sess.last_shape, (1, 80, 800))
+            self.assertEqual(emitted_fast[0].audio_stats.get("eot_backend"), "smart_turn_v3_onnx")
+            self.assertAlmostEqual(emitted_fast[0].audio_stats.get("smart_turn_prob"), 0.88, places=2)
+
+            # 3b. Low completion probability (0.12, mid-thought) -> holds past 1.0s base debounce!
+            emitted_slow = []
+            st_slow = SmartTurnV3Onnx(session=_FakeSmartTurnSession(0.12))
+            d_slow = VoiceDaemon(
+                Path(td),
+                cfg,
+                on_utterance=lambda u: emitted_slow.append(u),
+                silero_vad_backend=sv,
+                smart_turn_backend=st_slow,
+            )
+            d_slow.start_capture(source="hotkey", mode="toggle")
+            t_now = 200.0
+            sv.prob = 0.85
+            for _ in range(4):
+                t_now += 0.1
+                d_slow.process_pcm_chunk(_tone_pcm16(amp=0.10, duration_sec=0.10), now=t_now)
+            sv.prob = 0.05
+            for _ in range(11):  # 1.1s silence -> still holding because Smart Turn says incomplete!
+                t_now += 0.1
+                d_slow.process_pcm_chunk(_tone_pcm16(amp=0.001, duration_sec=0.10), now=t_now)
+            self.assertEqual(len(emitted_slow), 0)
+            for _ in range(7):  # up to 1.8s silence -> now commits cleanly
+                t_now += 0.1
+                d_slow.process_pcm_chunk(_tone_pcm16(amp=0.001, duration_sec=0.10), now=t_now)
+            self.assertEqual(len(emitted_slow), 1)
+
+            # 3c. Graceful fallback when models absent
+            d_fb = VoiceDaemon(Path(td), cfg)
+            fb_st = d_fb.status()
+            self.assertEqual(fb_st["vad_backend"], "adaptive_rms")
+            self.assertEqual(fb_st["eot_backend"], "statistical")
+
+            # 3d. Merge-window retirement: starting a new capture while _pending_merge_utt is armed must retire old segment_id
+            cfg_m = copy.deepcopy(DEFAULT_CONFIG)
+            cfg_m["voice"]["utterance_merge_sec"] = 1.5
+            coord_m = VoiceTurnCoordinator(max_inbox_segments=3, max_inbox_audio_bytes=100)
+            aborted_ids = []
+            dm = VoiceDaemon(
+                Path(td),
+                cfg_m,
+                on_capture_started=lambda sid, src: coord_m.register_capture_started(sid, source=src),
+                on_capture_aborted=lambda sid, rsn: (aborted_ids.append((sid, rsn)), coord_m.on_segment_aborted(sid)),
+            )
+            dm.start_capture(source="hotkey", mode="toggle")
+            t_m = 300.0
+            for _ in range(4):
+                t_m += 0.1
+                dm.process_pcm_chunk(_tone_pcm16(amp=0.15, duration_sec=0.10), now=t_m)
+            for _ in range(10):
+                t_m += 0.1
+                dm.process_pcm_chunk(_tone_pcm16(amp=0.001, duration_sec=0.10), now=t_m)
+            # Pending merge utterance is now held; start second capture -> old segment must be retired!
+            dm.start_capture(source="hotkey", mode="toggle")
+            self.assertTrue(any(rsn == "merged_into_next" for _sid, rsn in aborted_ids))
+            dm.cancel_capture()
+
+            # 3e. Singleton oversized audio payload in async_inbox must never violate max_inbox_audio_bytes
+            coord_m.mark_turn_started(1, voice_origin=False)
+            r_big = coord_m.on_voice_result(
+                text="超长音频测试",
+                source="hotkey",
+                audios=[{"mime": "audio/wav", "b64": "A" * (coord_m.max_inbox_audio_bytes + 128)}],
+                stop_reason="silence_debounce",
+                voice_trace=None,
+                daemon_capturing=False,
+            )
+            self.assertEqual(r_big["action"], "queued_async")
+            self.assertEqual(coord_m.async_inbox[-1]["text"], "超长音频测试")
+            self.assertEqual(coord_m.async_inbox[-1]["audios"], [])
+
+    def test_config_ui_unified_workspace_endpoints(self):
+        import urllib.error
+        import urllib.request
+        from skyboard.config import save_config
+        from skyboard.config_ui import OnDemandConfigServer
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = copy.deepcopy(DEFAULT_CONFIG)
+            cfg_path = Path(td) / "skyboard.toml"
+            save_config(cfg_path, cfg)
+            attn_calls = []
+            audio_calls = []
+            srv = OnDemandConfigServer(
+                root=Path("/root/skyboard"),
+                config_path=cfg_path,
+                on_applied=lambda _c: None,
+                get_runtime_stats=lambda: {"last_prompt_tokens": 12000, "soft_limit_tokens": 65536, "cache_hit_pct": 85},
+                attention_handler=lambda p: (attn_calls.append(p) or {"ok": True, "visual": {"blocks": []}, "audio": {"blocks": []}}),
+                audio_handler=lambda p: (audio_calls.append(p) or {"ok": True, "outputs": [{"name": "Speaker"}], "inputs": [{"name": "Mic"}]}),
+                voice_stats_handler=lambda: {"count": 1, "metrics": {"asr_ms": {"n": 1, "avg": 210, "p90": 210}}},
+            )
+            url = srv.ensure_started()
+            try:
+                base, q = url.split("?", 1)
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                # Without token -> 403
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    opener.open(f"{base}api/state", timeout=5)
+                self.assertEqual(ctx.exception.code, 403)
+
+                # With token -> HTML + all unified JSON endpoints
+                html = opener.open(url, timeout=5).read().decode("utf-8")
+                self.assertIn("注意力流", html)
+                self.assertIn("高级设置", html)
+
+                st = json.loads(opener.open(f"{base}api/state?{q}", timeout=5).read().decode("utf-8"))
+                self.assertTrue(st["ok"])
+                att = json.loads(opener.open(f"{base}api/attention?{q}", timeout=5).read().decode("utf-8"))
+                self.assertTrue(att["ok"])
+                aud = json.loads(opener.open(f"{base}api/audio?{q}", timeout=5).read().decode("utf-8"))
+                self.assertTrue(aud["ok"])
+                vst = json.loads(opener.open(f"{base}api/voice/stats?{q}", timeout=5).read().decode("utf-8"))
+                self.assertTrue(vst["ok"])
+                self.assertEqual(vst["count"], 1)
+
+                # POST /api/attention & /api/audio
+                req_a = urllib.request.Request(
+                    f"{base}api/attention?{q}",
+                    data=json.dumps({"action": "preset", "modality": "audio", "preset": "wake_default"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                r_a = json.loads(opener.open(req_a, timeout=5).read().decode("utf-8"))
+                self.assertTrue(r_a["ok"])
+                self.assertEqual(attn_calls[-1]["preset"], "wake_default")
+            finally:
+                srv.stop()
 
 
 if __name__ == "__main__":

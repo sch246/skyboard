@@ -149,9 +149,9 @@
       "description": "当当前模型支持原生音频（如 Gemini）时：auto 按意图/语气/音乐/低置信自动附带原始 WAV，always 始终附带，off 仅发转写文字。",
       "default": "auto",
       "options": [
-        { "value": "auto", "label": "auto（按意图/场景自动决定）" },
-        { "value": "always", "label": "always（支持音频的模型始终附带 WAV）" },
-        { "value": "off", "label": "off（仅发送 ASR 文本）" }
+        { "value": "auto", "label": "auto · 按场景自动" },
+        { "value": "always", "label": "always · 始终附带 WAV" },
+        { "value": "off", "label": "off · 仅发文本" }
       ]
     },
     {
@@ -162,10 +162,52 @@
       "description": "默认 auto（开启）：提示模型当前允许调用 speak 简短开口回应，模型也可视场景静默只出文字；always 会在语音轮次兜底自动朗读；off 为静音模式。",
       "default": "auto",
       "options": [
-        { "value": "auto", "label": "auto（默认开，模型自主决定是否出声）" },
-        { "value": "always", "label": "always（语音轮次未调用 speak 时自动兜底朗读）" },
-        { "value": "off", "label": "off（静音，仅用户明确要求时才出声）" }
+        { "value": "auto", "label": "auto · 模型自主决定" },
+        { "value": "always", "label": "always · 自动兜底朗读" },
+        { "value": "off", "label": "off · 静音模式" }
       ]
+    },
+    {
+      "key": "voice.neural_vad",
+      "group": "voice",
+      "type": "enum",
+      "label": "神经语音检测 (Silero VAD ONNX)",
+      "description": "auto 自动加载 state/models/vad/silero_vad*.onnx，缺失时平滑回退到自适应动态底噪；silero 优先使用；off 关闭。",
+      "default": "auto",
+      "options": [
+        { "value": "auto", "label": "auto · 自动启用 (有权重即用)" },
+        { "value": "silero", "label": "silero · Silero VAD ONNX" },
+        { "value": "off", "label": "off · 仅自适应底噪" }
+      ]
+    },
+    {
+      "key": "voice.neural_eot",
+      "group": "voice",
+      "type": "enum",
+      "label": "语义话毕判断 (Smart Turn v3 ONNX)",
+      "description": "auto 自动加载 state/models/eot/smart-turn-v3*.onnx：说完自然收尾时提前提交，半句思考停顿时自动放宽等待。",
+      "default": "auto",
+      "options": [
+        { "value": "auto", "label": "auto · 自动启用 (有权重即用)" },
+        { "value": "smart_turn", "label": "smart_turn · Smart Turn v3" },
+        { "value": "off", "label": "off · 仅统计预测" }
+      ]
+    },
+    {
+      "key": "voice.vad_model_path",
+      "group": "voice",
+      "type": "string",
+      "label": "Silero VAD 模型路径 (留空自动发现)",
+      "description": "留空自动搜索 state/models/vad/silero_vad*.onnx。",
+      "default": ""
+    },
+    {
+      "key": "voice.eot_model_path",
+      "group": "voice",
+      "type": "string",
+      "label": "Smart Turn v3 模型路径 (留空自动发现)",
+      "description": "留空自动搜索 state/models/eot/smart-turn-v3*.onnx。",
+      "default": ""
     },
     {
       "key": "voice.utterance_merge_sec",
@@ -177,6 +219,17 @@
       "min": 0.0,
       "max": 3.0,
       "step": 0.1
+    },
+    {
+      "key": "voice.continuation_window_sec",
+      "group": "voice",
+      "type": "number",
+      "label": "句后续说打断与拼接窗口 (秒，0=关闭)",
+      "description": "话毕自动提交后保持连续收音的窗口时长：若你在此期间继续开口，会自动打断提前提交的半句并无缝拼接，或在忙时异步积累。",
+      "default": 4.5,
+      "min": 0.0,
+      "max": 15.0,
+      "step": 0.5
     },
     {
       "key": "voice.eot_stats_log",

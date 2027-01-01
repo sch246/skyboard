@@ -29,13 +29,23 @@ import re
 import threading
 import time
 import wave
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
 
+from skyboard.drivers.audio_models import (
+    SileroVadOnnx,
+    SmartTurnV3Onnx,
+    discover_silero_vad_path,
+    discover_smart_turn_path,
+    load_silero_vad,
+    load_smart_turn_v3,
+)
 from skyboard.drivers.media import (
+    AdaptiveVadTracker,
     WAVE_FORMAT_PCM,
     WAVE_MAPPER,
     WHDR_DONE,
@@ -396,7 +406,7 @@ class AudioVoiceprintGateBlock(AudioAttentionBlock):
 
 
 class AudioEndOfTurnBlock(AudioAttentionBlock):
-    """Modulator block controlling utterance silence debounce, continuation tolerance & EOT prediction."""
+    """Modulator block controlling utterance silence debounce, dynamic VAD & EOT prediction."""
 
     kind = "audio_end_of_turn"
     polarity = "modulate"
@@ -408,6 +418,9 @@ class AudioEndOfTurnBlock(AudioAttentionBlock):
         silence_debounce_sec: float = 0.8,
         min_speech_sec: float = 0.25,
         vad_threshold: float = 0.012,
+        dynamic_vad: bool = True,
+        vad_snr_ratio: float = 2.4,
+        wake_only_timeout_sec: float = 2.0,
         adaptive: bool = True,
         max_record_sec: float | None = None,
         no_speech_timeout_sec: float | None = None,
@@ -420,6 +433,9 @@ class AudioEndOfTurnBlock(AudioAttentionBlock):
         self.silence_debounce_sec = max(0.25, min(5.0, float(silence_debounce_sec)))
         self.min_speech_sec = max(0.08, min(3.0, float(min_speech_sec)))
         self.vad_threshold = max(0.001, min(0.5, float(vad_threshold)))
+        self.dynamic_vad = bool(dynamic_vad)
+        self.vad_snr_ratio = max(1.4, min(6.0, float(vad_snr_ratio)))
+        self.wake_only_timeout_sec = max(0.8, min(10.0, float(wake_only_timeout_sec)))
         self.adaptive = bool(adaptive)
         self.max_record_sec = None if max_record_sec is None else max(2.0, min(120.0, float(max_record_sec)))
         self.no_speech_timeout_sec = (
@@ -434,6 +450,9 @@ class AudioEndOfTurnBlock(AudioAttentionBlock):
                 "silence_debounce_sec": self.silence_debounce_sec,
                 "min_speech_sec": self.min_speech_sec,
                 "vad_threshold": self.vad_threshold,
+                "dynamic_vad": self.dynamic_vad,
+                "vad_snr_ratio": self.vad_snr_ratio,
+                "wake_only_timeout_sec": self.wake_only_timeout_sec,
                 "adaptive": self.adaptive,
                 "continue_on_rising_energy": self.continue_on_rising_energy,
             }
@@ -614,6 +633,9 @@ def build_audio_attention_block(spec: dict[str, Any]) -> AudioAttentionBlock:
             silence_debounce_sec=float(spec.get("silence_debounce_sec", 0.8)),
             min_speech_sec=float(spec.get("min_speech_sec", 0.25)),
             vad_threshold=float(spec.get("vad_threshold", 0.012)),
+            dynamic_vad=bool(spec.get("dynamic_vad", True)),
+            vad_snr_ratio=float(spec.get("vad_snr_ratio", 2.4)),
+            wake_only_timeout_sec=float(spec.get("wake_only_timeout_sec", 2.0)),
             adaptive=bool(spec.get("adaptive", True)),
             max_record_sec=float(spec["max_record_sec"]) if spec.get("max_record_sec") is not None else None,
             no_speech_timeout_sec=(
@@ -765,6 +787,9 @@ class StatisticalEotPredictor:
         recent_rms: list[float],
         block: AudioEndOfTurnBlock,
         max_record_sec: float = 30.0,
+        is_wake_source: bool = False,
+        eff_vad_threshold: float | None = None,
+        smart_turn_prob: float | None = None,
     ) -> EotDecision:
         base = block.silence_debounce_sec
         eff = base
@@ -782,9 +807,19 @@ class StatisticalEotPredictor:
             elif speech_sec > 3.5:
                 eff = min(4.5, base * 1.15)
             eff = min(5.0, eff + self._barge_in_bias_sec)
-        if block.continue_on_rising_energy and slope > (block.vad_threshold * 0.25):
+        ref_vad = float(eff_vad_threshold) if eff_vad_threshold is not None else block.vad_threshold
+        if block.continue_on_rising_energy and slope > (ref_vad * 0.25):
             # User energy is trending back up (mid-thought breath / restarting clause) -> hold slightly longer
             eff = min(5.5, eff + 0.25)
+
+        if smart_turn_prob is not None:
+            p_st = max(0.0, min(1.0, float(smart_turn_prob)))
+            if p_st >= 0.65:
+                # High semantic/prosodic completion confidence -> crisp early commit
+                eff = min(eff, max(0.30, base * 0.45))
+            elif p_st <= 0.30:
+                # Speaker paused mid-thought -> wait patiently before cutting off
+                eff = max(eff, min(3.2, base + 0.65))
 
         feats = {
             "speech_sec": round(speech_sec, 3),
@@ -792,7 +827,10 @@ class StatisticalEotPredictor:
             "total_sec": round(total_sec, 3),
             "rms_slope": round(slope, 5),
             "barge_in_bias_sec": round(self._barge_in_bias_sec, 3),
+            "eff_vad_threshold": round(ref_vad, 5),
         }
+        if smart_turn_prob is not None:
+            feats["smart_turn_prob"] = round(float(smart_turn_prob), 4)
 
         eff_max_rec = block.max_record_sec if block.max_record_sec is not None else max_record_sec
         eff_no_speech = (
@@ -803,7 +841,20 @@ class StatisticalEotPredictor:
             return EotDecision(True, eff, trailing_silence_sec, speech_sec, "max_duration", feats)
         if speech_sec >= block.min_speech_sec and trailing_silence_sec >= eff:
             return EotDecision(True, eff, trailing_silence_sec, speech_sec, "silence_debounce", feats)
-        if speech_sec <= 0.0 and total_sec >= eff_no_speech:
+        # Bare wake-word ("哈基米" followed by silence): respond promptly without forcing follow-up speech!
+        if (
+            is_wake_source
+            and speech_sec < block.min_speech_sec
+            and total_sec >= block.wake_only_timeout_sec
+            and (speech_sec <= 0.0 or trailing_silence_sec >= 0.45)
+        ):
+            return EotDecision(True, eff, trailing_silence_sec, speech_sec, "wake_only", feats)
+        # Prevent dead-zone hang when 0 < speech_sec < min_speech_sec (e.g. a brief click/breath)
+        if (
+            speech_sec < block.min_speech_sec
+            and total_sec >= eff_no_speech
+            and (speech_sec <= 0.0 or trailing_silence_sec >= eff)
+        ):
             return EotDecision(True, eff, trailing_silence_sec, speech_sec, "no_speech_timeout", feats)
         return EotDecision(False, eff, trailing_silence_sec, speech_sec, "listening", feats)
 
@@ -855,6 +906,210 @@ class StatisticalEotPredictor:
                 "barge_ins": self._barge_ins_logged,
                 "barge_in_bias_sec": self._barge_in_bias_sec,
             }
+
+
+# ---------------------------------------------------------------------------
+# End-to-End Voice Pipeline Waterfall Telemetry (`state/voice_latency.jsonl`)
+# ---------------------------------------------------------------------------
+
+class VoiceLatencyRecorder:
+    """
+    Aligned per-turn voice latency & microphone RMS waterfall recorder.
+    Captures: EOT trailing silence -> ASR -> screen prep -> LLM rounds -> TTS synth -> first visual / first audio (TTFA).
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._lock = threading.Lock()
+        self._active_gen: int = -1
+        self._active_trace: dict[str, Any] | None = None
+
+    def begin_utterance(self, utt: VoiceUtterance, *, asr_ms: int, asr_ok: bool, asr_text: str, asr_error: str = "") -> dict[str, Any]:
+        commit_m = utt.commit_mono if utt.commit_mono > 0 else time.monotonic()
+        sp_end_m = utt.speech_end_mono if utt.speech_end_mono > 0 else commit_m
+        eot_wait_ms = max(0, int(round((commit_m - sp_end_m) * 1000)))
+        stats = dict(utt.audio_stats or {})
+        return {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "source": utt.source,
+            "stop_reason": utt.stop_reason,
+            "wake_keyword": utt.wake_keyword,
+            "device": str(stats.get("device") or "default"),
+            "duration_sec": float(utt.duration_sec),
+            "speech_sec": float(utt.speech_sec),
+            "eot_wait_ms": eot_wait_ms,
+            "vad": {
+                "dynamic": bool(stats.get("dynamic_vad", True)),
+                "noise_floor_rms": float(stats.get("noise_floor_rms", 0.0)),
+                "effective_threshold": float(stats.get("effective_vad_threshold", 0.0)),
+                "rms_p10": float(stats.get("rms_p10", 0.0)),
+                "rms_p50": float(stats.get("rms_p50", 0.0)),
+                "rms_p90": float(stats.get("rms_p90", 0.0)),
+                "rms_max": float(stats.get("rms_max", 0.0)),
+                "trailing_silence_sec": float(stats.get("trailing_silence_sec", 0.0)),
+                "effective_debounce_sec": float(stats.get("effective_debounce_sec", 0.0)),
+            },
+            "asr_ms": int(asr_ms),
+            "asr_ok": bool(asr_ok),
+            "asr_text_len": len((asr_text or "").strip()),
+            "asr_error": str(asr_error or "")[:160],
+            "screen_prep_ms": 0,
+            "llm_total_ms": 0,
+            "rounds": 0,
+            "round_timings": [],
+            "tools_used": [],
+            "tts_calls": [],
+            "tts_total_synth_ms": 0,
+            "first_visual_ms": None,
+            "first_audio_ms": None,
+            "turn_total_ms": None,
+            "ok": True,
+            "error": "",
+            "_speech_end_mono": sp_end_m,
+            "_commit_mono": commit_m,
+            "_flushed": False,
+        }
+
+    def bind_active_turn(self, gen: int, trace: dict[str, Any] | None) -> None:
+        with self._lock:
+            self._active_gen = int(gen)
+            self._active_trace = trace
+
+    def record_tts_call(self, metric: dict[str, Any]) -> None:
+        with self._lock:
+            tr = self._active_trace
+            if tr is None or tr.get("_flushed"):
+                return
+            sp_end_m = float(tr.get("_speech_end_mono") or 0.0)
+            play_m = float(metric.get("play_start_mono") or time.monotonic())
+            offset_ms = max(0, int(round((play_m - sp_end_m) * 1000))) if sp_end_m > 0 else 0
+            synth_ms = int(metric.get("synth_ms") or 0)
+            entry = {
+                "text_len": int(metric.get("text_len") or 0),
+                "backend": str(metric.get("backend") or ""),
+                "synth_ms": synth_ms,
+                "audio_dur_sec": round(float(metric.get("audio_dur_sec") or 0.0), 3),
+                "offset_from_speech_end_ms": offset_ms,
+            }
+            tr["tts_calls"].append(entry)
+            tr["tts_total_synth_ms"] = int(tr.get("tts_total_synth_ms") or 0) + synth_ms
+            if tr.get("first_audio_ms") is None and metric.get("played", True):
+                tr["first_audio_ms"] = offset_ms
+
+    def finish_turn(
+        self,
+        trace: dict[str, Any] | None,
+        *,
+        provider: str = "",
+        model: str = "",
+        screen_prep_ms: int = 0,
+        llm_total_ms: int = 0,
+        rounds: int = 0,
+        round_timings: list[dict[str, Any]] | None = None,
+        tools_used: list[str] | None = None,
+        ok: bool = True,
+        error: str = "",
+    ) -> dict[str, Any] | None:
+        if trace is None:
+            return None
+        now_m = time.monotonic()
+        with self._lock:
+            if trace.get("_flushed"):
+                return None
+            trace["_flushed"] = True
+            sp_end_m = float(trace.get("_speech_end_mono") or now_m)
+            total_ms = max(0, int(round((now_m - sp_end_m) * 1000)))
+            trace["provider"] = provider
+            trace["model"] = model
+            trace["screen_prep_ms"] = int(screen_prep_ms)
+            trace["llm_total_ms"] = int(llm_total_ms)
+            trace["rounds"] = int(rounds)
+            trace["round_timings"] = list(round_timings or [])
+            trace["tools_used"] = list(tools_used or [])
+            trace["first_visual_ms"] = total_ms if ok else None
+            trace["turn_total_ms"] = total_ms
+            trace["ok"] = bool(ok)
+            trace["error"] = str(error or "")[:240]
+            clean = {k: v for k, v in trace.items() if not k.startswith("_")}
+            if self._active_trace is trace:
+                self._active_trace = None
+        self._append(clean)
+        return clean
+
+    def _append(self, row: dict[str, Any]) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self._lock:
+                with self.path.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
+    def load_recent(self, limit: int = 20) -> list[dict[str, Any]]:
+        if not self.path.exists():
+            return []
+        try:
+            lines = self.path.read_text(encoding="utf-8", errors="ignore").splitlines()[-max(1, int(limit)) :]
+            out: list[dict[str, Any]] = []
+            for ln in lines:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    obj = json.loads(ln)
+                    if isinstance(obj, dict):
+                        out.append(obj)
+                except Exception:
+                    continue
+            return out
+        except Exception:
+            return []
+
+    def summarize(self, limit: int = 15) -> dict[str, Any]:
+        rows = self.load_recent(limit=limit)
+        if not rows:
+            return {"count": 0, "metrics": {}, "latest": None}
+
+        def _agg(vals: list[float]) -> dict[str, int]:
+            if not vals:
+                return {}
+            s = sorted(vals)
+            n = len(s)
+            return {
+                "n": n,
+                "avg": int(round(sum(s) / n)),
+                "p50": int(round(s[min(n - 1, int(n * 0.50))])),
+                "p90": int(round(s[min(n - 1, int(n * 0.90))])),
+            }
+
+        def _collect(key: str, *, nonzero_only: bool = False) -> list[float]:
+            out: list[float] = []
+            for r in rows:
+                v = r.get(key)
+                if isinstance(v, (int, float)):
+                    if nonzero_only and v <= 0:
+                        continue
+                    out.append(float(v))
+            return out
+
+        metrics = {
+            "eot_wait_ms": _agg(_collect("eot_wait_ms")),
+            "asr_ms": _agg(_collect("asr_ms", nonzero_only=True)),
+            "screen_prep_ms": _agg(_collect("screen_prep_ms", nonzero_only=True)),
+            "llm_total_ms": _agg(_collect("llm_total_ms", nonzero_only=True)),
+            "tts_synth_ms": _agg(_collect("tts_total_synth_ms", nonzero_only=True)),
+            "first_visual_ms": _agg(_collect("first_visual_ms")),
+            "first_audio_ms": _agg(_collect("first_audio_ms")),
+        }
+        floors = [float((r.get("vad") or {}).get("noise_floor_rms") or 0.0) for r in rows if isinstance(r.get("vad"), dict)]
+        peaks = [float((r.get("vad") or {}).get("rms_max") or 0.0) for r in rows if isinstance(r.get("vad"), dict)]
+        return {
+            "count": len(rows),
+            "metrics": metrics,
+            "avg_noise_floor_rms": round(sum(floors) / len(floors), 5) if floors else 0.0,
+            "avg_rms_max": round(sum(peaks) / len(peaks), 5) if peaks else 0.0,
+            "latest": rows[-1],
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -1232,7 +1487,7 @@ class SherpaSpeakerBackend:
 
 @dataclass
 class VoiceUtterance:
-    source: str  # "hotkey" | "palette" | "wake_word" | "followup" | "energy_spike"
+    source: str  # "hotkey" | "palette" | "wake_word" | "followup" | "energy_spike" | "continuation"
     wav_bytes: bytes
     duration_sec: float
     speech_sec: float
@@ -1241,6 +1496,453 @@ class VoiceUtterance:
     wake_keyword: str = ""
     voiceprint_score: float | None = None
     eot_decision: EotDecision | None = None
+    speech_end_mono: float = 0.0
+    commit_mono: float = 0.0
+    audio_stats: dict[str, Any] = field(default_factory=dict)
+    segment_id: int = 0
+    onset_ts: float = 0.0
+
+
+class VoiceTurnCoordinator:
+    """
+    Thread-safe Segment Ledger for multi-segment voice turns & async inbox backpressure.
+
+    Solves all concurrent ASR/LLM/barge-in races deterministically:
+    1) Every captured utterance gets a monotonic `segment_id` + `epoch`.
+    2) If user continues speaking during a post-commit window (even while segment 1 is
+       still in ASR OR already running an LLM turn), both segments join the same ordered
+       batch (`_batch_ids`). Out-of-order ASR completion (`seg 2` arrives before `seg 1`)
+       waits until all batch segments finish or abort, then stitches in strict chronological
+       `segment_id` order with boundary-overlap deduplication.
+    3) Panic / explicit interrupt bumps `epoch`, causing any stale in-flight ASR result
+       from an older epoch to be cleanly dropped (`ignore_stale`).
+    4) Async voice inbox while a non-interrupted turn is busy is bounded by both segment
+       count (`max_inbox_segments`) and audio payload bytes (`max_inbox_audio_bytes`).
+    """
+
+    def __init__(
+        self,
+        *,
+        max_inbox_segments: int = 6,
+        max_inbox_audio_bytes: int = 4 * 1024 * 1024,
+    ):
+        self._lock = threading.RLock()
+        self.max_inbox_segments = max(1, int(max_inbox_segments))
+        self.max_inbox_audio_bytes = max(64 * 1024, int(max_inbox_audio_bytes))
+
+        self.epoch: int = 1
+        self.turn_in_flight: bool = False
+        self.in_flight_gen: int = -1
+        self.voice_turn_in_flight: bool = False
+        self.active_voice_text: str = ""
+        self.active_voice_audios: list[dict[str, str]] = []
+        self.active_voice_stop_reason: str = ""
+
+        # Segment ledger: seg_id -> {id, epoch, source, status, text, audios, stop_reason, trace}
+        # status in ("CAPTURING", "ASR_PENDING", "ASR_DONE", "DROPPED")
+        self._next_synth_id: int = 100_000
+        self._segments: dict[int, dict[str, Any]] = {}
+        self._batch_ids: list[int] = []
+        self.async_inbox: list[dict[str, Any]] = []
+
+    @property
+    def continuation_pending(self) -> int:
+        with self._lock:
+            return sum(
+                1
+                for sid in self._batch_ids
+                if self._segments.get(sid, {}).get("status") in ("CAPTURING", "ASR_PENDING")
+                and self._segments.get(sid, {}).get("source") == "continuation"
+            )
+
+    @property
+    def continuation_capturing(self) -> bool:
+        with self._lock:
+            return any(
+                self._segments.get(sid, {}).get("status") in ("CAPTURING", "ASR_PENDING")
+                and self._segments.get(sid, {}).get("source") == "continuation"
+                for sid in self._batch_ids
+            )
+
+    def current_epoch(self) -> int:
+        with self._lock:
+            return self.epoch
+
+    def _alloc_synth_id_locked(self) -> int:
+        self._next_synth_id += 1
+        return self._next_synth_id
+
+    @staticmethod
+    def _join_texts(parts: list[str]) -> str:
+        clean = [p.strip() for p in parts if p and p.strip()]
+        if not clean:
+            return ""
+        out = clean[0]
+        for nxt in clean[1:]:
+            # Deduplicate brief boundary overlap (2..12 chars) from pre-roll or ASR chunk overlap
+            out_cmp = out.rstrip("，。、,.!?！？ ")
+            max_ov = min(12, len(out_cmp), len(nxt))
+            trimmed = nxt
+            for k in range(max_ov, 1, -1):
+                if out_cmp.endswith(nxt[:k]):
+                    trimmed = nxt[k:].lstrip("，。、,. ")
+                    break
+            if not trimmed:
+                continue
+            if out and trimmed and out[-1].isascii() and trimmed[0].isascii():
+                out = f"{out} {trimmed}"
+            else:
+                out = f"{out}，{trimmed}"
+        return out
+
+    @staticmethod
+    def _audio_item_bytes(audios: list[dict[str, str]]) -> int:
+        return sum(len(str(a.get("b64") or "")) for a in (audios or []))
+
+    def _enqueue_inbox_locked(self, item: dict[str, Any]) -> tuple[int, int]:
+        """Push into bounded async_inbox, dropping oldest entries if limits exceeded. Returns (count, dropped)."""
+        if self._audio_item_bytes(item.get("audios") or []) > self.max_inbox_audio_bytes:
+            # Even a single oversized audio payload must not violate max_inbox_audio_bytes; keep ASR text!
+            item = {**item, "audios": []}
+        self.async_inbox.append(item)
+        dropped = 0
+        while len(self.async_inbox) > self.max_inbox_segments:
+            self.async_inbox.pop(0)
+            dropped += 1
+        while len(self.async_inbox) > 1:
+            total_b = sum(self._audio_item_bytes(it.get("audios") or []) for it in self.async_inbox)
+            if total_b <= self.max_inbox_audio_bytes:
+                break
+            self.async_inbox.pop(0)
+            dropped += 1
+        return len(self.async_inbox), dropped
+
+    def mark_turn_started(
+        self,
+        gen: int,
+        *,
+        voice_origin: bool,
+        text: str = "",
+        audios: list[dict[str, str]] | None = None,
+        stop_reason: str = "",
+    ) -> None:
+        with self._lock:
+            self.turn_in_flight = True
+            self.in_flight_gen = int(gen)
+            self.voice_turn_in_flight = bool(voice_origin)
+            if voice_origin:
+                self.active_voice_text = (text or "").strip()
+                self.active_voice_audios = list(audios or [])
+                self.active_voice_stop_reason = str(stop_reason or "")
+            else:
+                self.active_voice_text = ""
+                self.active_voice_audios = []
+                self.active_voice_stop_reason = ""
+
+    def register_capture_started(self, segment_id: int, *, source: str = "hotkey") -> dict[str, Any]:
+        """Register a newly started capture segment in the ledger under the current epoch."""
+        with self._lock:
+            sid = int(segment_id) if int(segment_id) > 0 else self._alloc_synth_id_locked()
+            if sid not in self._segments:
+                self._segments[sid] = {
+                    "id": sid,
+                    "epoch": self.epoch,
+                    "source": str(source or "hotkey"),
+                    "status": "CAPTURING",
+                    "text": "",
+                    "audios": [],
+                    "stop_reason": "",
+                    "trace": None,
+                }
+            if sid not in self._batch_ids:
+                self._batch_ids.append(sid)
+            return {"segment_id": sid, "epoch": self.epoch, "batch_size": len(self._batch_ids)}
+
+    def on_continuation_started(self, segment_id: int = 0) -> dict[str, Any]:
+        """Called when user resumes speaking during post-commit continuation window."""
+        with self._lock:
+            interrupted_voice_turn = False
+            stitched_prefix = 0
+            if self.voice_turn_in_flight:
+                interrupted_voice_turn = True
+                if self.active_voice_stop_reason != "wake_only" and (self.active_voice_text or self.active_voice_audios):
+                    # Preserve interrupted turn's already-recognized payload as the earliest segment in the batch
+                    prefix_id = min(self._batch_ids) - 1 if self._batch_ids else 0
+                    if prefix_id <= 0:
+                        prefix_id = -1
+                        while prefix_id in self._segments:
+                            prefix_id -= 1
+                    self._segments[prefix_id] = {
+                        "id": prefix_id,
+                        "epoch": self.epoch,
+                        "source": "interrupted_prefix",
+                        "status": "ASR_DONE",
+                        "text": self.active_voice_text,
+                        "audios": list(self.active_voice_audios),
+                        "stop_reason": self.active_voice_stop_reason or "silence_debounce",
+                        "trace": None,
+                    }
+                    self._batch_ids.insert(0, prefix_id)
+                    stitched_prefix = 1
+                self.turn_in_flight = False
+                self.in_flight_gen = -1
+                self.voice_turn_in_flight = False
+                self.active_voice_text = ""
+                self.active_voice_audios = []
+                self.active_voice_stop_reason = ""
+
+            sid = int(segment_id) if int(segment_id) > 0 else self._alloc_synth_id_locked()
+            existing = self._segments.get(sid)
+            if existing is None or existing.get("status") not in ("ASR_PENDING", "ASR_DONE"):
+                self._segments[sid] = {
+                    "id": sid,
+                    "epoch": self.epoch,
+                    "source": "continuation",
+                    "status": "CAPTURING",
+                    "text": "",
+                    "audios": [],
+                    "stop_reason": "",
+                    "trace": None,
+                }
+            if sid not in self._batch_ids:
+                self._batch_ids.append(sid)
+
+            ready_cnt = sum(
+                1 for x in self._batch_ids if self._segments.get(x, {}).get("status") == "ASR_DONE"
+            )
+            return {
+                "interrupted_voice_turn": interrupted_voice_turn,
+                "stitched_count": ready_cnt or stitched_prefix,
+                "continuation_pending": self.continuation_pending,
+                "segment_id": sid,
+                "epoch": self.epoch,
+            }
+
+    def mark_segment_asr_pending(self, segment_id: int, *, source: str = "hotkey") -> int:
+        """Mark a committed capture segment as awaiting ASR completion; returns current epoch."""
+        with self._lock:
+            sid = int(segment_id) if int(segment_id) > 0 else self._alloc_synth_id_locked()
+            seg = self._segments.get(sid)
+            if seg is None:
+                self._segments[sid] = {
+                    "id": sid,
+                    "epoch": self.epoch,
+                    "source": str(source or "hotkey"),
+                    "status": "ASR_PENDING",
+                    "text": "",
+                    "audios": [],
+                    "stop_reason": "",
+                    "trace": None,
+                }
+            else:
+                if seg["status"] == "CAPTURING":
+                    seg["status"] = "ASR_PENDING"
+            if sid not in self._batch_ids:
+                self._batch_ids.append(sid)
+            return self.epoch
+
+    def _try_flush_batch_locked(self, *, daemon_capturing: bool) -> dict[str, Any]:
+        """Flush `_batch_ids` in strict chronological order iff no batch segment is still pending."""
+        if daemon_capturing:
+            return {"action": "stitched_pending"}
+        for sid in self._batch_ids:
+            st = self._segments.get(sid, {}).get("status")
+            if st in ("CAPTURING", "ASR_PENDING"):
+                return {"action": "stitched_pending"}
+
+        ordered_ids = sorted(self._batch_ids)
+        segs = [self._segments.pop(sid) for sid in ordered_ids if sid in self._segments]
+        self._batch_ids.clear()
+
+        valid_segs = [
+            s for s in segs
+            if s.get("status") == "ASR_DONE" and s.get("stop_reason") != "wake_only"
+        ]
+        all_texts = [str(s.get("text") or "") for s in valid_segs if str(s.get("text") or "").strip()]
+        all_audios: list[dict[str, str]] = []
+        for s in valid_segs:
+            all_audios.extend(list(s.get("audios") or []))
+        had_stitched = len(valid_segs) > 1 or any(
+            s.get("source") in ("continuation", "interrupted_prefix") for s in valid_segs
+        )
+        last_seg = valid_segs[-1] if valid_segs else (segs[-1] if segs else {})
+
+        merged_text = self._join_texts(all_texts)
+        if not merged_text and not all_audios:
+            return {"action": "ignore_empty"}
+
+        if self.turn_in_flight:
+            cnt, dropped = self._enqueue_inbox_locked({
+                "text": merged_text,
+                "audios": all_audios,
+                "trace": last_seg.get("trace"),
+                "source": str(last_seg.get("source") or "hotkey"),
+                "stop_reason": str(last_seg.get("stop_reason") or "silence_debounce"),
+            })
+            return {
+                "action": "queued_async",
+                "inbox_count": cnt,
+                "dropped_oldest": dropped,
+            }
+
+        return {
+            "action": "submit_now",
+            "text": merged_text,
+            "audios": all_audios,
+            "trace": last_seg.get("trace"),
+            "source": str(last_seg.get("source") or "hotkey"),
+            "stop_reason": str(last_seg.get("stop_reason") or "silence_debounce"),
+            "stitched": had_stitched,
+            "segment_ids": [s["id"] for s in valid_segs],
+        }
+
+    def on_voice_result(
+        self,
+        *,
+        text: str,
+        audios: list[dict[str, str]],
+        stop_reason: str,
+        source: str,
+        voice_trace: dict[str, Any] | None,
+        daemon_capturing: bool,
+        segment_id: int = 0,
+        epoch: int | None = None,
+    ) -> dict[str, Any]:
+        """
+        Reconcile a completed ASR segment into the Segment Ledger.
+        Guarantees strict chronological stitching even under arbitrary out-of-order ASR arrival!
+        """
+        with self._lock:
+            if epoch is not None and int(epoch) != self.epoch:
+                return {"action": "ignore_stale", "reason": "epoch_mismatch"}
+
+            t = (text or "").strip()
+            aud = list(audios or [])
+            sid = int(segment_id)
+
+            if sid <= 0:
+                # Backward-compatible path for callers without explicit segment_id:
+                # - continuation binds to oldest pending continuation segment
+                # - non-continuation arriving while continuation is already pending chronologically precedes it
+                matched = 0
+                if source == "continuation":
+                    for cand in self._batch_ids:
+                        s = self._segments.get(cand)
+                        if s and s["source"] == "continuation" and s["status"] in ("CAPTURING", "ASR_PENDING"):
+                            matched = cand
+                            break
+                elif self._batch_ids:
+                    cand_pre = min(self._batch_ids) - 1
+                    while cand_pre in self._segments:
+                        cand_pre -= 1
+                    matched = cand_pre
+                sid = matched if matched != 0 else self._alloc_synth_id_locked()
+
+            seg = self._segments.get(sid)
+            if seg is None:
+                seg = {
+                    "id": sid,
+                    "epoch": self.epoch,
+                    "source": str(source or "hotkey"),
+                    "status": "ASR_DONE",
+                    "text": t,
+                    "audios": aud,
+                    "stop_reason": str(stop_reason or ""),
+                    "trace": voice_trace,
+                }
+                self._segments[sid] = seg
+                if sid not in self._batch_ids:
+                    self._batch_ids.append(sid)
+            else:
+                if seg.get("status") == "DROPPED":
+                    return {"action": "ignore_stale", "reason": "segment_dropped"}
+                seg["status"] = "ASR_DONE"
+                seg["text"] = t
+                seg["audios"] = aud
+                seg["stop_reason"] = str(stop_reason or "")
+                seg["trace"] = voice_trace
+
+            return self._try_flush_batch_locked(daemon_capturing=daemon_capturing)
+
+    def on_segment_aborted(
+        self,
+        segment_id: int = 0,
+        *,
+        epoch: int | None = None,
+        daemon_capturing: bool = False,
+    ) -> dict[str, Any] | None:
+        """Mark a cancelled/empty segment as DROPPED and flush any remaining completed segments."""
+        with self._lock:
+            if epoch is not None and int(epoch) != self.epoch:
+                return None
+            sid = int(segment_id)
+            if sid <= 0:
+                # Fallback: pick newest CAPTURING continuation segment
+                for cand in reversed(self._batch_ids):
+                    s = self._segments.get(cand)
+                    if s and s["status"] == "CAPTURING":
+                        sid = cand
+                        break
+            if sid <= 0 or sid not in self._segments:
+                return None
+            self._segments[sid]["status"] = "DROPPED"
+            res = self._try_flush_batch_locked(daemon_capturing=daemon_capturing)
+            if res.get("action") in ("submit_now", "queued_async"):
+                return res
+            return None
+
+    def on_continuation_capture_aborted(self, segment_id: int = 0) -> dict[str, Any] | None:
+        """Backward-compatible wrapper around `on_segment_aborted`."""
+        return self.on_segment_aborted(segment_id=segment_id, daemon_capturing=False)
+
+    def on_turn_finished(self, gen: int, *, daemon_capturing: bool) -> dict[str, Any] | None:
+        """Mark current turn done and pop any accumulated async voice inbox into one merged turn."""
+        with self._lock:
+            if int(gen) != self.in_flight_gen:
+                return None
+            self.turn_in_flight = False
+            self.in_flight_gen = -1
+            self.voice_turn_in_flight = False
+            self.active_voice_text = ""
+            self.active_voice_audios = []
+            self.active_voice_stop_reason = ""
+
+            has_pending = any(
+                self._segments.get(sid, {}).get("status") in ("CAPTURING", "ASR_PENDING")
+                for sid in self._batch_ids
+            )
+            if not self.async_inbox or has_pending or daemon_capturing:
+                return None
+            items = list(self.async_inbox)
+            self.async_inbox.clear()
+            merged_text = self._join_texts([str(it.get("text") or "") for it in items])
+            merged_audios: list[dict[str, str]] = []
+            for it in items:
+                merged_audios.extend(list(it.get("audios") or []))
+            last_trace = items[-1].get("trace")
+            if not merged_text and not merged_audios:
+                return None
+            return {
+                "text": merged_text,
+                "audios": merged_audios,
+                "trace": last_trace,
+                "count": len(items),
+            }
+
+    def reset_all(self) -> int:
+        """Clear all state and bump epoch so any stale in-flight ASR callbacks are safely ignored."""
+        with self._lock:
+            self.epoch += 1
+            self.turn_in_flight = False
+            self.in_flight_gen = -1
+            self.voice_turn_in_flight = False
+            self.active_voice_text = ""
+            self.active_voice_audios = []
+            self.active_voice_stop_reason = ""
+            self._segments.clear()
+            self._batch_ids.clear()
+            self.async_inbox.clear()
+            return self.epoch
 
 
 class VoiceDaemon:
@@ -1268,8 +1970,13 @@ class VoiceDaemon:
         on_state_changed: Callable[[str, str], None] | None = None,
         on_wake_rejected: Callable[[str, str], None] | None = None,
         on_interrupt: Callable[[str, str], None] | None = None,
+        on_continuation_started: Callable[..., None] | None = None,
+        on_capture_started: Callable[[int, str], None] | None = None,
+        on_capture_aborted: Callable[[int, str], None] | None = None,
         kws_backend: Any = None,
         speaker_backend: Any = None,
+        silero_vad_backend: Any = None,
+        smart_turn_backend: Any = None,
         winmm_override: Any = None,
     ):
         self.root = root
@@ -1278,8 +1985,13 @@ class VoiceDaemon:
         self.on_state_changed = on_state_changed
         self.on_wake_rejected = on_wake_rejected
         self.on_interrupt = on_interrupt
+        self.on_continuation_started = on_continuation_started
+        self.on_capture_started = on_capture_started
+        self.on_capture_aborted = on_capture_aborted
         self._kws_override = kws_backend
         self._speaker_override = speaker_backend
+        self._silero_vad_override = silero_vad_backend
+        self._smart_turn_override = smart_turn_backend
         self._winmm_override = winmm_override
 
         self._lock = threading.RLock()
@@ -1289,8 +2001,19 @@ class VoiceDaemon:
         self._kws_error: str = ""
         self._speaker: Any = None
         self._speaker_error: str = ""
+        self._silero_vad: SileroVadOnnx | Any = None
+        self._silero_vad_error: str = ""
+        self._silero_vad_path: Path | None = None
+        self._smart_turn: SmartTurnV3Onnx | Any = None
+        self._smart_turn_error: str = ""
+        self._smart_turn_path: Path | None = None
         self._voiceprint: VoiceprintStore = VoiceprintStore(root / "state" / "voiceprint.json")
         self._eot = StatisticalEotPredictor(root / "state" / "voice_eot_stats.jsonl", log_enabled=True)
+        self._vad = AdaptiveVadTracker()
+        self._capture_last_vad_prob: float | None = None
+        self._capture_last_eot_prob: float | None = None
+        self._capture_last_eot_ms: float = 0.0
+        self._last_smart_turn_check_silence: float = -1.0
         self._tts_speaking: bool = False
         self._tts_mute_until: float = 0.0
 
@@ -1303,16 +2026,20 @@ class VoiceDaemon:
         self._active_input_pref: str = ""
         self._leaked_refs: list[Any] = []
 
-        # Pre-roll ring (~1.8s of 16kHz PCM16 for wake-word voiceprint verification & smooth onset)
-        self._preroll: list[bytes] = []
+        # Pre-roll ring (~1.8s of timestamped 16kHz PCM16 for voiceprint & clean onset slicing)
+        self._preroll: list[tuple[float, bytes]] = []
         self._preroll_max_chunks = 18
 
-        # Active capture state
+        # Active capture state (monotonic segment_id for strict Segment Ledger ordering)
+        self._next_segment_id: int = 0
+        self._capture_segment_id: int = 0
+        self._capture_onset_ts: float = 0.0
         self._capturing: bool = False
         self._capture_source: str = ""
         self._capture_mode: str = "toggle"  # "hold" | "toggle" | "wake"
         self._capture_chunks: list[bytes] = []
         self._capture_recent_rms: list[float] = []
+        self._capture_all_rms: list[float] = []
         self._capture_speech_sec: float = 0.0
         self._capture_trailing_silence_sec: float = 0.0
         self._capture_total_sec: float = 0.0
@@ -1321,10 +2048,14 @@ class VoiceDaemon:
         self._capture_stop_now: bool = False
         self._capture_cancel_now: bool = False
 
-        # Async utterance merge & barge-in tracking
+        # Async utterance merge & barge-in / post-commit continuation tracking
         self._last_attention_ts: float = 0.0
         self._last_commit_ts: float = 0.0
         self._last_commit_source: str = ""
+        self._last_commit_reason: str = ""
+        self._continuation_until: float = 0.0
+        self._continuation_commit_ts: float = 0.0
+        self._continuation_onset_chunks: int = 0
         self._pending_merge_timer: threading.Timer | None = None
         self._pending_merge_utt: VoiceUtterance | None = None
         self._enrolling: bool = False
@@ -1372,6 +2103,8 @@ class VoiceDaemon:
             new_pref = self._configured_input_pref()
             dev_changed = new_pref != self._active_input_pref
             self._active_input_pref = new_pref
+            if dev_changed:
+                self._reset_vad_full_locked()
             if self._running:
                 if dev_changed and self._stream_thread is not None and self._stream_thread.is_alive():
                     self._stop_stream_locked()
@@ -1404,6 +2137,8 @@ class VoiceDaemon:
             new_pref = self._configured_input_pref()
             dev_changed = new_pref != self._active_input_pref
             self._active_input_pref = new_pref
+            if dev_changed:
+                self._reset_vad_full_locked()
             if self._running:
                 if dev_changed and self._stream_thread is not None and self._stream_thread.is_alive():
                     self._stop_stream_locked()
@@ -1473,6 +2208,68 @@ class VoiceDaemon:
             self._speaker_error = ""
         elif vp_blk is not None and (vp_blk.enabled or self._voiceprint.is_enrolled):
             self._ensure_speaker_backend_locked()
+
+        # Sync pluggable neural VAD (Silero VAD ONNX)
+        nvad_mode = str(vc.get("neural_vad", "auto") or "auto").strip().lower()
+        if nvad_mode == "off":
+            self._silero_vad = None
+            self._silero_vad_error = ""
+            self._silero_vad_path = None
+        elif self._silero_vad_override is not None:
+            self._silero_vad = self._silero_vad_override
+            self._silero_vad_error = ""
+        else:
+            vpath = discover_silero_vad_path(self.root, str(vc.get("vad_model_path") or ""))
+            if vpath is None:
+                self._silero_vad = None
+                self._silero_vad_path = None
+                self._silero_vad_error = "Silero VAD ONNX not found under state/models/vad/" if nvad_mode == "silero" else ""
+            elif self._silero_vad is None or self._silero_vad_path != vpath:
+                inst, err = load_silero_vad(self.root, str(vpath))
+                self._silero_vad = inst
+                self._silero_vad_path = vpath if inst is not None else None
+                self._silero_vad_error = err
+
+        # Sync pluggable neural EOT (Pipecat Smart Turn v3 ONNX)
+        neot_mode = str(vc.get("neural_eot", "auto") or "auto").strip().lower()
+        if neot_mode == "off":
+            self._smart_turn = None
+            self._smart_turn_error = ""
+            self._smart_turn_path = None
+        elif self._smart_turn_override is not None:
+            self._smart_turn = self._smart_turn_override
+            self._smart_turn_error = ""
+        else:
+            epath = discover_smart_turn_path(self.root, str(vc.get("eot_model_path") or ""))
+            if epath is None:
+                self._smart_turn = None
+                self._smart_turn_path = None
+                self._smart_turn_error = "Smart Turn v3 ONNX not found under state/models/eot/" if neot_mode == "smart_turn" else ""
+            elif self._smart_turn is None or self._smart_turn_path != epath:
+                inst, err = load_smart_turn_v3(self.root, str(epath))
+                self._smart_turn = inst
+                self._smart_turn_path = epath if inst is not None else None
+                self._smart_turn_error = err
+
+    def _reset_vad_full_locked(self) -> None:
+        self._vad.reset()
+        if self._silero_vad is not None and hasattr(self._silero_vad, "reset"):
+            try:
+                self._silero_vad.reset()
+            except Exception:
+                pass
+
+    def _reset_vad_utterance_locked(self) -> None:
+        self._vad.reset_utterance()
+        self._capture_last_vad_prob = None
+        self._capture_last_eot_prob = None
+        self._capture_last_eot_ms = 0.0
+        self._last_smart_turn_check_silence = -1.0
+        if self._silero_vad is not None and hasattr(self._silero_vad, "reset"):
+            try:
+                self._silero_vad.reset()
+            except Exception:
+                pass
 
     def _ensure_speaker_backend_locked(self) -> Any:
         if self._speaker_override is not None:
@@ -1548,10 +2345,16 @@ class VoiceDaemon:
                 reasons.append(b.reason or b.name)
         return suppressed, allow_interrupt, ",".join(reasons)
 
-    def _needs_continuous_stream_locked(self) -> bool:
+    def _continuation_window_sec_locked(self) -> float:
+        return max(0.0, min(15.0, float(self._voice_cfg().get("continuation_window_sec", 4.5) or 0.0)))
+
+    def _needs_continuous_stream_locked(self, now: float | None = None) -> bool:
         if not bool(self._voice_cfg().get("enabled", True)):
             return False
         if self._capturing or self._enrolling:
+            return True
+        ts = time.monotonic() if now is None else float(now)
+        if self._continuation_until > 0.0 and ts < self._continuation_until:
             return True
         for b in self._effective_blocks_locked():
             if not b.enabled or not b.active:
@@ -1574,11 +2377,13 @@ class VoiceDaemon:
             self._running = False
             self._capturing = False
             self._enrolling = False
+            self._continuation_until = 0.0
+            self._continuation_onset_chunks = 0
             self._cancel_merge_timer_locked()
             self._stop_stream_locked()
 
-    def _sync_stream_lifecycle_locked(self) -> None:
-        if self._needs_continuous_stream_locked():
+    def _sync_stream_lifecycle_locked(self, now: float | None = None) -> None:
+        if self._needs_continuous_stream_locked(now=now):
             self._ensure_stream_running_locked()
         else:
             self._stop_stream_locked()
@@ -1625,8 +2430,44 @@ class VoiceDaemon:
         with self._lock:
             return self._capture_mode if self._capturing else ""
 
+    def _alloc_segment_id_locked(self) -> int:
+        self._next_segment_id += 1
+        return self._next_segment_id
+
+    def _emit_capture_started(self, segment_id: int, source: str) -> None:
+        cb = self.on_capture_started
+        if cb is not None and segment_id > 0:
+            try:
+                cb(segment_id, source)
+            except Exception:
+                pass
+
+    def _emit_capture_aborted(self, segment_id: int, reason: str) -> None:
+        cb = self.on_capture_aborted
+        if cb is not None and segment_id > 0:
+            try:
+                cb(segment_id, reason)
+            except Exception:
+                pass
+
+    def _emit_continuation_started(self, gap_sec: float, segment_id: int) -> None:
+        cb = self.on_continuation_started
+        if cb is None:
+            return
+        try:
+            cb(gap_sec, segment_id)
+        except TypeError:
+            try:
+                cb(gap_sec)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
     def start_capture(self, *, source: str = "hotkey", mode: str = "toggle") -> bool:
         """Start capturing a voice utterance (from hotkey or palette mic button)."""
+        seg_id = 0
+        retired_merge_seg = 0
         with self._lock:
             if not bool(self._voice_cfg().get("enabled", True)):
                 return False
@@ -1642,6 +2483,7 @@ class VoiceDaemon:
             merge_prefix: list[bytes] = []
             if self._pending_merge_utt is not None:
                 self._cancel_merge_timer_locked()
+                retired_merge_seg = int(self._pending_merge_utt.segment_id or 0)
                 # Extract raw PCM frames from previous wav to stitch cleanly
                 try:
                     with wave.open(io.BytesIO(self._pending_merge_utt.wav_bytes), "rb") as wf:
@@ -1655,11 +2497,18 @@ class VoiceDaemon:
                 self._capture_mode = mode
                 return True
 
+            seg_id = self._alloc_segment_id_locked()
+            self._capture_segment_id = seg_id
+            self._capture_onset_ts = now
             self._capturing = True
+            self._continuation_until = 0.0
+            self._continuation_onset_chunks = 0
             self._capture_source = source
             self._capture_mode = mode
-            self._capture_chunks = merge_prefix + list(self._preroll[-3:])  # ~300ms pre-roll if stream active
+            self._capture_chunks = merge_prefix + [b for _t, b in self._preroll[-3:]]  # ~300ms pre-roll if stream active
             self._capture_recent_rms = []
+            self._capture_all_rms = []
+            self._reset_vad_utterance_locked()
             self._capture_speech_sec = 0.0
             self._capture_trailing_silence_sec = 0.0
             self._capture_total_sec = 0.0
@@ -1669,6 +2518,9 @@ class VoiceDaemon:
             self._capture_cancel_now = False
             self._ensure_stream_running_locked()
 
+        if retired_merge_seg > 0:
+            self._emit_capture_aborted(retired_merge_seg, "merged_into_next")
+        self._emit_capture_started(seg_id, source)
         self._emit_state("listening_hold" if mode == "hold" else "listening_toggle", source)
         return True
 
@@ -1684,28 +2536,48 @@ class VoiceDaemon:
     def stop_capture(self, *, reason: str = "manual_stop") -> bool:
         """Finish current capture and emit utterance (e.g. hold released or second toggle press)."""
         utt: VoiceUtterance | None = None
+        aborted_seg = 0
         with self._lock:
             if not self._capturing:
                 return False
+            cur_seg = self._capture_segment_id
             utt = self._finalize_capture_locked(reason=reason, decision=None)
+            if utt is None:
+                aborted_seg = cur_seg
             self._sync_stream_lifecycle_locked()
         if utt is not None:
             self._dispatch_utterance(utt)
         else:
+            if aborted_seg > 0:
+                self._emit_capture_aborted(aborted_seg, "empty")
             self._emit_state("idle", "empty")
         return True
 
     def cancel_capture(self) -> None:
+        aborted_seg = 0
         with self._lock:
             self._cancel_merge_timer_locked()
             self._pending_merge_utt = None
+            self._continuation_until = 0.0
+            self._continuation_onset_chunks = 0
             if not self._capturing:
+                self._sync_stream_lifecycle_locked()
                 return
+            aborted_seg = self._capture_segment_id
+            self._capture_segment_id = 0
             self._capturing = False
             self._capture_chunks = []
             self._capture_cancel_now = True
             self._sync_stream_lifecycle_locked()
+        if aborted_seg > 0:
+            self._emit_capture_aborted(aborted_seg, "cancelled")
         self._emit_state("idle", "cancelled")
+
+    def clear_continuation_window(self) -> None:
+        with self._lock:
+            self._continuation_until = 0.0
+            self._continuation_onset_chunks = 0
+            self._sync_stream_lifecycle_locked()
 
     def note_reply_finished(self) -> None:
         with self._lock:
@@ -1717,7 +2589,11 @@ class VoiceDaemon:
         with self._lock:
             self._tts_speaking = bool(speaking)
             if not speaking:
-                self._tts_mute_until = max(self._tts_mute_until, now + max(0.0, float(cooldown_sec)))
+                cd = max(0.0, float(cooldown_sec))
+                if cd <= 0.0:
+                    self._tts_mute_until = 0.0
+                else:
+                    self._tts_mute_until = max(self._tts_mute_until, now + cd)
 
     def set_wake_enabled(self, enabled: bool) -> list[dict[str, Any]]:
         with self._lock:
@@ -1735,6 +2611,8 @@ class VoiceDaemon:
             new_pref = self._configured_input_pref()
             dev_changed = new_pref != self._active_input_pref
             self._active_input_pref = new_pref
+            if dev_changed:
+                self._reset_vad_full_locked()
             if self._running:
                 if dev_changed and self._stream_thread is not None and self._stream_thread.is_alive():
                     self._stop_stream_locked()
@@ -1749,6 +2627,8 @@ class VoiceDaemon:
             new_pref = self._configured_input_pref()
             dev_changed = new_pref != self._active_input_pref
             self._active_input_pref = new_pref
+            if dev_changed:
+                self._reset_vad_full_locked()
             if self._running:
                 if dev_changed and self._stream_thread is not None and self._stream_thread.is_alive():
                     self._stop_stream_locked()
@@ -1800,6 +2680,8 @@ class VoiceDaemon:
             new_pref = self._configured_input_pref()
             dev_changed = new_pref != self._active_input_pref
             self._active_input_pref = new_pref
+            if dev_changed:
+                self._reset_vad_full_locked()
             if self._running:
                 if dev_changed and self._stream_thread is not None and self._stream_thread.is_alive():
                     self._stop_stream_locked()
@@ -1858,6 +2740,19 @@ class VoiceDaemon:
                 "voiceprint_threshold": vp_blk.threshold if vp_blk else 0.58,
                 "voiceprint": self._voiceprint.status(),
                 "silence_debounce_sec": eot_blk.silence_debounce_sec,
+                "dynamic_vad": eot_blk.dynamic_vad,
+                "vad_backend": (
+                    "silero_onnx"
+                    if self._silero_vad is not None
+                    else ("adaptive_rms" if eot_blk.dynamic_vad else "static_rms")
+                ),
+                "eot_backend": "smart_turn_v3_onnx" if self._smart_turn is not None else "statistical",
+                "vad_model_error": self._silero_vad_error,
+                "eot_model_error": self._smart_turn_error,
+                "noise_floor_rms": round(self._vad.noise_floor, 5),
+                "effective_vad_threshold": round(self._vad.last_threshold, 5),
+                "continuation_window_sec": self._continuation_window_sec_locked(),
+                "continuation_watching": bool(self._continuation_until > 0.0 and ts < self._continuation_until),
                 "eot_block": eot_blk.describe(ts),
                 "eot_stats": self._eot.summary(),
                 "blocks": [b.describe(ts) for b in self._base_blocks],
@@ -1993,8 +2888,28 @@ class VoiceDaemon:
         utterance_to_emit: VoiceUtterance | None = None
         rejected_notice: tuple[str, str] | None = None
         interrupt_notice: tuple[str, str] | None = None
+        continuation_notice: tuple[float, int] | None = None
+        capture_started_notice: tuple[int, str] | None = None
+        capture_aborted_notice: tuple[int, str] | None = None
+        sync_lifecycle_after = False
         state_event: tuple[str, str] | None = None
         result_tag = "idle"
+
+        # Pre-compute neural VAD outside `self._lock` so ONNX inference never blocks UI/control threads
+        pre_silero_prob: float | None = None
+        with self._lock:
+            silero_ref = self._silero_vad if (
+                not self._enrolling
+                and (self._capturing or (self._continuation_until > 0.0 and ts < self._continuation_until))
+            ) else None
+        if silero_ref is not None:
+            try:
+                pre_silero_prob = float(silero_ref.process_pcm16(pcm16))
+            except Exception:
+                pre_silero_prob = None
+
+        smart_turn_job: tuple[Any, bytes, int, float, float] | None = None
+        pending_eot_eval: tuple[AudioEndOfTurnBlock, float, float] | None = None
 
         with self._lock:
             # 1. Enrollment mode takes exclusive priority over KWS/capture
@@ -2017,8 +2932,8 @@ class VoiceDaemon:
             # Prune expired dynamic overlays before evaluating audio attention blocks
             self._prune_expired_locked(ts)
 
-            # Maintain pre-roll ring
-            self._preroll.append(pcm16)
+            # Maintain timestamped pre-roll ring
+            self._preroll.append((ts, pcm16))
             if len(self._preroll) > self._preroll_max_chunks:
                 self._preroll = self._preroll[-self._preroll_max_chunks :]
 
@@ -2042,16 +2957,23 @@ class VoiceDaemon:
                         pass
                     else:
                         return True, None, "gate_disabled"
-                wake_pcm = b"".join(self._preroll[-14:])
+                wake_pcm = b"".join(b for _t, b in self._preroll[-14:])
                 vp_score_local: float | None = None
                 sp = self._ensure_speaker_backend_locked()
                 if sp is not None and self._voiceprint.is_enrolled:
+                    # Release self._lock during speaker embedding extraction so UI/control calls never stall
+                    self._lock.release()
                     try:
                         emb = sp.extract(wake_pcm)
-                        if emb is not None:
-                            vp_score_local = self._voiceprint.score(emb)
                     except Exception:
-                        vp_score_local = None
+                        emb = None
+                    finally:
+                        self._lock.acquire()
+                    if emb is not None:
+                        try:
+                            vp_score_local = self._voiceprint.score(emb)
+                        except Exception:
+                            vp_score_local = None
                 if vp_blk is not None and vp_blk.enabled:
                     ok_vp, reason_vp = vp_blk.evaluate_score(
                         vp_score_local,
@@ -2064,14 +2986,29 @@ class VoiceDaemon:
             # 2. Active utterance capture mode
             if self._capturing:
                 eot_blk = self._get_eot_block_locked()
+                rms_is_sp, eff_vad_thr, _floor_now = self._vad.update_and_classify(
+                    rms,
+                    dynamic=eot_blk.dynamic_vad,
+                    fallback_threshold=eot_blk.vad_threshold,
+                    snr_ratio=eot_blk.vad_snr_ratio,
+                )
+                is_sp = rms_is_sp
+                if self._silero_vad is not None and pre_silero_prob is not None:
+                    self._capture_last_vad_prob = pre_silero_prob
+                    # Hysteresis: 0.45 to enter speech, 0.35 to stay in speech
+                    sp_thr = 0.35 if (self._capture_speech_sec > 0.0 and self._capture_trailing_silence_sec == 0.0) else 0.45
+                    is_sp = pre_silero_prob >= sp_thr
                 self._capture_chunks.append(pcm16)
                 self._capture_recent_rms.append(rms)
+                self._capture_all_rms.append(rms)
                 if len(self._capture_recent_rms) > 12:
                     self._capture_recent_rms = self._capture_recent_rms[-12:]
                 self._capture_total_sec += dur
-                if rms >= eot_blk.vad_threshold:
+                if is_sp:
                     self._capture_speech_sec += dur
                     self._capture_trailing_silence_sec = 0.0
+                    self._last_smart_turn_check_silence = -1.0
+                    self._capture_last_eot_prob = None
                 elif self._capture_speech_sec > 0.0:
                     self._capture_trailing_silence_sec += dur
 
@@ -2088,8 +3025,12 @@ class VoiceDaemon:
                         ok_vp, vp_sc, vp_rsn = _check_vp_for_block(hit_blk_cap)
                         if ok_vp:
                             hit_blk_cap.record_fire(ts, kws_hit_cap, {"voiceprint_score": vp_sc, "vp_reason": vp_rsn})
+                            if self._capture_segment_id > 0:
+                                capture_aborted_notice = (self._capture_segment_id, "interrupted")
+                                self._capture_segment_id = 0
                             self._capturing = False
                             self._capture_chunks = []
+                            self._capture_all_rms = []
                             self._capture_cancel_now = True
                             if self._kws is not None and hasattr(self._kws, "reset"):
                                 self._kws.reset()
@@ -2103,7 +3044,14 @@ class VoiceDaemon:
                         hit_blk_cap.record_fire(ts, kws_hit_cap)
                         if eot_blk.once:
                             eot_blk.active = False
-                        utterance_to_emit = self._finalize_capture_locked(reason=f"stop_phrase:{kws_hit_cap}", decision=None)
+                        cur_seg = self._capture_segment_id
+                        utterance_to_emit = self._finalize_capture_locked(
+                            reason=f"stop_phrase:{kws_hit_cap}",
+                            decision=None,
+                            now=ts,
+                        )
+                        if utterance_to_emit is None and cur_seg > 0:
+                            capture_aborted_notice = (cur_seg, "empty")
                         result_tag = "committed"
                         self._prune_expired_locked(ts)
 
@@ -2114,31 +3062,84 @@ class VoiceDaemon:
                         if self._capture_total_sec >= eff_max_rec:
                             if eot_blk.once:
                                 eot_blk.active = False
-                            utterance_to_emit = self._finalize_capture_locked(reason="max_duration", decision=None)
+                            cur_seg = self._capture_segment_id
+                            utterance_to_emit = self._finalize_capture_locked(
+                                reason="max_duration",
+                                decision=None,
+                                now=ts,
+                            )
+                            if utterance_to_emit is None and cur_seg > 0:
+                                capture_aborted_notice = (cur_seg, "empty")
                             result_tag = "committed"
                         else:
                             result_tag = "capturing_hold"
                     else:
-                        dec = self._eot.evaluate(
-                            speech_sec=self._capture_speech_sec,
-                            trailing_silence_sec=self._capture_trailing_silence_sec,
-                            total_sec=self._capture_total_sec,
-                            recent_rms=self._capture_recent_rms,
-                            block=eot_blk,
-                            max_record_sec=eff_max_rec,
-                        )
-                        if dec.should_commit:
-                            if eot_blk.once:
-                                eot_blk.active = False
-                            utterance_to_emit = self._finalize_capture_locked(reason=dec.reason, decision=dec)
-                            result_tag = "committed"
-                            self._prune_expired_locked(ts)
+                        # Optional neural semantic EOT (Smart Turn v3) — defer inference OUTSIDE `self._lock`!
+                        if (
+                            self._smart_turn is not None
+                            and self._capture_speech_sec >= eot_blk.min_speech_sec
+                            and self._capture_trailing_silence_sec >= 0.25
+                            and (
+                                self._last_smart_turn_check_silence < 0.0
+                                or (self._capture_trailing_silence_sec - self._last_smart_turn_check_silence) >= 0.18
+                            )
+                        ):
+                            smart_turn_job = (
+                                self._smart_turn,
+                                b"".join(self._capture_chunks[-80:]),
+                                self._capture_segment_id,
+                                self._capture_trailing_silence_sec,
+                                eff_max_rec,
+                            )
+                            pending_eot_eval = (eot_blk, eff_max_rec, eff_vad_thr)
                         else:
-                            result_tag = "capturing_vad"
+                            dec = self._eot.evaluate(
+                                speech_sec=self._capture_speech_sec,
+                                trailing_silence_sec=self._capture_trailing_silence_sec,
+                                total_sec=self._capture_total_sec,
+                                recent_rms=self._capture_recent_rms,
+                                block=eot_blk,
+                                max_record_sec=eff_max_rec,
+                                is_wake_source=(self._capture_source == "wake_word"),
+                                eff_vad_threshold=eff_vad_thr,
+                                smart_turn_prob=self._capture_last_eot_prob,
+                            )
+                            if dec.should_commit:
+                                if eot_blk.once:
+                                    eot_blk.active = False
+                                cur_seg = self._capture_segment_id
+                                utterance_to_emit = self._finalize_capture_locked(
+                                    reason=dec.reason,
+                                    decision=dec,
+                                    now=ts,
+                                )
+                                if utterance_to_emit is None:
+                                    if cur_seg > 0:
+                                        capture_aborted_notice = (cur_seg, dec.reason or "empty")
+                                    if dec.reason == "no_speech_timeout":
+                                        state_event = ("idle", "empty")
+                                result_tag = "committed" if utterance_to_emit is not None else "no_speech_timeout"
+                                self._prune_expired_locked(ts)
+                            else:
+                                result_tag = "capturing_vad"
 
             else:
-                # 3. Idle continuous monitoring: run audio attention blocks (WakeWord / Interrupt / EnergySpike / FollowUp)
+                # 3. Idle continuous monitoring: keep dynamic noise floor calibrated continuously!
+                eot_idle = self._get_eot_block_locked()
+                _idle_sp, eff_idle_thr, _idle_floor = self._vad.update_and_classify(
+                    rms,
+                    dynamic=eot_idle.dynamic_vad,
+                    fallback_threshold=eot_idle.vad_threshold,
+                    snr_ratio=eot_idle.vad_snr_ratio,
+                )
+                if self._continuation_until > 0.0 and ts >= self._continuation_until:
+                    self._continuation_until = 0.0
+                    self._continuation_onset_chunks = 0
+                    sync_lifecycle_after = True
+
                 suppressed, allow_interrupt, _sup_reason = self._get_active_suppress_locked(ts)
+                if suppressed:
+                    self._continuation_onset_chunks = 0
                 kws_hit = ""
                 if kws_entries and self._kws is not None and (not suppressed or allow_interrupt):
                     try:
@@ -2162,16 +3163,24 @@ class VoiceDaemon:
                         ok_vp, vp_sc, vp_rsn = _check_vp_for_block(hit_blk)
                         if ok_vp:
                             hit_blk.record_fire(ts, kws_hit, {"voiceprint_score": vp_sc, "vp_reason": vp_rsn})
+                            seg_id = self._alloc_segment_id_locked()
+                            self._capture_segment_id = seg_id
+                            self._capture_onset_ts = ts
                             self._capturing = True
+                            self._continuation_until = 0.0
+                            self._continuation_onset_chunks = 0
                             self._capture_source = "wake_word"
                             self._capture_mode = "wake"
                             self._capture_chunks = []
                             self._capture_recent_rms = []
+                            self._capture_all_rms = []
+                            self._reset_vad_utterance_locked()
                             self._capture_speech_sec = 0.0
                             self._capture_trailing_silence_sec = 0.0
                             self._capture_total_sec = 0.0
                             self._capture_wake_keyword = kws_hit
                             self._capture_vp_score = vp_sc
+                            capture_started_notice = (seg_id, "wake_word")
                             state_event = ("listening_wake", kws_hit)
                             result_tag = "wake_triggered"
                             self._prune_expired_locked(ts)
@@ -2181,21 +3190,66 @@ class VoiceDaemon:
                     elif suppressed:
                         result_tag = "suppressed"
 
+                elif not suppressed and self._continuation_until > 0.0 and ts < self._continuation_until:
+                    cont_thr = max(eff_idle_thr * 1.25, 0.004)
+                    cont_hit = rms >= cont_thr
+                    if self._silero_vad is not None and pre_silero_prob is not None:
+                        cont_hit = pre_silero_prob >= 0.50 and rms >= max(eff_idle_thr * 0.7, 0.002)
+                    if cont_hit:
+                        self._continuation_onset_chunks += 1
+                        if self._continuation_onset_chunks >= 2:
+                            gap_sec = max(0.0, ts - self._continuation_commit_ts)
+                            commit_ts = self._continuation_commit_ts
+                            self._continuation_until = 0.0
+                            self._continuation_onset_chunks = 0
+                            if self._last_commit_reason == "silence_debounce":
+                                self._eot.record_barge_in(gap_sec, trigger_source="continuation")
+                            seg_id = self._alloc_segment_id_locked()
+                            self._capture_segment_id = seg_id
+                            self._capture_onset_ts = ts
+                            self._capturing = True
+                            self._capture_source = "continuation"
+                            self._capture_mode = "wake"
+                            # Strictly exclude audio from prior segment (chunk_ts <= commit_ts); keep <= 3 chunks (300ms)
+                            fresh_preroll = [b for t_c, b in self._preroll[-3:] if t_c > commit_ts]
+                            if not fresh_preroll:
+                                fresh_preroll = [pcm16]
+                            self._capture_chunks = fresh_preroll
+                            self._capture_recent_rms = [rms]
+                            self._capture_all_rms = [rms]
+                            self._reset_vad_utterance_locked()
+                            # Do NOT inflate speech_sec from pre-roll silence; count only the confirmed onset chunk
+                            self._capture_speech_sec = dur
+                            self._capture_trailing_silence_sec = 0.0
+                            self._capture_total_sec = dur
+                            self._capture_wake_keyword = ""
+                            self._capture_vp_score = None
+                            continuation_notice = (gap_sec, seg_id)
+                            state_event = ("listening_continuation", f"{gap_sec:.1f}s")
+                            result_tag = "continuation_triggered"
+                    else:
+                        self._continuation_onset_chunks = 0
+
                 elif not suppressed and boost_blk is not None and boost_blk.in_followup_window(ts, self._last_attention_ts):
-                    eot_blk = self._get_eot_block_locked()
-                    if rms >= eot_blk.vad_threshold * 1.4:
+                    if rms >= eff_idle_thr * 1.25:
                         if boost_blk.once:
                             boost_blk.active = False
+                        seg_id = self._alloc_segment_id_locked()
+                        self._capture_segment_id = seg_id
+                        self._capture_onset_ts = ts
                         self._capturing = True
                         self._capture_source = "followup"
                         self._capture_mode = "wake"
-                        self._capture_chunks = list(self._preroll[-4:])
+                        self._capture_chunks = [b for _t, b in self._preroll[-3:]]
                         self._capture_recent_rms = [rms]
+                        self._capture_all_rms = [rms]
+                        self._reset_vad_utterance_locked()
                         self._capture_speech_sec = dur
                         self._capture_trailing_silence_sec = 0.0
                         self._capture_total_sec = dur
                         self._capture_wake_keyword = ""
                         self._capture_vp_score = None
+                        capture_started_notice = (seg_id, "followup")
                         state_event = ("listening_followup", "followup_boost")
                         result_tag = "followup_triggered"
                         self._prune_expired_locked(ts)
@@ -2205,21 +3259,79 @@ class VoiceDaemon:
                         if isinstance(b, AudioEnergySpikeBlock):
                             trig = b.check(chunk, sensitivity=sensitivity)
                             if trig is not None:
+                                seg_id = self._alloc_segment_id_locked()
+                                self._capture_segment_id = seg_id
+                                self._capture_onset_ts = ts
                                 self._capturing = True
                                 self._capture_source = "energy_spike"
                                 self._capture_mode = "wake"
-                                self._capture_chunks = list(self._preroll[-4:])
+                                self._capture_chunks = [b_pcm for _t, b_pcm in self._preroll[-3:]]
                                 self._capture_recent_rms = [rms]
+                                self._capture_all_rms = [rms]
+                                self._reset_vad_utterance_locked()
                                 self._capture_speech_sec = dur
                                 self._capture_trailing_silence_sec = 0.0
                                 self._capture_total_sec = dur
                                 self._capture_wake_keyword = ""
                                 self._capture_vp_score = None
+                                capture_started_notice = (seg_id, "energy_spike")
                                 state_event = ("listening_wake", b.name)
                                 result_tag = "energy_triggered"
                                 self._prune_expired_locked(ts)
                                 break
 
+        # Run deferred Smart Turn v3 inference completely OUTSIDE `self._lock`, then re-acquire & evaluate
+        if smart_turn_job is not None and pending_eot_eval is not None:
+            st_ref, win_pcm, cap_seg_id, cap_sil_sec, _ = smart_turn_job
+            eot_blk_p, eff_max_rec_p, eff_vad_thr_p = pending_eot_eval
+            st_res: tuple[float, float] | None = None
+            try:
+                p_st, st_ms = st_ref.predict_pcm16(win_pcm)
+                st_res = (float(p_st), float(st_ms))
+            except Exception:
+                st_res = None
+            with self._lock:
+                if self._capturing and self._capture_segment_id == cap_seg_id:
+                    if st_res is not None:
+                        self._capture_last_eot_prob = st_res[0]
+                        self._capture_last_eot_ms = st_res[1]
+                        self._last_smart_turn_check_silence = cap_sil_sec
+                    dec = self._eot.evaluate(
+                        speech_sec=self._capture_speech_sec,
+                        trailing_silence_sec=self._capture_trailing_silence_sec,
+                        total_sec=self._capture_total_sec,
+                        recent_rms=self._capture_recent_rms,
+                        block=eot_blk_p,
+                        max_record_sec=eff_max_rec_p,
+                        is_wake_source=(self._capture_source == "wake_word"),
+                        eff_vad_threshold=eff_vad_thr_p,
+                        smart_turn_prob=self._capture_last_eot_prob,
+                    )
+                    if dec.should_commit:
+                        if eot_blk_p.once:
+                            eot_blk_p.active = False
+                        cur_seg = self._capture_segment_id
+                        utterance_to_emit = self._finalize_capture_locked(
+                            reason=dec.reason,
+                            decision=dec,
+                            now=ts,
+                        )
+                        if utterance_to_emit is None:
+                            if cur_seg > 0:
+                                capture_aborted_notice = (cur_seg, dec.reason or "empty")
+                            if dec.reason == "no_speech_timeout":
+                                state_event = ("idle", "empty")
+                        result_tag = "committed" if utterance_to_emit is not None else "no_speech_timeout"
+                        self._prune_expired_locked(ts)
+                    else:
+                        result_tag = "capturing_vad"
+
+        if capture_started_notice is not None:
+            self._emit_capture_started(capture_started_notice[0], capture_started_notice[1])
+        if continuation_notice is not None:
+            self._emit_continuation_started(continuation_notice[0], continuation_notice[1])
+        if capture_aborted_notice is not None:
+            self._emit_capture_aborted(capture_aborted_notice[0], capture_aborted_notice[1])
         if state_event is not None:
             self._emit_state(state_event[0], state_event[1])
         if interrupt_notice is not None and self.on_interrupt is not None:
@@ -2235,36 +3347,135 @@ class VoiceDaemon:
         if utterance_to_emit is not None:
             self._dispatch_utterance(utterance_to_emit)
             with self._lock:
-                self._sync_stream_lifecycle_locked()
+                self._sync_stream_lifecycle_locked(now=ts)
+        elif sync_lifecycle_after:
+            with self._lock:
+                self._sync_stream_lifecycle_locked(now=ts)
 
         return {"state": result_tag, "rms": round(rms, 4)}
 
-    def _finalize_capture_locked(self, *, reason: str, decision: EotDecision | None) -> VoiceUtterance | None:
+    def _finalize_capture_locked(
+        self,
+        *,
+        reason: str,
+        decision: EotDecision | None,
+        now: float | None = None,
+    ) -> VoiceUtterance | None:
         self._capturing = False
+        seg_id = self._capture_segment_id
+        onset_ts = self._capture_onset_ts
+        self._capture_segment_id = 0
+        self._capture_onset_ts = 0.0
         pcm = b"".join(self._capture_chunks)
         src = self._capture_source
         speech_s = self._capture_speech_sec
+        trailing_s = self._capture_trailing_silence_sec
+        all_rms = list(self._capture_all_rms)
         wake_kw = self._capture_wake_keyword
         vp_score = self._capture_vp_score
+        eot_blk = self._get_eot_block_locked()
         self._capture_chunks = []
         self._capture_recent_rms = []
+        self._capture_all_rms = []
         self._capture_speech_sec = 0.0
         self._capture_trailing_silence_sec = 0.0
         self._capture_total_sec = 0.0
         self._capture_wake_keyword = ""
         self._capture_vp_score = None
+        last_vad_prob = self._capture_last_vad_prob
+        last_eot_prob = self._capture_last_eot_prob
+        last_eot_ms = self._capture_last_eot_ms
+        self._reset_vad_utterance_locked()
         if self._kws is not None and hasattr(self._kws, "reset"):
             self._kws.reset()
 
+        commit_mono = time.monotonic()
+        ts = commit_mono if now is None else float(now)
+        speech_end_mono = max(0.0, commit_mono - (trailing_s if reason == "silence_debounce" else 0.0))
+
+        def _arm_continuation_if_eligible() -> None:
+            cw = self._continuation_window_sec_locked()
+            if cw > 0.05 and src != "palette" and reason in ("silence_debounce", "wake_only", "max_duration"):
+                self._continuation_commit_ts = ts
+                self._continuation_until = ts + cw
+                self._continuation_onset_chunks = 0
+            else:
+                self._continuation_until = 0.0
+                self._continuation_onset_chunks = 0
+
+        def _quantiles(vals: list[float]) -> dict[str, float]:
+            if not vals:
+                return {"rms_p10": 0.0, "rms_p50": 0.0, "rms_p90": 0.0, "rms_max": 0.0}
+            s = sorted(vals)
+            n = len(s)
+            return {
+                "rms_p10": round(s[min(n - 1, int(n * 0.10))], 5),
+                "rms_p50": round(s[min(n - 1, int(n * 0.50))], 5),
+                "rms_p90": round(s[min(n - 1, int(n * 0.90))], 5),
+                "rms_max": round(s[-1], 5),
+            }
+
+        audio_stats = {
+            "device": self._active_input_device_name or self._configured_input_pref() or "default",
+            "dynamic_vad": bool(eot_blk.dynamic_vad),
+            "vad_backend": (
+                "silero_onnx"
+                if self._silero_vad is not None
+                else ("adaptive_rms" if eot_blk.dynamic_vad else "static_rms")
+            ),
+            "eot_backend": "smart_turn_v3_onnx" if self._smart_turn is not None else "statistical",
+            "noise_floor_rms": round(self._vad.noise_floor, 5),
+            "effective_vad_threshold": round(self._vad.last_threshold, 5),
+            "trailing_silence_sec": round(trailing_s, 3),
+            "effective_debounce_sec": round(decision.effective_debounce_sec, 3) if decision is not None else 0.0,
+            **_quantiles(all_rms),
+        }
+        if last_vad_prob is not None:
+            audio_stats["last_vad_prob"] = round(float(last_vad_prob), 4)
+        if last_eot_prob is not None:
+            audio_stats["smart_turn_prob"] = round(float(last_eot_prob), 4)
+            audio_stats["smart_turn_infer_ms"] = round(float(last_eot_ms), 2)
+
+        dur = len(pcm) / float(self.SAMPLE_RATE * self.CHANNELS * 2) if pcm else 0.0
+        rms = _pcm16_rms(pcm) if pcm else 0.0
+
+        # Bare wake-word ("哈基米" followed by silence): emit a valid wake_only utterance instead of dropping!
+        if reason == "wake_only" and wake_kw:
+            self._last_commit_ts = ts
+            self._last_commit_source = src
+            self._last_commit_reason = "wake_only"
+            _arm_continuation_if_eligible()
+            return VoiceUtterance(
+                source=src,
+                wav_bytes=b"",
+                duration_sec=round(dur, 3),
+                speech_sec=round(speech_s, 3),
+                rms=round(rms, 4),
+                stop_reason="wake_only",
+                wake_keyword=wake_kw,
+                voiceprint_score=vp_score,
+                eot_decision=decision,
+                speech_end_mono=commit_mono,
+                commit_mono=commit_mono,
+                audio_stats=audio_stats,
+                segment_id=seg_id,
+                onset_ts=onset_ts,
+            )
+
         if not pcm or reason == "no_speech_timeout":
+            self._continuation_until = 0.0
+            self._continuation_onset_chunks = 0
             return None
-        dur = len(pcm) / float(self.SAMPLE_RATE * self.CHANNELS * 2)
-        rms = _pcm16_rms(pcm)
-        if dur < 0.15 or (speech_s <= 0.0 and rms < 0.004):
+        min_rms_floor = max(0.0018, self._vad.noise_floor * 1.4) if eot_blk.dynamic_vad else 0.004
+        if dur < 0.15 or (speech_s <= 0.0 and rms < min_rms_floor):
+            self._continuation_until = 0.0
+            self._continuation_onset_chunks = 0
             return None
         wav_bytes = _pcm16_to_wav_bytes(pcm, sample_rate=self.SAMPLE_RATE, channels=self.CHANNELS)
-        self._last_commit_ts = time.monotonic()
+        self._last_commit_ts = ts
         self._last_commit_source = src
+        self._last_commit_reason = reason
+        _arm_continuation_if_eligible()
         return VoiceUtterance(
             source=src,
             wav_bytes=wav_bytes,
@@ -2275,6 +3486,11 @@ class VoiceDaemon:
             wake_keyword=wake_kw,
             voiceprint_score=vp_score,
             eot_decision=decision,
+            speech_end_mono=speech_end_mono,
+            commit_mono=commit_mono,
+            audio_stats=audio_stats,
+            segment_id=seg_id,
+            onset_ts=onset_ts,
         )
 
     def _cancel_merge_timer_locked(self) -> None:
@@ -2379,6 +3595,7 @@ class VoiceDaemon:
             dev_id, dev_name = self._resolve_winmm_device()
             self._active_input_device_id = dev_id
             self._active_input_device_name = dev_name
+            self._vad.reset()
             if self._running:
                 if self._stream_thread is not None and self._stream_thread.is_alive():
                     self._stop_stream_locked()
@@ -2400,6 +3617,7 @@ class VoiceDaemon:
         with self._lock:
             self._active_input_device_id = dev_id
             self._active_input_device_name = dev_name
+            self._vad.reset()
 
         fmt = _WAVEFORMATEX(
             wFormatTag=WAVE_FORMAT_PCM,

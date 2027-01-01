@@ -56,23 +56,49 @@ class _HttpPool:
             else:
                 self._pool = urllib3.PoolManager(maxsize=6, retries=False, timeout=t)
 
+    def _is_stale_conn_error(self, exc: Exception) -> bool:
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)):
+            return True
+        name = type(exc).__name__
+        msg = str(exc).lower()
+        if name in ("ProtocolError", "RemoteDisconnected", "NewConnectionError"):
+            return True
+        if "connection aborted" in msg or "remote end closed connection" in msg or "write operation timed out" in msg:
+            return True
+        return False
+
     def post_json(self, url: str, body: dict[str, Any], headers: dict[str, str]) -> tuple[int, str]:
         raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
         hdrs = {"Content-Type": "application/json", **headers}
         if self._pool is not None:
-            r = self._pool.request("POST", url, body=raw, headers=hdrs)
-            return r.status, r.data.decode("utf-8", errors="replace")
+            for attempt in range(2):
+                try:
+                    r = self._pool.request("POST", url, body=raw, headers=hdrs)
+                    return r.status, r.data.decode("utf-8", errors="replace")
+                except Exception as exc:
+                    if attempt == 0 and self._is_stale_conn_error(exc):
+                        try:
+                            self._pool.clear()
+                        except Exception:
+                            pass
+                        continue
+                    raise
         opener = (
             urllib.request.build_opener(urllib.request.ProxyHandler({"http": self.proxy, "https": self.proxy}))
             if self.proxy
             else urllib.request.build_opener(urllib.request.ProxyHandler({}))
         )
         req = urllib.request.Request(url, data=raw, headers=hdrs, method="POST")
-        try:
-            with opener.open(req, timeout=self.timeout_sec) as resp:
-                return resp.status, resp.read().decode("utf-8", errors="replace")
-        except urllib.error.HTTPError as e:
-            return e.code, e.read().decode("utf-8", errors="replace")
+        for attempt in range(2):
+            try:
+                with opener.open(req, timeout=self.timeout_sec) as resp:
+                    return resp.status, resp.read().decode("utf-8", errors="replace")
+            except urllib.error.HTTPError as e:
+                return e.code, e.read().decode("utf-8", errors="replace")
+            except Exception as exc:
+                if attempt == 0 and self._is_stale_conn_error(exc):
+                    continue
+                raise
 
 
 class BaseProvider:

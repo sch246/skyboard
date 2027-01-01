@@ -27,6 +27,7 @@ import urllib.error
 import urllib.request
 import uuid
 import wave
+from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
@@ -137,11 +138,109 @@ def generate_test_tone_wav(
     return encode_pcm16_wav(pcm, sample_rate=sr, channels=1)
 
 
+class AdaptiveVadTracker:
+    """
+    Self-calibrating ambient noise-floor & dynamic VAD threshold tracker.
+
+    Tracks ambient RMS using asymmetric exponential smoothing + a 20th-percentile
+    rolling window so the threshold adapts across drastically different microphones
+    (e.g., quiet Blue Snowball at 0.0016 floor vs. noisy laptop mics at 0.010 floor),
+    without requiring manual threshold tuning.
+    """
+
+    def __init__(
+        self,
+        *,
+        window_chunks: int = 60,
+        min_abs_threshold: float = 0.0032,
+        abs_margin: float = 0.0012,
+        sustain_ratio: float = 0.78,
+    ):
+        self.min_abs_threshold = float(min_abs_threshold)
+        self.abs_margin = float(abs_margin)
+        self.sustain_ratio = float(sustain_ratio)
+        self._window: deque[float] = deque(maxlen=max(10, int(window_chunks)))
+        self._noise_floor: float | None = None
+        self._in_speech: bool = False
+        self._last_eff_threshold: float = 0.005
+
+    def reset(self) -> None:
+        self._window.clear()
+        self._noise_floor = None
+        self._in_speech = False
+
+    def reset_utterance(self) -> None:
+        self._in_speech = False
+
+    @property
+    def noise_floor(self) -> float:
+        return float(self._noise_floor) if self._noise_floor is not None else 0.0
+
+    @property
+    def last_threshold(self) -> float:
+        return float(self._last_eff_threshold)
+
+    def update_and_classify(
+        self,
+        rms: float,
+        *,
+        dynamic: bool = True,
+        fallback_threshold: float = 0.012,
+        snr_ratio: float = 2.4,
+    ) -> tuple[bool, float, float]:
+        r = max(0.0, float(rms))
+        if self._noise_floor is None:
+            # Conservative cold-start cap (<= 0.005) so starting mid-word won't inflate noise floor
+            self._noise_floor = min(max(r, 1e-5), 0.005)
+        self._window.append(r)
+
+        floor = float(self._noise_floor)
+        if not dynamic:
+            thr = max(0.001, float(fallback_threshold))
+            self._last_eff_threshold = thr
+            is_sp = r >= thr
+            self._update_floor(r, is_sp)
+            return is_sp, thr, float(self._noise_floor)
+
+        onset_thr = max(self.min_abs_threshold, floor * max(1.3, float(snr_ratio)) + self.abs_margin)
+        sustain_thr = max(self.min_abs_threshold * 0.8, onset_thr * self.sustain_ratio)
+        thr = sustain_thr if self._in_speech else onset_thr
+        is_sp = r >= thr
+        self._in_speech = is_sp
+        self._last_eff_threshold = onset_thr
+        self._update_floor(r, is_sp)
+        return is_sp, onset_thr, float(self._noise_floor)
+
+    def _update_floor(self, r: float, is_speech: bool) -> None:
+        floor = float(self._noise_floor if self._noise_floor is not None else r)
+        if r < floor:
+            floor = floor * 0.75 + r * 0.25
+        elif not is_speech:
+            floor = floor * 0.94 + r * 0.06
+        else:
+            floor = floor * 0.996 + min(r, floor * 2.0) * 0.004
+
+        if len(self._window) >= 15:
+            arr = sorted(self._window)
+            n = len(arr)
+            p10 = arr[max(0, int(n * 0.10))]
+            p20 = arr[max(0, int(n * 0.20))]
+            p90 = arr[min(n - 1, int(n * 0.90))]
+            if p20 < floor:
+                floor = floor * 0.70 + p20 * 0.30
+            elif not is_speech and p20 > floor * 1.35:
+                floor = floor * 0.88 + p20 * 0.12
+            elif n >= 20 and p90 <= max(p10, 1e-5) * 1.45 and p20 > floor * 1.35:
+                # Stationary loud ambient noise (e.g. fan/AC): flat RMS envelope over >=2s
+                floor = floor * 0.72 + p20 * 0.28
+        self._noise_floor = max(1e-5, min(0.25, floor))
+
+
 class VadChunkCollector:
     """
-    Incremental RMS Voice Activity Detector over fixed-duration PCM16 chunks.
-    When `vad_silence_sec > 0`, stops cleanly once speech has occurred for at least
-    `min_speech_sec` and is followed by `vad_silence_sec` of trailing silence.
+    Incremental Voice Activity Detector over fixed-duration PCM16 chunks.
+    Shares `AdaptiveVadTracker` with `VoiceDaemon` by default (`dynamic_vad=True`)
+    so direct `listen()` and continuous voice capture share the same dynamic VAD contract.
     """
 
     def __init__(
@@ -153,6 +252,8 @@ class VadChunkCollector:
         vad_silence_sec: float = 0.0,
         vad_threshold: float = 0.012,
         min_speech_sec: float = 0.30,
+        dynamic_vad: bool = True,
+        vad_snr_ratio: float = 2.4,
     ):
         self.sample_rate = max(8000, int(sample_rate))
         self.channels = max(1, int(channels))
@@ -160,6 +261,9 @@ class VadChunkCollector:
         self.vad_silence_sec = max(0.0, float(vad_silence_sec))
         self.vad_threshold = max(0.0005, float(vad_threshold))
         self.min_speech_sec = max(0.05, float(min_speech_sec))
+        self.dynamic_vad = bool(dynamic_vad)
+        self.vad_snr_ratio = max(1.4, min(6.0, float(vad_snr_ratio)))
+        self._tracker = AdaptiveVadTracker()
 
         self.chunks: list[bytes] = []
         self.total_samples: int = 0
@@ -169,6 +273,14 @@ class VadChunkCollector:
         self.peak_rms: float = 0.0
         self.speech_detected: bool = False
         self.stop_reason: str = ""
+
+    @property
+    def noise_floor_rms(self) -> float:
+        return self._tracker.noise_floor
+
+    @property
+    def effective_threshold(self) -> float:
+        return self._tracker.last_threshold
 
     def feed(self, pcm_chunk: bytes) -> bool:
         """Feed one PCM16 chunk. Returns True when capture should stop."""
@@ -187,7 +299,13 @@ class VadChunkCollector:
         if rms > self.peak_rms:
             self.peak_rms = rms
 
-        if rms >= self.vad_threshold:
+        is_speech, _thr, _fl = self._tracker.update_and_classify(
+            rms,
+            dynamic=self.dynamic_vad,
+            fallback_threshold=self.vad_threshold,
+            snr_ratio=self.vad_snr_ratio,
+        )
+        if is_speech:
             self.speech_sec += chunk_sec
             self.trailing_silence_sec = 0.0
             if self.speech_sec >= self.min_speech_sec:
@@ -802,9 +920,12 @@ class AudioInputDriver:
         sample_rate: int = 16000,
         channels: int = 1,
         vad_silence_sec: float = 1.2,
-        vad_threshold: float = 0.012,
+        vad_threshold: float | None = None,
+        dynamic_vad: bool | None = None,
         min_speech_sec: float = 0.30,
     ) -> dict[str, Any]:
+        eff_vad_thr = 0.012 if vad_threshold is None else float(vad_threshold)
+        eff_dynamic = (vad_threshold is None or abs(eff_vad_thr - 0.012) < 1e-9) if dynamic_vad is None else bool(dynamic_vad)
         if self._record_hook is not None:
             return self._record_hook(
                 device=device or "default",
@@ -812,7 +933,7 @@ class AudioInputDriver:
                 sample_rate=sample_rate,
                 channels=channels,
                 vad_silence_sec=vad_silence_sec,
-                vad_threshold=vad_threshold,
+                vad_threshold=eff_vad_thr,
                 min_speech_sec=min_speech_sec,
             )
 
@@ -861,7 +982,8 @@ class AudioInputDriver:
                 channels=ch,
                 max_sec=dur_cap,
                 vad_silence_sec=vad_silence_sec,
-                vad_threshold=vad_threshold,
+                vad_threshold=eff_vad_thr,
+                dynamic_vad=eff_dynamic,
                 min_speech_sec=min_speech_sec,
             )
             started = False
@@ -1117,6 +1239,7 @@ class TtsDriver:
         self.cfg = cfg
         self.audio = audio
         self._lock = threading.Lock()
+        self.on_tts_metric: Callable[[dict[str, Any]], None] | None = None
 
     def apply_config(self, cfg: dict[str, Any]) -> None:
         self.cfg = cfg
@@ -1426,6 +1549,7 @@ class TtsDriver:
         tcfg = self._tts_cfg()
         eff_dev = device if device else str(tcfg.get("default_device") or "")
         eff_vol = float(tcfg.get("default_volume", 1.0) if volume is None else volume)
+        t_start = time.monotonic()
         with self._lock:
             wav_bytes, meta = self.synthesize(
                 text,
@@ -1456,7 +1580,23 @@ class TtsDriver:
                 "channels": nch,
             }
 
+        t_play_start = time.monotonic()
         play_res = self.audio.play_wav_bytes(wav_bytes, device=eff_dev, volume=eff_vol, wait=wait)
+        cb = self.on_tts_metric
+        if cb is not None:
+            try:
+                cb({
+                    "text_len": len((text or "").strip()),
+                    "backend": str(meta.get("backend") or ""),
+                    "synth_ms": int(meta.get("synth_ms") or 0),
+                    "audio_dur_sec": float(play_res.get("duration_sec") or 0.0),
+                    "started_mono": t_start,
+                    "play_start_mono": t_play_start,
+                    "played": bool(play_res.get("played", False)),
+                    "wait": bool(wait),
+                })
+            except Exception:
+                pass
         return {
             **play_res,
             **meta,

@@ -153,11 +153,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "auto_submit_palette": False,
         "max_record_sec": 30.0,
         "utterance_merge_sec": 0.0,
+        "continuation_window_sec": 4.5,
         "speak_mode": "auto",
         "audio_passthrough": "auto",
         "kws_model_dir": "",
         "voiceprint_model_path": "",
         "voiceprint_file": "state/voiceprint.json",
+        "neural_vad": "auto",
+        "neural_eot": "auto",
+        "vad_model_path": "",
+        "eot_model_path": "",
         "eot_stats_log": True,
         "attention_blocks": [
             {

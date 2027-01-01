@@ -29,6 +29,11 @@ def register(host) -> None:
             val = json.loads(raw_val)
         else:
             val = raw_val
+        if hasattr(ctx, "manage_config"):
+            res = ctx.manage_config(action="set", key=key, value=val, has_value=True, persist=True)
+            if res.get("ok"):
+                return {"ok": True, "patched": key, "value": val, "hot_reloaded": True}
+            return res
         new_cfg = patch_config_key(ctx.cfg, key, val)
         save_config(ctx.config_path, new_cfg)
         ctx.cfg.clear()
@@ -39,6 +44,63 @@ def register(host) -> None:
             "value": val,
             "note": "Config validated and saved. Call reboot_and_resume if a restart is needed to apply.",
         }
+
+    def _unified_config(args: dict[str, Any], ctx: Any) -> dict[str, Any]:
+        action = str(args.get("action") or "get").strip().lower()
+        key = str(args.get("key") or "").strip()
+        has_val = "value" in args or "value_json" in args
+        val = args.get("value")
+        if "value" not in args and "value_json" in args:
+            raw_vj = args.get("value_json")
+            val = json.loads(raw_vj) if isinstance(raw_vj, str) else raw_vj
+        patch = args.get("patch") if isinstance(args.get("patch"), dict) else None
+        persist = bool(args.get("persist", True))
+
+        if hasattr(ctx, "manage_config"):
+            return ctx.manage_config(
+                action=action,
+                key=key,
+                value=val,
+                has_value=has_val,
+                patch=patch,
+                persist=persist,
+                devices=args.get("devices"),
+                query=str(args.get("query") or ""),
+                duration_sec=float(args["duration_sec"]) if args.get("duration_sec") is not None else 0.6,
+                max_devices=int(args["max_devices"]) if args.get("max_devices") is not None else 8,
+                device=str(args.get("device") or ""),
+                volume=float(args["volume"]) if args.get("volume") is not None else None,
+                text=str(args.get("text") or ""),
+                tone_only=bool(args.get("tone_only", False)),
+            )
+
+        # Standalone fallback for lightweight unit-test contexts without SkyboardController
+        if action in ("get", "status", "read"):
+            red = redacted_config(ctx.cfg)
+            if key:
+                cur: Any = red
+                for part in key.split("."):
+                    if isinstance(cur, dict) and part in cur:
+                        cur = cur[part]
+                    else:
+                        return {"ok": False, "error": f"Config key not found: '{key}'"}
+                return {"ok": True, "key": key, "value": cur}
+            return {"ok": True, "config_path": str(ctx.config_path), "active_provider": ctx.active_provider_name(), "config": red}
+        if action == "set":
+            updates = dict(patch or {})
+            if key and has_val:
+                updates[key] = val
+            if not updates:
+                return {"ok": False, "error": "Provide key+value or patch={...}"}
+            new_cfg = ctx.cfg
+            for k, v in updates.items():
+                new_cfg = patch_config_key(new_cfg, k, v)
+            if persist:
+                save_config(ctx.config_path, new_cfg)
+            ctx.cfg.clear()
+            ctx.cfg.update(new_cfg)
+            return {"ok": True, "updated": updates, "persisted": persist}
+        return {"ok": False, "error": f"Unsupported standalone config action '{action}'"}
 
     def _list_plugins(_args: dict[str, Any], _ctx: Any) -> dict[str, Any]:
         mfs = discover_manifests(host.root, host.cfg)
@@ -100,11 +162,48 @@ def register(host) -> None:
         return {"ok": True, "rebooting": True, "exit_code": 233, "resume": resume}
 
     host.register_tool(
+        name="config",
+        description=(
+            "统一读取、热修改 Skyboard 全部运行配置与音视频设备路由（无需重启，修改即校验、热生效并可选写回 skyboard.toml）：\n"
+            "- action='get'：读取脱敏后的完整配置或指定点路径 key（如 'voice.speak_mode'、'hotkey.summon'）；\n"
+            "- action='set'：传 key+value 或批量 patch={...} 热改任意设置（模型、快捷键、voice.speak_mode、voice.audio_passthrough、tts.default_device/default_volume、asr.default_input_device/loopback_device、voice.input_device 等）；\n"
+            "- action='devices'：列出当前可用的扬声器/耳机、麦克风、系统回环通道与摄像头及生效路由；\n"
+            "- action='probe_audio'：批量短采候选麦克风 RMS 电平找出真实有声通道；\n"
+            "- action='test_audio'：向指定扬声器/耳机播放试音（tone_only=true 秒播提示音）。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["get", "set", "devices", "probe_audio", "test_audio"],
+                    "description": "操作类型（默认 get）",
+                },
+                "key": {"type": "string", "description": "点分隔配置键路径（如 'voice.speak_mode'、'tts.default_device'、'general.default_provider'）"},
+                "value": {"description": "action='set' 时的新值（支持字符串/数字/布尔/数组/对象）"},
+                "patch": {"type": "object", "description": "action='set' 时一次性批量热改多个点路径键值对"},
+                "persist": {"type": "boolean", "description": "action='set' 时是否写回 skyboard.toml（默认 true）"},
+                "devices": {"type": "array", "items": {"type": "string"}, "description": "action='probe_audio' 时指定候选麦克风列表"},
+                "query": {"type": "string", "description": "action='probe_audio' 时按关键字筛选候选麦克风"},
+                "duration_sec": {"type": "number", "description": "action='probe_audio' 时每通道探测秒数（默认 0.6）"},
+                "max_devices": {"type": "integer", "description": "action='probe_audio' 时最多探测数（默认 8）"},
+                "device": {"type": "string", "description": "action='test_audio' 时目标输出设备关键字或编号"},
+                "volume": {"type": "number", "description": "action='test_audio' 时试音音量 0.0..2.0"},
+                "text": {"type": "string", "description": "action='test_audio' 时试音文字"},
+                "tone_only": {"type": "boolean", "description": "action='test_audio' 时是否直接放提示音"},
+            },
+        },
+        handler=_unified_config,
+        plugin_id="self_ops",
+    )
+
+    host.register_tool(
         name="get_config",
         description="读取当前 Skyboard 配置（密钥已自动脱敏）。",
         parameters={"type": "object", "properties": {}},
         handler=_get_config,
         plugin_id="self_ops",
+        hidden=True,
     )
 
     host.register_tool(
@@ -120,6 +219,7 @@ def register(host) -> None:
         },
         handler=_patch_config,
         plugin_id="self_ops",
+        hidden=True,
     )
 
     host.register_tool(

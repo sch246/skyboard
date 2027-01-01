@@ -37,7 +37,13 @@ from skyboard.drivers.media import (
     TtsDriver,
     generate_test_tone_wav,
 )
-from skyboard.drivers.voice_engine import AudioPassthroughRouter, VoiceDaemon, VoiceUtterance
+from skyboard.drivers.voice_engine import (
+    AudioPassthroughRouter,
+    VoiceDaemon,
+    VoiceLatencyRecorder,
+    VoiceTurnCoordinator,
+    VoiceUtterance,
+)
 from skyboard.drivers.cua_bridge import (
     CuaBridge,
     send_key_combo,
@@ -117,6 +123,9 @@ class _Signals(QObject):
     voice_result_ready = pyqtSignal(dict)
     voice_wake_rejected = pyqtSignal(str, str)
     voice_interrupted = pyqtSignal(str, str)
+    voice_capture_started = pyqtSignal(int, str)
+    voice_capture_aborted = pyqtSignal(int, str)
+    voice_continuation_started = pyqtSignal(float, int)
 
 
 class _ToolRuntimeContext:
@@ -351,6 +360,85 @@ class _ToolRuntimeContext:
             ttl_s=ttl_s,
             persist=persist,
             status=status,
+        )
+
+    def attention(
+        self,
+        *,
+        action: str = "status",
+        modality: str = "all",
+        layer: str = "overlay",
+        preset: str = "",
+        blocks: list[dict[str, Any]] | None = None,
+        remove: list[str] | None = None,
+        persist: bool | None = None,
+        foci: list[dict[str, Any]] | None = None,
+        box: list[int] | None = None,
+        clear: bool = False,
+        mode: str = "change",
+        text: str = "",
+        gone: bool = False,
+        region: list[int] | None = None,
+        near: list[int] | None = None,
+        radius: int = 120,
+        window_contains: str = "",
+        timeout_sec: float = 30.0,
+    ) -> dict[str, Any]:
+        return self.ctrl.manage_attention(
+            action=action,
+            modality=modality,
+            layer=layer,
+            preset=preset,
+            blocks=blocks,
+            remove=remove,
+            persist=persist,
+            foci=foci,
+            box=box,
+            clear=clear,
+            mode=mode,
+            text=text,
+            gone=gone,
+            region=region,
+            near=near,
+            radius=radius,
+            window_contains=window_contains,
+            timeout_sec=timeout_sec,
+            cur_bgr=self.cur_bgr,
+        )
+
+    def manage_config(
+        self,
+        *,
+        action: str = "get",
+        key: str = "",
+        value: Any = None,
+        has_value: bool = False,
+        patch: dict[str, Any] | None = None,
+        persist: bool = True,
+        devices: list[str] | None = None,
+        query: str = "",
+        duration_sec: float = 0.6,
+        max_devices: int = 8,
+        device: str = "",
+        volume: float | None = None,
+        text: str = "",
+        tone_only: bool = False,
+    ) -> dict[str, Any]:
+        return self.ctrl.manage_config(
+            action=action,
+            key=key,
+            value=value,
+            has_value=has_value,
+            patch=patch,
+            persist=persist,
+            devices=devices,
+            query=query,
+            duration_sec=duration_sec,
+            max_devices=max_devices,
+            device=device,
+            volume=volume,
+            text=text,
+            tone_only=tone_only,
         )
 
     def find_text(self, query: str = "", region: list[int] | None = None) -> dict[str, Any]:
@@ -652,6 +740,9 @@ class SkyboardController:
         self.audio_in = AudioInputDriver()
         self.tts = TtsDriver(root, self.cfg, self.audio_out)
         self.asr = AsrDriver(root, self.cfg)
+        self.voice_latency = VoiceLatencyRecorder(self.state_dir / "voice_latency.jsonl")
+        self.tts.on_tts_metric = self.voice_latency.record_tts_call
+        self.voice_coord = VoiceTurnCoordinator()
         self.voice = VoiceDaemon(
             root,
             self.cfg,
@@ -659,6 +750,9 @@ class SkyboardController:
             on_state_changed=lambda st, d: self.sig.voice_state_changed.emit(st, d),
             on_wake_rejected=lambda kw, reason: self.sig.voice_wake_rejected.emit(kw, reason),
             on_interrupt=lambda kw, blk_name: self.sig.voice_interrupted.emit(kw, blk_name),
+            on_capture_started=lambda seg_id, src: self.sig.voice_capture_started.emit(seg_id, src),
+            on_capture_aborted=lambda seg_id, rsn: self.sig.voice_capture_aborted.emit(seg_id, rsn),
+            on_continuation_started=lambda gap, seg_id=0: self.sig.voice_continuation_started.emit(gap, seg_id),
         )
         self._voice_stop_on_release: bool = False
         self._pending_palette_audios: list[dict[str, str]] = []
@@ -715,7 +809,7 @@ class SkyboardController:
         self.agent = SkyboardAgent(root, self.cfg, self.host)
         self.av.set_episode_provider(lambda: self.agent.episode_id)
 
-        # On-demand localhost Schema Config UI (`/ui`) — zero resident overhead
+        # On-demand localhost Unified Workspace Config UI (`/ui`) — zero resident overhead
         self.config_ui = OnDemandConfigServer(
             root,
             config_path,
@@ -727,6 +821,30 @@ class SkyboardController:
                 "test": self._ui_voiceprint_test,
                 "clear": self._ui_voiceprint_clear,
             },
+            attention_handler=lambda body: self.manage_attention(
+                action=str(body.get("action") or "status"),
+                modality=str(body.get("modality") or "all"),
+                layer=str(body.get("layer") or "overlay"),
+                preset=str(body.get("preset") or ""),
+                blocks=body.get("blocks"),
+                remove=body.get("remove"),
+                persist=body.get("persist"),
+                clear=bool(body.get("clear", False)),
+            ),
+            audio_handler=lambda body: self.manage_audio_config(
+                action=str(body.get("action") or "status"),
+                output_device=body.get("output_device"),
+                output_volume=body.get("output_volume"),
+                input_device=body.get("input_device"),
+                voice_input_device=body.get("voice_input_device"),
+                loopback_device=body.get("loopback_device"),
+                persist=bool(body.get("persist", True)),
+                duration_sec=float(body.get("duration_sec") or 0.6),
+                max_devices=int(body.get("max_devices") or 6),
+                device=str(body.get("device") or ""),
+                tone_only=bool(body.get("tone_only", False)),
+            ),
+            voice_stats_handler=lambda: self.voice_latency.summarize(limit=15),
         )
 
         # Direct-control facade (bypass fast-brain LLM when invoked over Peer-Link)
@@ -822,6 +940,9 @@ class SkyboardController:
         self.sig.voice_result_ready.connect(self._on_voice_result_ready)
         self.sig.voice_wake_rejected.connect(self._on_voice_wake_rejected)
         self.sig.voice_interrupted.connect(self._on_voice_interrupted)
+        self.sig.voice_capture_started.connect(self._on_voice_capture_started)
+        self.sig.voice_capture_aborted.connect(self._on_voice_capture_aborted)
+        self.sig.voice_continuation_started.connect(self._on_voice_continuation_started)
 
     def _load_input_history(self) -> list[dict[str, Any]]:
         """Load append-only JSONL rich command/prompt history (auto-migrating legacy JSON if present)."""
@@ -1111,6 +1232,7 @@ class SkyboardController:
             ("/set ", "热改任意配置键：/set <键> <值>", False),
             ("/probe ", "开关 L1 静默主动探针：on / off", False),
             ("/wake ", "开关或查看语音唤醒词积木：on / off / status", False),
+            ("/voice ", "查看全链路语音延迟瀑布图与动态底噪状态：stats", False),
             ("/audio ", "查看或热切换音频输入/输出/回环设备：out / in / loopback / vol / test", False),
             ("/voiceprint ", "iPad 同款声纹录入/测试/清空：enroll / test / status / clear", False),
             ("/provider ", "秒切模型服务商（无需重启）", False),
@@ -1147,8 +1269,8 @@ class SkyboardController:
         cmd_head, rest = text.split(" ", 1)
         cmd_low = cmd_head.lower()
 
-        # Level 2: /probe, /auto, /wake, /audio, /voiceprint
-        if cmd_low in ("/probe", "/auto", "/wake", "/audio", "/voiceprint"):
+        # Level 2: /probe, /auto, /wake, /voice, /audio, /voiceprint
+        if cmd_low in ("/probe", "/auto", "/wake", "/voice", "/audio", "/voiceprint"):
             arg_q = rest.strip().lower()
             if cmd_low == "/probe":
                 opts = [("on", "开启 L1 静默主动探针"), ("off", "关闭 L1 静默主动探针")]
@@ -1156,6 +1278,8 @@ class SkyboardController:
                 opts = [("on", "开启收集流自动跟进"), ("off", "关闭自动跟进")]
             elif cmd_low == "/wake":
                 opts = [("on", "开启唤醒词积木"), ("off", "关闭唤醒词积木（0% CPU）"), ("status", "查看语音与唤醒积木状态")]
+            elif cmd_low == "/voice":
+                opts = [("stats", "查看最近语音各环节耗时瀑布与动态底噪/阈值状态")]
             elif cmd_low == "/audio":
                 opts = [
                     ("status", "查看当前音频输入/输出/回环路由与设备列表"),
@@ -1776,6 +1900,12 @@ class SkyboardController:
         self.av.set_summon_open(False)
         self.av.set_reactor_busy(False)
         self.voice.cancel_capture()
+        self.voice_coord.reset_all()
+        try:
+            self.audio_out.stop()
+        except Exception:
+            pass
+        self.voice.set_tts_speaking(False, cooldown_sec=0.0)
         self._pending_palette_audios = []
         self.catcher.deactivate_catcher()
         self.palette.hide()
@@ -1794,6 +1924,11 @@ class SkyboardController:
             self._voice_stop_on_release = True
             self.voice.stop_capture(reason="toggle_stop")
             return
+        try:
+            self.audio_out.stop()
+        except Exception:
+            pass
+        self.voice.set_tts_speaking(False, cooldown_sec=0.0)
         self._voice_stop_on_release = False
         src = "palette" if self.summon_open else "hotkey"
         vmode = str((self.cfg.get("voice") or {}).get("hotkey_mode") or "hybrid").strip().lower()
@@ -1815,6 +1950,49 @@ class SkyboardController:
             return
         # Stay in toggle/VAD mode until EOT silence debounce or second tap
 
+    def _on_voice_capture_started(self, segment_id: int, source: str) -> None:
+        if source != "palette" and not self.summon_open:
+            self.voice_coord.register_capture_started(segment_id, source=source)
+
+    def _on_voice_capture_aborted(self, segment_id: int, reason: str) -> None:
+        rec = self.voice_coord.on_segment_aborted(
+            segment_id=segment_id,
+            daemon_capturing=self.voice.is_capturing(),
+        )
+        if rec is None:
+            return
+        if rec["action"] == "submit_now":
+            self._submit_desktop_voice_turn(
+                text=rec["text"],
+                audios=rec["audios"],
+                voice_trace=rec["trace"],
+                stop_reason=rec["stop_reason"],
+                stitched=bool(rec.get("stitched")),
+            )
+        elif rec["action"] == "queued_async":
+            self.overlay.show_corner_toast(
+                f"📥 已异步暂存补充语音 ({rec['inbox_count']}段) · 本步完成后自动合并发送",
+                duration_ms=3200,
+            )
+
+    def _on_voice_continuation_started(self, gap_sec: float, segment_id: int = 0) -> None:
+        info = self.voice_coord.on_continuation_started(segment_id=segment_id)
+        if info["interrupted_voice_turn"]:
+            self.req_gen += 1
+            try:
+                self.audio_out.stop()
+            except Exception:
+                pass
+            self.voice.set_tts_speaking(False, cooldown_sec=0.0)
+            self.overlay.show_corner_toast("🔴 检测到继续说话 · 已打断半句并继续拼接...", persistent=True)
+        else:
+            self.overlay.show_corner_toast("🔴 检测到继续说话 · 正在拼接补充...", persistent=True)
+        print(
+            f"[Voice] continuation started seg={info.get('segment_id')} gap={gap_sec:.2f}s "
+            f"interrupted={info['interrupted_voice_turn']} stitched={info['stitched_count']}",
+            flush=True,
+        )
+
     def _on_voice_state_changed(self, state: str, detail: str) -> None:
         self.palette.set_voice_state(state, detail)
         if self.summon_open:
@@ -1829,6 +2007,8 @@ class SkyboardController:
             self.overlay.show_corner_toast(f"🔴 已唤醒「{detail}」· 请说...", persistent=True)
         elif state == "listening_followup":
             self.overlay.show_corner_toast("🔴 连续对话聆听中...", persistent=True)
+        elif state == "listening_continuation":
+            self.overlay.show_corner_toast("🔴 检测到继续说话 · 继续拼接中...", persistent=True)
         elif state == "debouncing":
             self.overlay.show_corner_toast("🎤 停顿确认中...", persistent=True)
         elif state == "transcribing":
@@ -1846,6 +2026,7 @@ class SkyboardController:
     def _on_voice_interrupted(self, keyword: str, block_name: str) -> None:
         print(f"[Voice] interrupt keyword '{keyword}' fired by block '{block_name}'", flush=True)
         self.req_gen += 1
+        self.voice_coord.reset_all()
         try:
             self.audio_out.stop()
         except Exception:
@@ -2141,13 +2322,316 @@ class SkyboardController:
             snap["persist_error"] = persist_err
         return snap
 
+    def manage_attention(
+        self,
+        *,
+        action: str = "status",
+        modality: str = "all",
+        layer: str = "overlay",
+        preset: str = "",
+        blocks: list[dict[str, Any]] | None = None,
+        remove: list[str] | None = None,
+        persist: bool | None = None,
+        foci: list[dict[str, Any]] | None = None,
+        box: list[int] | None = None,
+        clear: bool = False,
+        mode: str = "change",
+        text: str = "",
+        gone: bool = False,
+        region: list[int] | None = None,
+        near: list[int] | None = None,
+        radius: int = 120,
+        window_contains: str = "",
+        timeout_sec: float = 30.0,
+        cur_bgr: np.ndarray | None = None,
+    ) -> dict[str, Any]:
+        """Unified multimodal (visual + audio) attention block & wait controller."""
+        act = (action or "status").strip().lower()
+        mod = (modality or "all").strip().lower()
+        if mod not in ("all", "visual", "audio"):
+            return {"ok": False, "error": f"Unknown modality '{modality}' (use all/visual/audio)"}
+
+        _AUDIO_KINDS = {
+            "audio_wake_word",
+            "wake_word",
+            "audio_barge_in",
+            "barge_in",
+            "interrupt_word",
+            "stop_word",
+            "audio_voiceprint_gate",
+            "voiceprint_gate",
+            "audio_end_of_turn",
+            "end_of_turn",
+            "audio_attention_boost",
+            "audio_energy_spike",
+            "energy_spike",
+            "audio_suppress",
+            "suppress_audio",
+        }
+        _AUDIO_PRESETS = {"wake_default", "wake_with_followup", "dictation_relaxed", "manual_only"}
+        _VISUAL_PRESETS = {"passive", "watchful", "gaming", "quiet"}
+
+        def _unified_snapshot() -> dict[str, Any]:
+            out: dict[str, Any] = {"ok": True, "modality": mod}
+            if mod in ("all", "visual"):
+                out["visual"] = self.av.get_attention_blocks_status()
+            if mod in ("all", "audio"):
+                vc = self.cfg.get("voice") or {}
+                ast = self.voice.status()
+                ast["speak_mode"] = str(vc.get("speak_mode") or "auto")
+                ast["audio_passthrough"] = str(vc.get("audio_passthrough") or "auto")
+                out["audio"] = ast
+            return out
+
+        if act == "status" and not preset and not blocks and not remove and not clear:
+            return _unified_snapshot()
+
+        if act == "wait":
+            return self.av.set_wait_sentinel(
+                mode=mode,
+                window_contains=window_contains,
+                text=text,
+                gone=gone,
+                region=region,
+                near=near,
+                radius=radius,
+                timeout_sec=timeout_sec,
+                cur_bgr=cur_bgr,
+            )
+
+        if act == "focus":
+            return self.av.set_focus_waves(list(foci or []), clear=bool(clear if clear else True))
+
+        if act == "ambient":
+            return self.av.mark_ambient()
+
+        if act == "mute":
+            return self.av.mute_region(box)
+
+        vis_add: list[dict[str, Any]] = []
+        aud_add: list[dict[str, Any]] = []
+        for spec in (blocks or []):
+            if not isinstance(spec, dict):
+                continue
+            k = str(spec.get("kind") or spec.get("type") or "").strip().lower()
+            if mod == "audio" or (mod == "all" and (k in _AUDIO_KINDS or k.startswith("audio_"))):
+                aud_add.append(spec)
+            else:
+                vis_add.append(spec)
+
+        vis_preset = ""
+        aud_preset = ""
+        if preset:
+            p_low = preset.strip().lower()
+            if mod == "visual" or (mod == "all" and p_low in _VISUAL_PRESETS):
+                vis_preset = p_low
+            elif mod == "audio" or (mod == "all" and p_low in _AUDIO_PRESETS):
+                aud_preset = p_low
+            else:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Unknown preset '{preset}'. Visual: {sorted(_VISUAL_PRESETS)}; "
+                        f"Audio: {sorted(_AUDIO_PRESETS)}"
+                    ),
+                }
+
+        rm_list = [str(x).strip() for x in (remove or []) if str(x).strip()]
+        vis_clear = bool(clear or act == "clear") and mod in ("all", "visual")
+        aud_clear_overlays = bool(act in ("clear_overlays", "clear") or clear) and mod in ("all", "audio")
+
+        results: dict[str, Any] = {"ok": True, "action": act, "modality": mod}
+        if mod in ("all", "visual") and (vis_preset or vis_add or (rm_list and act in ("remove", "add")) or vis_clear):
+            results["visual"] = self.av.configure_attention_blocks(
+                preset=vis_preset,
+                add=vis_add,
+                remove=rm_list,
+                clear=vis_clear,
+            )
+        if mod in ("all", "audio") and (
+            aud_preset or aud_add or (rm_list and act in ("remove", "add")) or aud_clear_overlays
+        ):
+            results["audio"] = self.manage_voice_blocks(
+                preset=aud_preset,
+                layer=layer,
+                add=aud_add,
+                remove=rm_list,
+                clear_overlays=aud_clear_overlays,
+                persist=persist,
+            )
+        if "visual" not in results and mod in ("all", "visual"):
+            results["visual"] = self.av.get_attention_blocks_status()
+        if "audio" not in results and mod in ("all", "audio"):
+            results["audio"] = self.voice.status()
+        return results
+
+    def manage_config(
+        self,
+        *,
+        action: str = "get",
+        key: str = "",
+        value: Any = None,
+        has_value: bool = False,
+        patch: dict[str, Any] | None = None,
+        persist: bool = True,
+        devices: list[str] | None = None,
+        query: str = "",
+        duration_sec: float = 0.6,
+        max_devices: int = 8,
+        device: str = "",
+        volume: float | None = None,
+        text: str = "",
+        tone_only: bool = False,
+    ) -> dict[str, Any]:
+        """Unified live config & audio/device routing controller with immediate hot-reload."""
+        from skyboard.config import redacted_config
+
+        act = (action or "get").strip().lower()
+        if act in ("status", "read"):
+            act = "get"
+
+        if act == "devices":
+            snap = self.manage_audio_config(action="status")
+            snap["cameras"] = self.camera.list_cameras(max_index=4).get("cameras", [])
+            return snap
+
+        if act == "probe_audio":
+            return self.manage_audio_config(
+                action="probe_inputs",
+                devices=devices,
+                query=query,
+                duration_sec=duration_sec,
+                max_devices=max_devices,
+            )
+
+        if act == "test_audio":
+            return self.manage_audio_config(
+                action="test_output",
+                device=device,
+                volume=volume,
+                text=text,
+                tone_only=tone_only,
+            )
+
+        if act == "get":
+            red = redacted_config(self.cfg)
+            if key:
+                cur: Any = red
+                for part in key.strip().split("."):
+                    if isinstance(cur, dict) and part in cur:
+                        cur = cur[part]
+                    else:
+                        return {"ok": False, "error": f"Config key not found: '{key}'"}
+                return {"ok": True, "key": key.strip(), "value": cur}
+            return {
+                "ok": True,
+                "config_path": str(self.config_path),
+                "active_provider": self.agent.provider_name,
+                "config": red,
+            }
+
+        if act != "set":
+            return {"ok": False, "error": f"Unknown config action '{action}' (use get/set/devices/probe_audio/test_audio)"}
+
+        updates: dict[str, Any] = {}
+        if isinstance(patch, dict):
+            for k, v in patch.items():
+                ks = str(k or "").strip()
+                if ks:
+                    updates[ks] = v
+        if key.strip() and has_value:
+            updates[key.strip()] = value
+
+        if not updates:
+            return {"ok": False, "error": "Provide `key`+`value` or `patch={...}` for config(action='set')"}
+
+        # Route pure audio device shortcuts cleanly if present, and apply all general dotted keys with validation
+        audio_keys = {
+            "tts.default_device": "output_device",
+            "tts.default_volume": "output_volume",
+            "asr.default_input_device": "input_device",
+            "voice.input_device": "voice_input_device",
+            "asr.loopback_device": "loopback_device",
+        }
+        audio_kwargs: dict[str, Any] = {}
+        other_updates: dict[str, Any] = {}
+        for k, v in updates.items():
+            if k in audio_keys:
+                audio_kwargs[audio_keys[k]] = v
+            else:
+                other_updates[k] = v
+
+        audio_res: dict[str, Any] | None = None
+        if audio_kwargs:
+            audio_res = self.manage_audio_config(action="set", persist=persist, **audio_kwargs)
+            if not audio_res.get("ok"):
+                return audio_res
+
+        if other_updates:
+            new_cfg = self.cfg
+            for k, v in other_updates.items():
+                new_cfg = patch_config_key(new_cfg, k, v)
+            errs = validate_config(new_cfg)
+            if errs:
+                return {"ok": False, "error": f"Config validation failed: {'; '.join(errs)}"}
+            if persist:
+                save_config(self.config_path, new_cfg)
+                if self.config_path.exists():
+                    try:
+                        self._cfg_mtime = self.config_path.stat().st_mtime
+                    except Exception:
+                        pass
+            # Hot-reload safely on Qt main thread (and update immediate in-memory refs)
+            self.cfg = new_cfg
+            self.tool_ctx.cfg = new_cfg
+            self.agent.cfg = new_cfg
+            self.sig.config_reloaded.emit(new_cfg)
+
+        out: dict[str, Any] = {
+            "ok": True,
+            "updated": updates,
+            "persisted": bool(persist),
+            "hot_reloaded": True,
+        }
+        if audio_res is not None:
+            out["audio"] = audio_res.get("active")
+        return out
+
     def _on_voice_utterance_bg(self, utt: VoiceUtterance) -> None:
         import base64 as _b64
 
+        epoch = (
+            self.voice_coord.mark_segment_asr_pending(utt.segment_id, source=utt.source)
+            if utt.source != "palette"
+            else self.voice_coord.current_epoch()
+        )
+
+        if utt.stop_reason == "wake_only":
+            trace = self.voice_latency.begin_utterance(utt, asr_ms=0, asr_ok=True, asr_text=utt.wake_keyword)
+            self.voice.log_eot_commit(utt, len(utt.wake_keyword or ""))
+            self.sig.voice_result_ready.emit({
+                "segment_id": utt.segment_id,
+                "epoch": epoch,
+                "source": utt.source,
+                "stop_reason": "wake_only",
+                "text": "",
+                "asr_ok": True,
+                "asr_error": "",
+                "audios": [],
+                "audio_reason": "wake_only",
+                "duration_sec": utt.duration_sec,
+                "wake_keyword": utt.wake_keyword,
+                "voiceprint_score": utt.voiceprint_score,
+                "voice_trace": trace,
+            })
+            return
+
+        t_asr0 = time.monotonic()
         try:
             asr_res = self.asr.transcribe_wav_bytes(utt.wav_bytes)
         except Exception as e:
             asr_res = {"ok": False, "text": "", "error": str(e)}
+        asr_ms = int(asr_res.get("asr_ms") or round((time.monotonic() - t_asr0) * 1000))
         text = str(asr_res.get("text") or "").strip() if asr_res.get("ok") else ""
         vc = self.cfg.get("voice") or {}
         attach_audio, reason = AudioPassthroughRouter.should_attach_audio(
@@ -2165,9 +2649,19 @@ class SkyboardController:
                 "format": "wav",
                 "label": f"voice_input ({utt.duration_sec:.1f}s, {reason})",
             })
+        trace = self.voice_latency.begin_utterance(
+            utt,
+            asr_ms=asr_ms,
+            asr_ok=bool(asr_res.get("ok")),
+            asr_text=text,
+            asr_error=str(asr_res.get("error") or ""),
+        )
         self.voice.log_eot_commit(utt, len(text))
         self.sig.voice_result_ready.emit({
+            "segment_id": utt.segment_id,
+            "epoch": epoch,
             "source": utt.source,
+            "stop_reason": utt.stop_reason,
             "text": text,
             "asr_ok": bool(asr_res.get("ok")),
             "asr_error": str(asr_res.get("error") or ""),
@@ -2176,55 +2670,27 @@ class SkyboardController:
             "duration_sec": utt.duration_sec,
             "wake_keyword": utt.wake_keyword,
             "voiceprint_score": utt.voiceprint_score,
+            "voice_trace": trace,
         })
 
-    def _on_voice_result_ready(self, payload: dict[str, Any]) -> None:
-        self.overlay.clear_corner_toast()
-        source = str(payload.get("source") or "hotkey")
-        text = str(payload.get("text") or "").strip()
-        audios = list(payload.get("audios") or [])
-        vc = self.cfg.get("voice") or {}
-
-        if not text and not audios:
-            err = str(payload.get("asr_error") or "")
-            if err:
-                if self.summon_open:
-                    self.palette.status_label.setText(f"⚠ 语音识别失败: {err[:64]}")
-                self.overlay.show_transient_toast("⚠ 语音识别失败", err[:72])
-            else:
-                if self.summon_open:
-                    self.palette.status_label.setText("🎤 未识别到有效语音 · 请靠近麦克风或 /audio 切换麦")
-                self.overlay.show_corner_toast("🎤 未识别到有效语音", duration_ms=2600)
-            return
-
-        if source == "palette" or self.summon_open:
-            if audios:
-                self._pending_palette_audios.extend(audios)
-            if text:
-                self.palette.append_voice_text(text)
-                self.palette.status_label.setText(f"🎤 已识别语音（{float(payload.get('duration_sec') or 0):.1f}s）· Enter 发送")
-            elif audios:
-                tot_s = float(payload.get("duration_sec") or 0.0)
-                cnt = len(self._pending_palette_audios)
-                self.palette.status_label.setText(
-                    f"🎤 已附带原声 {tot_s:.1f}s (共{cnt}段) · 按 Enter 直接发给 {self.agent.provider_name}，或继续补文字/圈画"
-                )
-            if bool(vc.get("auto_submit_palette", False)):
-                self.palette.trigger_submit()
-            return
-
-        # Desktop direct voice trigger (wake_word / hotkey / followup)
-        if not bool(vc.get("auto_submit_desktop", True)):
-            self.open_summon()
-            if audios:
-                self._pending_palette_audios.extend(audios)
-            if text:
-                self.palette.append_voice_text(text)
-            return
-
-        # Default: direct auto-submit!
+    def _submit_desktop_voice_turn(
+        self,
+        *,
+        text: str,
+        audios: list[dict[str, str]],
+        voice_trace: dict[str, Any] | None,
+        stop_reason: str = "",
+        stitched: bool = False,
+        inbox_count: int = 0,
+    ) -> None:
         preview = (text[:30] + "…") if len(text) > 30 else (text or "原生语音")
-        self.overlay.set_busy(f"🎤 「{preview}」· 思考中...")
+        if inbox_count > 1:
+            busy_lbl = f"🎤 已合并 {inbox_count} 段暂存语音「{preview}」· 思考中..."
+        elif stitched:
+            busy_lbl = f"🎤 已拼接续说「{preview}」· 思考中..."
+        else:
+            busy_lbl = f"🎤 「{preview}」· 思考中..."
+        self.overlay.set_busy(busy_lbl)
         self._record_input_history(text or "[原生语音输入]", had_strokes=False)
         cur_hwnd = win32gui.GetForegroundWindow() if hasattr(ctypes, "windll") else self.prev_hwnd
         cur_title = win32gui.GetWindowText(cur_hwnd) if cur_hwnd else self.prev_title
@@ -2244,6 +2710,165 @@ class SkyboardController:
             storyboards=sb_sheets,
             user_audios=audios,
             voice_origin=True,
+            voice_trace=voice_trace,
+            voice_stop_reason=stop_reason,
+        )
+
+    def _play_local_wake_ack_bg(self) -> None:
+        """0-LLM instant local wake acknowledgment (cached wav if available, else crisp chime)."""
+        vc = self.cfg.get("voice") or {}
+        if str(vc.get("speak_mode") or "auto").strip().lower() == "off":
+            return
+        tcfg = self.cfg.get("tts") or {}
+        eff_dev = str(tcfg.get("default_device") or "")
+        eff_vol = float(tcfg.get("default_volume", 1.0))
+        ack_wav = self.state_dir / "wake_ack.wav"
+
+        def _play() -> None:
+            self.voice.set_tts_speaking(True)
+            try:
+                if ack_wav.is_file():
+                    self.audio_out.play_wav_file(str(ack_wav), device=eff_dev, volume=eff_vol, wait=True)
+                else:
+                    chime = generate_test_tone_wav(freq_hz=880.0, duration_sec=0.18)
+                    self.audio_out.play_wav_bytes(chime, device=eff_dev, volume=min(eff_vol, 0.7), wait=True)
+            except Exception:
+                pass
+            finally:
+                self.voice.set_tts_speaking(False, cooldown_sec=0.18)
+
+        threading.Thread(target=_play, name="skyboard-wake-ack", daemon=True).start()
+
+    def _on_voice_result_ready(self, payload: dict[str, Any]) -> None:
+        if not self.voice.is_capturing() and not self.voice_coord.continuation_capturing:
+            self.overlay.clear_corner_toast()
+        seg_id = int(payload.get("segment_id") or 0)
+        epoch = payload.get("epoch")
+        source = str(payload.get("source") or "hotkey")
+        stop_reason = str(payload.get("stop_reason") or "")
+        text = str(payload.get("text") or "").strip()
+        audios = list(payload.get("audios") or [])
+        voice_trace = payload.get("voice_trace")
+        wake_kw = str(payload.get("wake_keyword") or "").strip()
+        vc = self.cfg.get("voice") or {}
+
+        # Bare wake-word ("哈基米" followed by silence): 0-LLM instant local ack + arm 14s follow-up window!
+        # Never starts an LLM turn or sets turn_in_flight, so user's immediate next sentence triggers cleanly.
+        if stop_reason == "wake_only":
+            if seg_id > 0:
+                self.voice_coord.on_segment_aborted(segment_id=seg_id, epoch=epoch, daemon_capturing=self.voice.is_capturing())
+            self.voice.note_reply_finished()
+            self.voice.manage_blocks(
+                layer="overlay",
+                add=[{
+                    "kind": "audio_attention_boost",
+                    "name": "wake_ack_followup",
+                    "enabled": True,
+                    "gain": 1.6,
+                    "half_life_s": 14.0,
+                    "allow_followup_without_wake": True,
+                    "once": True,
+                    "ttl_s": 16.0,
+                }],
+            )
+            kw_label = wake_kw or "唤醒词"
+            if self.summon_open:
+                self.palette.status_label.setText(f"🎤 听到「{kw_label}」· 在呢，请直接说或打字")
+            else:
+                self.overlay.show_corner_toast(f"🎤 听到「{kw_label}」· 在呢，请说...", duration_ms=4200)
+                if not self.voice_coord.continuation_capturing and not self.voice.is_capturing():
+                    self._play_local_wake_ack_bg()
+            self.voice_latency.finish_turn(voice_trace, ok=True)
+            return
+
+        if source == "palette" or self.summon_open:
+            if not text and not audios:
+                err = str(payload.get("asr_error") or "")
+                self.voice_latency.finish_turn(voice_trace, ok=False, error=err or "empty_asr")
+                if err:
+                    self.palette.status_label.setText(f"⚠ 语音识别失败: {err[:64]}")
+                    self.overlay.show_transient_toast("⚠ 语音识别失败", err[:72])
+                else:
+                    self.palette.status_label.setText("🎤 未识别到有效语音 · 请靠近麦克风或 /audio 切换麦")
+                return
+            self.voice_latency.finish_turn(voice_trace, ok=True)
+            if audios:
+                self._pending_palette_audios.extend(audios)
+            if text:
+                self.palette.append_voice_text(text)
+                self.palette.status_label.setText(f"🎤 已识别语音（{float(payload.get('duration_sec') or 0):.1f}s）· Enter 发送")
+            elif audios:
+                tot_s = float(payload.get("duration_sec") or 0.0)
+                cnt = len(self._pending_palette_audios)
+                self.palette.status_label.setText(
+                    f"🎤 已附带原声 {tot_s:.1f}s (共{cnt}段) · 按 Enter 直接发给 {self.agent.provider_name}，或继续补文字/圈画"
+                )
+            if bool(vc.get("auto_submit_palette", False)):
+                self.palette.trigger_submit()
+            return
+
+        # Desktop direct voice trigger (wake_word / hotkey / followup / continuation)
+        if not bool(vc.get("auto_submit_desktop", True)):
+            if seg_id > 0:
+                self.voice_coord.on_segment_aborted(segment_id=seg_id, epoch=epoch, daemon_capturing=self.voice.is_capturing())
+            if not text and not audios:
+                err = str(payload.get("asr_error") or "")
+                self.voice_latency.finish_turn(voice_trace, ok=False, error=err or "empty_asr")
+                if err:
+                    self.overlay.show_transient_toast("⚠ 语音识别失败", err[:72])
+                else:
+                    self.overlay.show_corner_toast("🎤 未识别到有效语音", duration_ms=2600)
+                return
+            self.voice_latency.finish_turn(voice_trace, ok=True)
+            self.open_summon()
+            if audios:
+                self._pending_palette_audios.extend(audios)
+            if text:
+                self.palette.append_voice_text(text)
+            return
+
+        # Segment-ledger stitching + bounded async voice inbox accumulation
+        decision = self.voice_coord.on_voice_result(
+            text=text,
+            audios=audios,
+            stop_reason=stop_reason,
+            source=source,
+            voice_trace=voice_trace,
+            daemon_capturing=self.voice.is_capturing(),
+            segment_id=seg_id,
+            epoch=epoch,
+        )
+        act = decision["action"]
+        if act == "ignore_stale":
+            self.voice_latency.finish_turn(voice_trace, ok=True)
+            return
+        if act == "stitched_pending":
+            self.voice_latency.finish_turn(voice_trace, ok=True)
+            self.overlay.show_corner_toast("🔴 已保留前半句 · 继续聆听拼接中...", persistent=True)
+            return
+        if act == "ignore_empty":
+            err = str(payload.get("asr_error") or "")
+            self.voice_latency.finish_turn(voice_trace, ok=False, error=err or "empty_asr")
+            if err:
+                self.overlay.show_transient_toast("⚠ 语音识别失败", err[:72])
+            else:
+                self.overlay.show_corner_toast("🎤 未识别到有效语音", duration_ms=2600)
+            return
+        if act == "queued_async":
+            drop_note = f"（已丢弃最早 {decision['dropped_oldest']} 段）" if decision.get("dropped_oldest") else ""
+            self.overlay.show_corner_toast(
+                f"📥 已异步暂存补充语音 ({decision['inbox_count']}段){drop_note} · 当前步骤完成后自动合并发送",
+                duration_ms=3600,
+            )
+            return
+
+        # Default: direct auto-submit (including stitched continuation)!
+        self._submit_desktop_voice_turn(
+            text=decision["text"],
+            audios=decision["audios"],
+            voice_trace=decision["trace"],
+            stop_reason=decision["stop_reason"],
+            stitched=bool(decision.get("stitched")),
         )
 
     def _persist_audio_blocks(self, blocks: list[dict[str, Any]]) -> None:
@@ -2365,6 +2990,8 @@ class SkyboardController:
             return
         if low == "/new":
             self.req_gen += 1
+            self.voice_coord.reset_all()
+            self.voice.clear_continuation_window()
             self.av.disarm_watch()
             self.av.cancel_wait_sentinel()
             self.av.clear_deltas()
@@ -2650,6 +3277,37 @@ class SkyboardController:
                 self.overlay.show_transient_toast("✓ 音频路由已热切换", str(res.get("changed")))
             else:
                 self.overlay.show_transient_toast(f"⚠ 切换失败: {str(res.get('error') or '')[:64]}", "")
+            return
+        if low == "/voice" or low.startswith("/voice "):
+            st = self.voice.status()
+            sm = self.voice_latency.summarize(limit=15)
+            lines = [
+                f"麦: `{st.get('active_input_device_name') or st.get('input_device')}` · 动态 VAD: `{'开' if st.get('dynamic_vad') else '关'}`",
+                f"实时底噪 RMS: `{st.get('noise_floor_rms', 0):.5f}` · 当前动态阈值: `{st.get('effective_vad_threshold', 0):.5f}` · 静音等待: `{st.get('silence_debounce_sec')}s`",
+            ]
+            if sm["count"] == 0:
+                lines.append("\n尚无语音瀑布记录（落盘路径：`state/voice_latency.jsonl`），正常说话几句后再看 `/voice stats`。")
+            else:
+                m = sm["metrics"]
+                lines.append(f"\n最近 {sm['count']} 轮语音全链路耗时（均值 / P90）：")
+                for key, label in (
+                    ("eot_wait_ms", "尾静音等待"),
+                    ("asr_ms", "ASR 转写"),
+                    ("screen_prep_ms", "截屏前处理"),
+                    ("llm_total_ms", "LLM 推理"),
+                    ("tts_synth_ms", "TTS 合成"),
+                    ("first_visual_ms", "闭嘴→首画"),
+                    ("first_audio_ms", "闭嘴→首声(TTFA)"),
+                ):
+                    row = m.get(key) or {}
+                    if row:
+                        lines.append(f"  - {label}: `{row['avg']}ms` / P90 `{row['p90']}ms` (n={row['n']})")
+                lines.append(
+                    f"\n平均底噪 RMS: `{sm['avg_noise_floor_rms']:.5f}` · 平均人声峰值: `{sm['avg_rms_max']:.5f}`"
+                )
+            self._last_banner_title = f"📊 语音全链路瀑布统计（最近 {sm['count']} 轮）"
+            self._last_banner_detail = "\n".join(lines)
+            self.overlay.set_present([], self._last_banner_title, self._last_banner_detail, transient=False)
             return
         if low.startswith("/wake"):
             arg = text[5:].strip().lower()
@@ -2968,9 +3626,19 @@ class SkyboardController:
         source_event_id: str = "",
         user_audios: list[dict[str, str]] | None = None,
         voice_origin: bool = False,
+        voice_trace: dict[str, Any] | None = None,
+        voice_stop_reason: str = "",
     ) -> None:
         self.req_gen += 1
         gen = self.req_gen
+        self.voice_coord.mark_turn_started(
+            gen,
+            voice_origin=voice_origin,
+            text=user_text,
+            audios=user_audios,
+            stop_reason=voice_stop_reason,
+        )
+        self.voice_latency.bind_active_turn(gen, voice_trace)
         self.av.disarm_watch()
         self.av.set_reactor_busy(True)
         if not silent_busy:
@@ -2978,12 +3646,14 @@ class SkyboardController:
 
         def worker():
             try:
+                t_prep0 = time.perf_counter()
                 self.tool_ctx.set_frame(bgr, hwnd)
                 win_rect = get_window_norm_rect(hwnd)
                 auto_uia = bool((self.cfg.get("general") or {}).get("auto_inject_uia", False))
                 uia = self.cua.get_foreground_uia_compact(hwnd) if (auto_uia and self.cua.ready) else []
                 img_b64, _ = encode_model_frame(bgr, active_rect=win_rect, user_strokes=user_strokes)
                 stroke_boxes = stroke_bounding_boxes(user_strokes)
+                screen_prep_ms = int((time.perf_counter() - t_prep0) * 1000)
 
                 def _refresh():
                     nb = grab_screen_bgr()
@@ -3029,12 +3699,26 @@ class SkyboardController:
                 res["_event_type"] = event_type
                 res["_user_text"] = user_text
                 res["_voice_origin"] = bool(voice_origin)
+                res["_voice_trace"] = voice_trace
+                res["_screen_prep_ms"] = screen_prep_ms
                 self.sig.step_done.emit(gen, res)
             except Exception as e:
+                if voice_trace is not None:
+                    self.voice_latency.finish_turn(
+                        voice_trace,
+                        provider=self.agent.provider_name,
+                        model=self.agent.provider.model,
+                        ok=False,
+                        error=str(e),
+                    )
                 if not silent_busy:
                     self.sig.step_error.emit(gen, str(e), user_text)
                 else:
                     print(f"[ProbeError] {e}", flush=True)
+                    self.sig.step_done.emit(
+                        gen,
+                        {"noop": True, "_source_event_id": source_event_id, "_event_type": event_type, "latency_ms": 0},
+                    )
             finally:
                 self.av.set_reactor_busy(False)
 
@@ -3043,11 +3727,22 @@ class SkyboardController:
     def on_step_done(self, gen: int, res: dict[str, Any]) -> None:
         if gen != self.req_gen:
             return
+        queued_voice = self.voice_coord.on_turn_finished(gen, daemon_capturing=self.voice.is_capturing())
         src_ev = str(res.get("_source_event_id") or "")
         ev_type = str(res.get("_event_type") or "")
         if res.get("noop"):
             self.telemetry.record_llm_outcome(src_ev, outcome="NOOP", reason=ev_type, latency_ms=int(res.get("latency_ms") or 0))
             print(f"[Probe] NOOP ({res.get('latency_ms', 0)}ms, 0 memory mutation)", flush=True)
+            if queued_voice is not None:
+                QTimer.singleShot(
+                    40,
+                    lambda q=queued_voice: self._submit_desktop_voice_turn(
+                        text=q["text"],
+                        audios=q["audios"],
+                        voice_trace=q["trace"],
+                        inbox_count=q["count"],
+                    ),
+                )
             return
         ov: OverlayDirective = res["overlay"]
         self.telemetry.record_llm_outcome(src_ev, outcome=ov.status, reason=ev_type, latency_ms=int(res.get("latency_ms") or 0))
@@ -3085,7 +3780,9 @@ class SkyboardController:
         self.voice.note_reply_finished()
         sm_done = str((self.cfg.get("voice") or {}).get("speak_mode") or "auto").strip().lower()
         already_spoke = "speak" in (res.get("tools_used") or [])
-        if res.get("_voice_origin") and sm_done == "always" and not already_spoke and ov.top_toast.strip():
+        v_trace = res.get("_voice_trace")
+        post_turn_tts = bool(res.get("_voice_origin") and sm_done == "always" and not already_spoke and ov.top_toast.strip())
+        if post_turn_tts:
             say_txt = ov.top_toast.strip()
             def _bg_speak():
                 self.voice.set_tts_speaking(True)
@@ -3093,12 +3790,46 @@ class SkyboardController:
                     self.tts.speak(say_txt, wait=True)
                 finally:
                     self.voice.set_tts_speaking(False, cooldown_sec=0.6)
+                    if v_trace is not None:
+                        self.voice_latency.finish_turn(
+                            v_trace,
+                            provider=str(res.get("provider") or ""),
+                            model=str(res.get("model") or ""),
+                            screen_prep_ms=int(res.get("_screen_prep_ms") or 0),
+                            llm_total_ms=ms,
+                            rounds=int(res.get("rounds") or 0),
+                            round_timings=list(res.get("round_timings") or []),
+                            tools_used=list(res.get("tools_used") or []),
+                            ok=True,
+                        )
             threading.Thread(target=_bg_speak, name="skyboard-voice-reply-tts", daemon=True).start()
+        elif v_trace is not None:
+            self.voice_latency.finish_turn(
+                v_trace,
+                provider=str(res.get("provider") or ""),
+                model=str(res.get("model") or ""),
+                screen_prep_ms=int(res.get("_screen_prep_ms") or 0),
+                llm_total_ms=ms,
+                rounds=int(res.get("rounds") or 0),
+                round_timings=list(res.get("round_timings") or []),
+                tools_used=list(res.get("tools_used") or []),
+                ok=True,
+            )
         linger_sec = float((self.cfg.get("general") or {}).get("reply_linger_sec", 0) or 0)
         if linger_sec > 0:
             self.overlay.set_present(ov.annotations, banner, sub, transient=True, fade_sec=linger_sec)
         else:
             self.overlay.set_present(ov.annotations, banner, sub, transient=False)
+        if queued_voice is not None:
+            QTimer.singleShot(
+                40,
+                lambda q=queued_voice: self._submit_desktop_voice_turn(
+                    text=q["text"],
+                    audios=q["audios"],
+                    voice_trace=q["trace"],
+                    inbox_count=q["count"],
+                ),
+            )
 
     def _format_error_banner(self, err: str) -> tuple[str, str]:
         raw = (err or "").strip()
@@ -3135,6 +3866,7 @@ class SkyboardController:
     def on_step_error(self, gen: int, err: str, user_text: str = "") -> None:
         if gen != self.req_gen:
             return
+        queued_voice = self.voice_coord.on_turn_finished(gen, daemon_capturing=self.voice.is_capturing())
         print(f"[Error] {err}", flush=True)
         title, detail = self._format_error_banner(err)
         self._last_banner_title = title
@@ -3142,6 +3874,16 @@ class SkyboardController:
         self._record_reply_history(user_text=user_text, reply=title, detail=detail)
         # Keep error banner visible (non-transient) so user can read it or summon to inspect/copy!
         self.overlay.set_present(self.overlay.annotations, title, detail, transient=False)
+        if queued_voice is not None:
+            QTimer.singleShot(
+                40,
+                lambda q=queued_voice: self._submit_desktop_voice_turn(
+                    text=q["text"],
+                    audios=q["audios"],
+                    voice_trace=q["trace"],
+                    inbox_count=q["count"],
+                ),
+            )
 
     # --- Peer-Link Server Handlers (DSH session -> Skyboard) ---
 

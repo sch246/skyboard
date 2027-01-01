@@ -31,6 +31,7 @@ DIRECT_DESKTOP_TOOLS: frozenset[str] = frozenset(
         "clipboard_read",
         "clipboard_edit",
         "grab_av_recent",
+        "attention",
         "watch_ambient",
         "watch_mute",
         "watch_focus",
@@ -56,6 +57,7 @@ FRAME_SENSITIVE_TOOLS: frozenset[str] = frozenset(
         "find_text",
         "sky_script",
         "wait_screen",
+        "attention",
     }
 )
 
@@ -217,6 +219,7 @@ class DirectControlHub:
                     "parameters": spec.parameters,
                     "plugin_id": spec.plugin_id,
                     "modifies_desktop": bool(spec.modifies_desktop),
+                    "hidden": bool(getattr(spec, "hidden", False)),
                     "allowed": allowed,
                     "blocked_reason": reason,
                 }

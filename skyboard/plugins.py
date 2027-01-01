@@ -26,6 +26,7 @@ class ToolSpec:
     handler: Callable[[dict[str, Any], Any], dict[str, Any]]
     plugin_id: str = ""
     modifies_desktop: bool = False
+    hidden: bool = False
 
 
 @dataclass
@@ -66,6 +67,7 @@ class PluginHost:
         *,
         plugin_id: str = "",
         modifies_desktop: bool = False,
+        hidden: bool = False,
     ) -> None:
         self.tools[name] = ToolSpec(
             name=name,
@@ -74,6 +76,7 @@ class PluginHost:
             handler=handler,
             plugin_id=plugin_id,
             modifies_desktop=modifies_desktop,
+            hidden=hidden,
         )
 
     def register_command(self, slash_cmd: str, handler: Callable[[str], str | None]) -> None:
@@ -82,7 +85,7 @@ class PluginHost:
     def register_memory(self, backend: Any) -> None:
         self.memory = backend
 
-    def tool_schemas(self) -> list[dict[str, Any]]:
+    def tool_schemas(self, *, include_hidden: bool = False) -> list[dict[str, Any]]:
         return [
             {
                 "name": t.name,
@@ -90,6 +93,7 @@ class PluginHost:
                 "parameters": t.parameters,
             }
             for t in self.tools.values()
+            if include_hidden or not t.hidden
         ]
 
 

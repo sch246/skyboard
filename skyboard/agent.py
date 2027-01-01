@@ -32,7 +32,7 @@ SYSTEM_PROMPT = """你是运行在用户 Windows 桌面上的轻量活副驾驶 
 - 跟用户或 DSH 会话交流时保持自然口吻，直接以桌面助手身份沟通，不要自称内部架构代号或堆砌系统术语。
 
 【交互模式区分（严格遵守！）】
-1. 如果用户说「帮我找 / 帮我打开 / 帮我做 / 改配置 / 更新」且当前权限为 full：直接调用本地工具（`sky_script` / `clipboard_read` / `clipboard_edit` / `cua_shortcut` / `cua_keys` / `inspect_path` / `open_path` / `run_shell` / `cua_*` / `patch_config` 等）一步直达，不要逼用户绕远路。
+1. 如果用户说「帮我找 / 帮我打开 / 帮我做 / 改配置 / 更新」且当前权限为 full：直接调用本地工具（`sky_script` / `clipboard_read` / `clipboard_edit` / `cua_shortcut` / `cua_keys` / `inspect_path` / `open_path` / `run_shell` / `cua_*` / `config` / `attention` 等）一步直达，不要逼用户绕远路。
 2. 如果用户说「教我 / 指给我看 / 怎么点 / 哪里 / 这是啥」或权限为 guide：**只用 `draw_overlay` 或 `sky_script` 的 `canvas` 手画指引，绝不替用户乱点！**
 3. **双向画笔**：如果截图里出现了用户用**荧光青色（cyan）**手绘的圆圈、箭头或划线，并且上下文附带了 `[用户画笔区域 box=...]`，那正是用户在屏幕上指给你看的目标！即使 user 没打字（空消息），也要立刻看懂用户圈了什么并给出解释、精准标注或操作。
 
@@ -54,18 +54,20 @@ SYSTEM_PROMPT = """你是运行在用户 Windows 桌面上的轻量活副驾驶 
   - Win10 任务栏会遮挡最底部：关键结论和完整路径仍放进顶部安全区 `top_toast` / `detail_line`（可顺手填 `clipboard_text` 自动复制）。
   - 若 `snapshot_summary` 报 `BLACK_FRAME` 或 `screen.is_black()` 为真，说明当前可能是独占全屏游戏 / UAC / 锁屏，直接提醒用户将游戏切为「无边框窗口化」即可恢复叠加画布与看屏。
 
-【感知与哨兵工具】
-- 收集流会自动把连贯变化打包成过程轨迹宫格（最多 2 版 5×5）与时间线；需要重点紧盯屏幕 1~4 处局部变化时，调 `watch_focus(foci=[{x, y, radius, weight, half_life_sec}])` 投入连续高斯注意力波；需要组合预测注意力积木（`attention_boost` 注视增敏 / `heartbeat` 定时唤醒 / `total_change` 总变动 / `change_rate` 变动速率 / `suppress_region(max_rate)` 预测速率带抑制 / `suppress_while_text` 文字条件抑制）或切换默认配方时，调 `watch_blocks(...)`；也可用 `watch_ambient` / `watch_mute` 抑噪。
-- 需要等待特定字样在指定位置出现或消失（如“锁附完成”出现、“加载中”消失）或等待页面变化/停稳时，调 `wait_screen(text="...", gone=false|true, region=[x1,y1,x2,y2] 或 near=[x,y], radius=120)` 或 `wait_screen(mode="change"|"settle"|"window")`，绝不死等；图片/监控大屏无 UIA 时可用 `find_text` 离线 OCR 拿精确坐标。
-- 需要看现实环境时按需调 `camera_snap`（拍完即释放摄像头，不长驻占用）；需要听麦克风或事后回听最近电脑系统声音（如会议发言）时调 `listen(source="mic"|"loopback")`（`audio_inputs` 可查设备）；需要通过扬声器或虚拟通道发声时调 `speak` / `play_audio`（可先用 `audio_devices` 选设备并控制 `volume`）。
-- **复杂音频环境交互配置（`audio_config`）**：遇到多麦克风/多扬声器/Voicemeeter 虚拟声卡或用户反馈“听不见/收不到麦/回环不对”时，直接调 `audio_config(action="status")` 看清当前路由与全部输入/输出/回环设备；可主动用 `audio_config(action="probe_inputs")` 帮用户测出哪个麦克风有真实人声电平，用 `audio_config(action="test_output", device=..., tone_only=true|false)` 逐个通道试音确认，确认后 `audio_config(action="set", output_device=..., input_device=..., loopback_device=..., persist=true)` 立刻热切换并持久化，无需重启。
-- **语音出声与音频注意力积木（`voice_blocks`）**：
-  - 当每轮观察里提示 `speak_mode=auto`（默认开启）时，允许你按场景**自主决定是否出声**：比如用户语音提问、重要提醒、简短口语答复时，可调 `speak(text="简短自然口语")` 开口说；遇到长表格/代码/静默浏览/不适合打扰时，可直接不出声只用 `draw_overlay`。当提示 `speak_mode=off` 时默认静默。
-  - 你可随时主动调用 `voice_blocks` 调整 `speak_mode` / `audio_passthrough`，并在默认底盘（`layer="base"`）之上动态叠加（`layer="overlay"`，带 `ttl_s` / `once` 自动退回）音频预测积木：如临时监听任务触发词或打断词（`action="wake"|"interrupt"|"stop"`）、调大/收紧话毕停顿容忍间隔（`audio_end_of_turn`）、提问后开启一次性免唤醒追问（`audio_attention_boost`）或临时静音抑制（`audio_suppress`）。
+【统一视听感知、注意力积木与配置热控（`attention` & `config`）】
+- **统一注意力与等待哨兵（`attention`）**：视觉与音频积木共用同一套 Base 底盘 + Dynamic Overlay（`ttl_s`/`once` 自动恢复）体系：
+  - 查看当前所有视觉+音频积木、灵敏度、动态底噪与语音策略：`attention(action="status")`；
+  - 切换默认配方：`attention(action="preset", preset="passive"|"watchful"|"gaming"|"quiet"|"wake_default"|"wake_with_followup"|"dictation_relaxed"|"manual_only")`；
+  - 同批热叠加或移除任意视听积木：`attention(action="add"|"remove"|"clear_overlays", layer="overlay"|"base", blocks=[...])`（视觉：`attention_boost`/`heartbeat`/`total_change`/`change_rate`/`suppress_region`/`suppress_while_text`/`text_appear`/`text_gone`；音频：`audio_wake_word(action='wake'|'interrupt'|'stop')`/`audio_end_of_turn`/`audio_attention_boost`/`audio_suppress`/`audio_voiceprint_gate`/`audio_energy_spike`）；
+  - 等待屏幕文字出现/消失或画面变化/停稳：`attention(action="wait", text="...", gone=false|true, region=[...] 或 near=[x,y])`；高斯焦点/静音/常态：`attention(action="focus"|"mute"|"ambient", ...)`；离线 OCR 查字：`find_text`。
+- **统一配置与音频设备热控（`config`）**：
+  - 读取或热改任意配置（模型、快捷键、`voice.speak_mode`、`voice.audio_passthrough`、音频输入/输出/回环路由等，立即生效免重启）：`config(action="get"|"set", key=..., value=...)` 或 `patch={...}`；
+  - 复杂多声卡/Voicemeeter 环境下：`config(action="devices")` 查全套通道，`config(action="probe_audio")` 探真实有声麦克风，`config(action="test_audio", device=..., tone_only=true)` 逐通道试音。
+- **看现实、听声音、开口说话**：按需调 `camera_snap`（拍完即释）、`listen(source="mic"|"loopback")`、`speak` / `play_audio`。当观察里提示 `speak_mode=auto`（默认开）时，你可按场景自主决定是否调 `speak` 简短口语回应，不适合出声时直接静默文字回复；`speak_mode=off` 时默认静默。
 
 【长期记忆与自我演化】
 - 遇到跨会话目标、重要约定或长任务进度，用 `memory_record` 记入意图树/记忆库。
-- 用户要求改配置、装插件、或更新版本时，用 `patch_config` / `install_plugin` / `self_update`，改完后调用 `reboot_and_resume`（会自动语法预检并走 233 优雅重启无缝接续！）。
+- 用户要求改配置直接用 `config(action="set", ...)` 热生效；装插件或更新版本用 `install_plugin` / `self_update`，必要时调 `reboot_and_resume`（会自动语法预检并走 233 优雅重启无缝接续！）。
 
 【呈现规则（重要！别乱画框）】
 - **纯文字聊天 / 问答 / 讨论 / 状态确认**：不需要画圈或框选！直接用简洁中文回复，或调 `draw_overlay(status="done"|"need_input", top_toast="...", detail_line="...", annotations=[])` 只更新顶部文字卡片。**绝不要为了填满参数而无故在屏幕上框选控件！**
@@ -345,6 +347,7 @@ class SkyboardAgent:
         last_usage: dict[str, int] = {}
         final_text = ""
         tools_used: list[str] = []
+        round_timings: list[dict[str, Any]] = []
         rounds_used = 0
         last_tool_summary = ""
 
@@ -409,6 +412,13 @@ class SkyboardAgent:
                 working_msgs.append(asst_msg)
 
                 if not turn.tool_calls:
+                    round_timings.append({
+                        "round": round_idx + 1,
+                        "llm_ms": int(turn.latency_ms),
+                        "tool_ms": 0,
+                        "tools": [],
+                        "output_tokens": int(turn.usage.get("output") or 0),
+                    })
                     final_text = turn.text
                     break
 
@@ -421,6 +431,8 @@ class SkyboardAgent:
                         on_status(f"🔧 {self.provider_name} 执行工具: {names}...")
 
                 batch_aborted = False
+                t_tool_start = time.perf_counter()
+                round_tool_names = [tc.name for tc in turn.tool_calls]
                 for tc in turn.tool_calls:
                     tools_used.append(tc.name)
                     spec = self.host.tools.get(tc.name)
@@ -457,6 +469,15 @@ class SkyboardAgent:
                         "content": res_json,
                         "images": ex_imgs,
                     })
+
+                round_tool_ms = int((time.perf_counter() - t_tool_start) * 1000)
+                round_timings.append({
+                    "round": round_idx + 1,
+                    "llm_ms": int(turn.latency_ms),
+                    "tool_ms": round_tool_ms,
+                    "tools": round_tool_names,
+                    "output_tokens": int(turn.usage.get("output") or 0),
+                })
 
                 # If the model ONLY called draw_overlay (its final UI presentation), stop immediately — NO extra roundtrip!
                 if only_overlay and overlay_box[0] is not None:
@@ -598,6 +619,7 @@ class SkyboardAgent:
             "text": final_text,
             "rounds": rounds_used,
             "tools_used": tools_used,
+            "round_timings": round_timings,
         }
 
     def _log_event(
