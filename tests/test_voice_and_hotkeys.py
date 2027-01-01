@@ -650,7 +650,9 @@ class TestVoiceAttentionAndVoiceprint(unittest.TestCase):
             self.assertFalse(daemon.is_capturing())
             daemon.set_tts_speaking(False, cooldown_sec=0.0)
 
-            # User resumes speaking (2 consecutive chunks) -> triggers continuation + barge_in!
+            # User resumes speaking (3 consecutive strong chunks = 300ms) -> triggers continuation + barge_in!
+            daemon.process_pcm_chunk(_tone_pcm16(0.10, amp=0.18), now=t)
+            t += 0.1
             daemon.process_pcm_chunk(_tone_pcm16(0.10, amp=0.18), now=t)
             t += 0.1
             r_cont = daemon.process_pcm_chunk(_tone_pcm16(0.10, amp=0.18), now=t)
@@ -1319,6 +1321,213 @@ class TestVoiceAttentionAndVoiceprint(unittest.TestCase):
                 self.assertEqual(attn_calls[-1]["preset"], "wake_default")
             finally:
                 srv.stop()
+
+    def test_sentence_streaming_tts_and_cancel(self):
+        import time as _time
+        from skyboard.drivers.media import (
+            AudioOutputDriver,
+            TtsDriver,
+            _TtsCancelled,
+            generate_test_tone_wav,
+            split_tts_sentences,
+        )
+
+        # 1. First chunk stays short (<= 24 chars) even for a long Chinese paragraph
+        long_txt = (
+            "哈吉米在呢，你屏幕上是一个左右分屏的 Edge 窗口：左边是 DSH 本地构建的对话，"
+            "右边是一张 2026 年度个人账单表格，需要我帮你看哪一栏吗？"
+        )
+        chunks = split_tts_sentences(long_txt)
+        self.assertGreaterEqual(len(chunks), 3)
+        self.assertLessEqual(len(chunks[0]), 26)
+        self.assertEqual(split_tts_sentences("好的，马上看。"), ["好的，马上看。"])
+
+        # 2. Async streaming playback returns immediately, plays chunks in order, and supports mid-stream cancel
+        played_chunks: list[str] = []
+        synth_started: list[str] = []
+        play_states: list[tuple[bool, float]] = []
+        metrics: list[dict] = []
+        chunk1_playing = threading.Event()
+        release_chunk1 = threading.Event()
+
+        def _fake_play(pcm, nch, sw, sr, dev, vol, wait):
+            played_chunks.append(f"len={len(pcm)}")
+            if len(played_chunks) == 1:
+                chunk1_playing.set()
+                release_chunk1.wait(timeout=2.0)
+            return {"ok": True, "played": True, "duration_sec": 0.2, "device": "mock"}
+
+        audio = AudioOutputDriver(player_hook=_fake_play)
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["tts"]["backend"] = "hachimic"
+        cfg["tts"]["stream_sentences"] = True
+        with tempfile.TemporaryDirectory() as td:
+            tts = TtsDriver(Path(td), cfg, audio)
+            tts.on_playback_state = lambda spk, cd: play_states.append((spk, cd))
+            tts.on_tts_metric = lambda m: metrics.append(m)
+
+            wav_stub = generate_test_tone_wav(duration_sec=0.1)
+
+            def _fake_synth(text, *, cancel_event=None, **_kw):
+                synth_started.append(text)
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _TtsCancelled()
+                if len(synth_started) >= 2 and cancel_event is not None:
+                    # Wait briefly so cancel() can interrupt chunk 2 mid-synthesis
+                    if cancel_event.wait(0.4):
+                        raise _TtsCancelled()
+                return wav_stub, {"backend": "hachimic", "synth_ms": 120, "bytes": len(wav_stub)}
+
+            tts.synthesize = _fake_synth  # type: ignore[method-assign]
+
+            t0 = _time.monotonic()
+            res = tts.speak("第一句先响起来。第二句正在合成。第三句应该被取消掉。", wait=False)
+            dt_ms = (_time.monotonic() - t0) * 1000
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["streaming"])
+            self.assertTrue(res["queued"])
+            self.assertGreaterEqual(res["chunks"], 3)
+            self.assertLess(dt_ms, 250.0)  # non-blocking immediate return!
+
+            self.assertTrue(chunk1_playing.wait(timeout=2.0))
+            tts.cancel()
+            release_chunk1.set()
+            _time.sleep(0.25)
+            # Chunk 3 must never have been played after cancel()
+            self.assertEqual(len(played_chunks), 1)
+            self.assertTrue(any(not spk for spk, _cd in play_states))
+            self.assertGreaterEqual(len(metrics), 1)
+            self.assertEqual(metrics[0]["chunk_index"], 0)
+
+    def test_continuation_noise_rejection_and_ptt_hold_blind_pass(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = copy.deepcopy(DEFAULT_CONFIG)
+            cfg["voice"]["continuation_window_sec"] = 4.0
+
+            class _FakeSilero:
+                def __init__(self):
+                    self.prob = 0.05
+
+                def reset(self):
+                    pass
+
+                def process_pcm16(self, pcm16: bytes):
+                    return self.prob, 0.2
+
+            sv = _FakeSilero()
+            emitted = []
+            cont_events = []
+            d = VoiceDaemon(
+                Path(td),
+                cfg,
+                on_utterance=lambda u: emitted.append(u),
+                on_continuation_started=lambda g, sid: cont_events.append((g, sid)),
+                silero_vad_backend=sv,
+            )
+            # 1. Complete a normal utterance -> arms continuation window
+            d.start_capture(source="hotkey", mode="toggle")
+            t_now = 500.0
+            sv.prob = 0.90
+            for _ in range(4):
+                t_now += 0.1
+                d.process_pcm_chunk(_tone_pcm16(amp=0.12, duration_sec=0.10), now=t_now)
+            sv.prob = 0.05
+            for _ in range(12):
+                t_now += 0.1
+                d.process_pcm_chunk(_tone_pcm16(amp=0.001, duration_sec=0.10), now=t_now)
+            self.assertEqual(len(emitted), 1)
+
+            # 2. Faint murmur (low RMS 0.0045 / moderate Silero 0.55) MUST NOT falsely trigger continuation!
+            sv.prob = 0.55
+            for _ in range(5):
+                t_now += 0.1
+                d.process_pcm_chunk(_tone_pcm16(amp=0.0045, duration_sec=0.10), now=t_now)
+            self.assertEqual(len(cont_events), 0)
+
+            # 3. Only 2 strong chunks (< 300ms) still shouldn't trigger; 3rd strong chunk triggers cleanly!
+            sv.prob = 0.85
+            for _ in range(2):
+                t_now += 0.1
+                d.process_pcm_chunk(_tone_pcm16(amp=0.08, duration_sec=0.10), now=t_now)
+            self.assertEqual(len(cont_events), 0)
+            t_now += 0.1
+            d.process_pcm_chunk(_tone_pcm16(amp=0.08, duration_sec=0.10), now=t_now)
+            self.assertEqual(len(cont_events), 1)
+            d.cancel_capture()
+
+            # 4. Explicit PTT hold mode: blindly captures soft speech until release (never drops on VAD!)
+            emitted_hold = []
+            d_hold = VoiceDaemon(
+                Path(td),
+                cfg,
+                on_utterance=lambda u: emitted_hold.append(u),
+                silero_vad_backend=sv,
+            )
+            d_hold.start_capture(source="hotkey", mode="toggle")
+            d_hold.switch_capture_to_hold()
+            sv.prob = 0.05  # Silero thinks silent, and audio is very quiet (amp=0.002)
+            for _ in range(8):  # 0.8s held
+                t_now += 0.1
+                d_hold.process_pcm_chunk(_tone_pcm16(amp=0.002, duration_sec=0.10), now=t_now)
+            # Still capturing (no silence debounce cutoff while held!)
+            self.assertTrue(d_hold.is_capturing())
+            self.assertEqual(len(emitted_hold), 0)
+            # Release -> blindly emits held audio to ASR!
+            d_hold.stop_capture(reason="hold_release")
+            self.assertEqual(len(emitted_hold), 1)
+            self.assertEqual(emitted_hold[0].stop_reason, "hold_release")
+            self.assertGreaterEqual(emitted_hold[0].duration_sec, 0.7)
+
+    def test_agent_cancel_check_aborts_before_stale_tool_call(self):
+        from skyboard.agent import SkyboardAgent
+        from skyboard.plugins import PluginHost
+        from skyboard.providers import ModelTurn, ToolCall
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = copy.deepcopy(DEFAULT_CONFIG)
+            tool_calls_ran: list[str] = []
+            host = PluginHost(Path(td), cfg, None)
+            host.register_tool(
+                name="speak",
+                description="mock speak",
+                parameters={"type": "object", "properties": {"text": {"type": "string"}}},
+                handler=lambda args, _ctx: (tool_calls_ran.append(str(args.get("text"))) or {"ok": True}),
+                plugin_id="test",
+            )
+            agent = SkyboardAgent(Path(td), cfg, host)
+            cancelled = {"flag": False}
+
+            class _FakeProv:
+                model = "fake-model"
+                supports_audio = False
+
+                def generate(self, _sys, _msgs, _tools):
+                    # Turn gets superseded right while LLM is thinking!
+                    cancelled["flag"] = True
+                    return ModelTurn(
+                        text="",
+                        tool_calls=[ToolCall(id="tc1", name="speak", arguments={"text": "旧轮废话"}, raw_arguments="{}")],
+                        usage={"prompt": 10, "output": 5},
+                        latency_ms=50,
+                    )
+
+            agent.provider = _FakeProv()  # type: ignore[assignment]
+            res = agent.run_turn(
+                event_type="prompt",
+                user_text="旧问题",
+                image_b64="",
+                active_window="Test",
+                active_win_rect=None,
+                screen_size=(1920, 1080),
+                uia_controls=[],
+                av_summary="",
+                user_stroke_boxes=[],
+                tool_ctx=type("_Ctx", (), {"set_overlay_sink": lambda self, _f: None})(),
+                cancel_check=lambda: cancelled["flag"],
+            )
+            self.assertTrue(res.get("cancelled"))
+            self.assertEqual(tool_calls_ran, [])  # Stale speak() MUST NOT execute!
+            self.assertEqual(len(agent.messages), 0)  # History rolled back cleanly!
 
 
 if __name__ == "__main__":

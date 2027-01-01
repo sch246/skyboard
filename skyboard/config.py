@@ -125,6 +125,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "text_split_method": "cut5",
         "timeout_sec": 90.0,
         "fallback_sapi": True,
+        "stream_sentences": True,
         "default_device": "",
         "default_volume": 1.0,
         "hachimic_url": "http://127.0.0.1:8794",

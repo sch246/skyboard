@@ -637,6 +637,7 @@ class _ToolRuntimeContext:
     ) -> dict[str, Any]:
         if play:
             self.ctrl.voice.set_tts_speaking(True)
+        res: dict[str, Any] = {}
         try:
             res = self.ctrl.tts.speak(
                 text,
@@ -654,7 +655,9 @@ class _ToolRuntimeContext:
                 play=play,
             )
         finally:
-            if play:
+            # For async sentence-streaming playback (`streaming=True` and `wait=False`),
+            # `tts.on_playback_state` tracks the true start/end of every spoken chunk.
+            if play and not (res.get("streaming") and not wait):
                 est_hold = 0.6 if wait else min(8.0, max(1.5, len(text or "") * 0.18 + 0.8))
                 self.ctrl.voice.set_tts_speaking(False, cooldown_sec=est_hold)
         return res
@@ -670,7 +673,7 @@ class _ToolRuntimeContext:
         stop: bool = False,
     ) -> dict[str, Any]:
         if stop:
-            return self.ctrl.audio_out.stop()
+            return self.ctrl.tts.cancel()
         tcfg = (self.cfg.get("tts") or {}) if isinstance(self.cfg, dict) else {}
         eff_dev = device if device else str(tcfg.get("default_device") or "")
         eff_vol = float(tcfg.get("default_volume", 1.0) if volume is None else volume)
@@ -742,6 +745,7 @@ class SkyboardController:
         self.asr = AsrDriver(root, self.cfg)
         self.voice_latency = VoiceLatencyRecorder(self.state_dir / "voice_latency.jsonl")
         self.tts.on_tts_metric = self.voice_latency.record_tts_call
+        self.tts.on_playback_state = lambda spk, cd=0.0: self.voice.set_tts_speaking(spk, cooldown_sec=cd)
         self.voice_coord = VoiceTurnCoordinator()
         self.voice = VoiceDaemon(
             root,
@@ -1902,7 +1906,7 @@ class SkyboardController:
         self.voice.cancel_capture()
         self.voice_coord.reset_all()
         try:
-            self.audio_out.stop()
+            self.tts.cancel()
         except Exception:
             pass
         self.voice.set_tts_speaking(False, cooldown_sec=0.0)
@@ -1925,7 +1929,7 @@ class SkyboardController:
             self.voice.stop_capture(reason="toggle_stop")
             return
         try:
-            self.audio_out.stop()
+            self.tts.cancel()
         except Exception:
             pass
         self.voice.set_tts_speaking(False, cooldown_sec=0.0)
@@ -1980,7 +1984,7 @@ class SkyboardController:
         if info["interrupted_voice_turn"]:
             self.req_gen += 1
             try:
-                self.audio_out.stop()
+                self.tts.cancel()
             except Exception:
                 pass
             self.voice.set_tts_speaking(False, cooldown_sec=0.0)
@@ -2000,7 +2004,7 @@ class SkyboardController:
                 self.overlay.clear_corner_toast()
             return
         if state == "listening_hold":
-            self.overlay.show_corner_toast("🔴 录音中（按住说话，松开发送）...", persistent=True)
+            self.overlay.show_corner_toast("🔴 按住说话中（松开即发送）...", persistent=True)
         elif state == "listening_toggle":
             self.overlay.show_corner_toast(f"🔴 聆听中（说完自动停 / {self.overlay.voice_label} 结束）", persistent=True)
         elif state == "listening_wake":
@@ -2028,7 +2032,7 @@ class SkyboardController:
         self.req_gen += 1
         self.voice_coord.reset_all()
         try:
-            self.audio_out.stop()
+            self.tts.cancel()
         except Exception:
             pass
         self.voice.set_tts_speaking(False, cooldown_sec=0.1)
@@ -2990,6 +2994,10 @@ class SkyboardController:
             return
         if low == "/new":
             self.req_gen += 1
+            try:
+                self.tts.cancel()
+            except Exception:
+                pass
             self.voice_coord.reset_all()
             self.voice.clear_continuation_window()
             self.av.disarm_watch()
@@ -3671,11 +3679,21 @@ class SkyboardController:
                 if sm == "off":
                     v_hint = f"[语音策略] speak_mode=off（当前静音，除非用户明确要求朗读否则不要调用 speak；来源={src_tag}）"
                 elif sm == "always":
-                    v_hint = f"[语音策略] speak_mode=always（允许并鼓励简洁口语回应，可主动调用 speak；来源={src_tag}）"
+                    v_hint = (
+                        f"[语音策略] speak_mode=always（允许并鼓励简洁口语回应，可主动调用 speak；"
+                        f"speak 已开启分句流式异步播报不阻塞卡片，口播保持 1~2 句约 30~60 字自然说完重点，长细节放文字卡片；来源={src_tag}）"
+                    )
                 else:
-                    v_hint = f"[语音策略] speak_mode=auto（允许出声：你可根据场景自主决定是否调用 speak 简短开口回应，不适合出声时直接静默文字回复；来源={src_tag}）"
+                    v_hint = (
+                        f"[语音策略] speak_mode=auto（允许出声：你可根据场景自主决定是否调用 speak 简短开口回应，"
+                        f"speak 已开启分句流式异步播报不阻塞卡片，口播保持 1~2 句约 30~60 字说清重点，长细节留给文字卡片；来源={src_tag}）"
+                    )
 
+                if gen != self.req_gen:
+                    return
                 with self._agent_lock:
+                    if gen != self.req_gen:
+                        return
                     res = self.agent.run_turn(
                         event_type=event_type,
                         user_text=user_text,
@@ -3694,7 +3712,10 @@ class SkyboardController:
                         tool_ctx=self.tool_ctx,
                         on_status=None if silent_busy else (lambda s: self.sig.busy_changed.emit(gen, s)),
                         refresh_screen_cb=_refresh,
+                        cancel_check=lambda g=gen: g != self.req_gen,
                     )
+                if res.get("cancelled") or gen != self.req_gen:
+                    return
                 res["_source_event_id"] = source_event_id
                 res["_event_type"] = event_type
                 res["_user_text"] = user_text
@@ -4215,7 +4236,7 @@ class SkyboardController:
         self.mailbox.stop()
         self.peer_link.stop()
         self.config_ui.stop()
-        self.audio_out.stop()
+        self.tts.cancel()
         self.audio_in.stop()
         self.av.stop()
         self.telemetry.close()

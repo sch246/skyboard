@@ -742,8 +742,8 @@ def register(host) -> None:
     host.register_tool(
         name="speak",
         description=(
-            "调用配置的 TTS 引擎（GPT-SoVITS v2 / OpenAI-compat / Windows SAPI）合成语音并通过指定扬声器或 Voicemeeter 虚拟通道播放。"
-            "支持软件音量调节 volume(0.0..2.0)、倍速 speed、落盘 save_path 与同步/异步播放 wait。"
+            "调用配置的 TTS 引擎（HachiMic / GPT-SoVITS v2 / OpenAI-compat / Windows SAPI）合成语音并通过指定扬声器播放。"
+            "默认 wait=false 走后台分句流式合成与无缝播放（秒返不阻塞屏幕卡片，支持随时打断取消）；口播建议简洁自然 1~2 句，长细节留在 draw_overlay。"
         ),
         parameters={
             "type": "object",

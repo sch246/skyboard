@@ -245,6 +245,7 @@ class SkyboardAgent:
         storyboards: list[dict[str, str]] | None = None,
         user_audios: list[dict[str, str]] | None = None,
         voice_hint: str = "",
+        cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         ephemeral = event_type == "proactive_probe"
         saved_step_count = self.step_count
@@ -351,12 +352,39 @@ class SkyboardAgent:
         rounds_used = 0
         last_tool_summary = ""
 
+        def _abort_if_cancelled() -> dict[str, Any] | None:
+            if cancel_check is None or not cancel_check():
+                return None
+            if not ephemeral:
+                del self.messages[saved_msg_len:]
+                self.step_count = saved_step_count
+                self.goal = saved_goal
+            return {
+                "ok": False,
+                "cancelled": True,
+                "episode_id": self.episode_id,
+                "step": self.step_count,
+                "provider": self.provider_name,
+                "model": self.provider.model,
+                "latency_ms": total_latency_ms,
+                "usage": last_usage,
+                "rounds": rounds_used,
+                "round_timings": round_timings,
+                "tools_used": tools_used,
+            }
+
         try:
             for round_idx in range(max_rounds + 1):
+                cancelled_res = _abort_if_cancelled()
+                if cancelled_res is not None:
+                    return cancelled_res
                 rounds_used = round_idx + 1
                 turn = self.provider.generate(SYSTEM_PROMPT, working_msgs, tools)
                 total_latency_ms += turn.latency_ms
                 last_usage = turn.usage
+                cancelled_res = _abort_if_cancelled()
+                if cancelled_res is not None:
+                    return cancelled_res
                 self.total_prompt_tokens += turn.usage.get("prompt", 0)
                 self.total_cached_tokens += turn.usage.get("cached", 0)
                 if not ephemeral and turn.usage.get("prompt"):
@@ -434,6 +462,9 @@ class SkyboardAgent:
                 t_tool_start = time.perf_counter()
                 round_tool_names = [tc.name for tc in turn.tool_calls]
                 for tc in turn.tool_calls:
+                    cancelled_res = _abort_if_cancelled()
+                    if cancelled_res is not None:
+                        return cancelled_res
                     tools_used.append(tc.name)
                     spec = self.host.tools.get(tc.name)
                     if spec is None:

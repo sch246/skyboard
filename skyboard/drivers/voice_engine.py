@@ -923,6 +923,7 @@ class VoiceLatencyRecorder:
         self._lock = threading.Lock()
         self._active_gen: int = -1
         self._active_trace: dict[str, Any] | None = None
+        self._last_flushed_trace: dict[str, Any] | None = None
 
     def begin_utterance(self, utt: VoiceUtterance, *, asr_ms: int, asr_ok: bool, asr_text: str, asr_error: str = "") -> dict[str, Any]:
         commit_m = utt.commit_mono if utt.commit_mono > 0 else time.monotonic()
@@ -976,25 +977,42 @@ class VoiceLatencyRecorder:
             self._active_trace = trace
 
     def record_tts_call(self, metric: dict[str, Any]) -> None:
+        update_row: dict[str, Any] | None = None
         with self._lock:
             tr = self._active_trace
+            already_flushed = False
             if tr is None or tr.get("_flushed"):
-                return
+                # Streaming async speak() can finish chunk 1 shortly AFTER the visual turn flushed!
+                # Backfill first_audio_ms / tts_calls onto the just-flushed trace if within 20s.
+                lf = self._last_flushed_trace
+                if lf is not None and (time.monotonic() - float(lf.get("_flushed_mono") or 0.0)) <= 20.0:
+                    tr = lf
+                    already_flushed = True
+                else:
+                    return
             sp_end_m = float(tr.get("_speech_end_mono") or 0.0)
             play_m = float(metric.get("play_start_mono") or time.monotonic())
             offset_ms = max(0, int(round((play_m - sp_end_m) * 1000))) if sp_end_m > 0 else 0
             synth_ms = int(metric.get("synth_ms") or 0)
-            entry = {
+            entry: dict[str, Any] = {
                 "text_len": int(metric.get("text_len") or 0),
                 "backend": str(metric.get("backend") or ""),
                 "synth_ms": synth_ms,
                 "audio_dur_sec": round(float(metric.get("audio_dur_sec") or 0.0), 3),
                 "offset_from_speech_end_ms": offset_ms,
             }
+            if metric.get("streaming"):
+                entry["streaming"] = True
+                entry["chunk_index"] = int(metric.get("chunk_index") or 0)
+                entry["chunks_total"] = int(metric.get("chunks_total") or 1)
             tr["tts_calls"].append(entry)
             tr["tts_total_synth_ms"] = int(tr.get("tts_total_synth_ms") or 0) + synth_ms
             if tr.get("first_audio_ms") is None and metric.get("played", True):
                 tr["first_audio_ms"] = offset_ms
+            if already_flushed:
+                update_row = {k: v for k, v in tr.items() if not k.startswith("_")}
+        if update_row is not None:
+            self._replace_last_row(update_row)
 
     def finish_turn(
         self,
@@ -1017,6 +1035,7 @@ class VoiceLatencyRecorder:
             if trace.get("_flushed"):
                 return None
             trace["_flushed"] = True
+            trace["_flushed_mono"] = now_m
             sp_end_m = float(trace.get("_speech_end_mono") or now_m)
             total_ms = max(0, int(round((now_m - sp_end_m) * 1000)))
             trace["provider"] = provider
@@ -1033,8 +1052,22 @@ class VoiceLatencyRecorder:
             clean = {k: v for k, v in trace.items() if not k.startswith("_")}
             if self._active_trace is trace:
                 self._active_trace = None
+            self._last_flushed_trace = trace
         self._append(clean)
         return clean
+
+    def _replace_last_row(self, row: dict[str, Any]) -> None:
+        try:
+            with self._lock:
+                if not self.path.exists():
+                    return
+                lines = self.path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                if not lines:
+                    return
+                lines[-1] = json.dumps(row, ensure_ascii=False)
+                self.path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except Exception:
+            pass
 
     def _append(self, row: dict[str, Any]) -> None:
         try:
@@ -2056,6 +2089,7 @@ class VoiceDaemon:
         self._continuation_until: float = 0.0
         self._continuation_commit_ts: float = 0.0
         self._continuation_onset_chunks: int = 0
+        self._continuation_chain_count: int = 0
         self._pending_merge_timer: threading.Timer | None = None
         self._pending_merge_utt: VoiceUtterance | None = None
         self._enrolling: bool = False
@@ -2503,6 +2537,7 @@ class VoiceDaemon:
             self._capturing = True
             self._continuation_until = 0.0
             self._continuation_onset_chunks = 0
+            self._continuation_chain_count = 0
             self._capture_source = source
             self._capture_mode = mode
             self._capture_chunks = merge_prefix + [b for _t, b in self._preroll[-3:]]  # ~300ms pre-roll if stream active
@@ -2560,6 +2595,7 @@ class VoiceDaemon:
             self._pending_merge_utt = None
             self._continuation_until = 0.0
             self._continuation_onset_chunks = 0
+            self._continuation_chain_count = 0
             if not self._capturing:
                 self._sync_stream_lifecycle_locked()
                 return
@@ -2577,6 +2613,7 @@ class VoiceDaemon:
         with self._lock:
             self._continuation_until = 0.0
             self._continuation_onset_chunks = 0
+            self._continuation_chain_count = 0
             self._sync_stream_lifecycle_locked()
 
     def note_reply_finished(self) -> None:
@@ -3012,9 +3049,10 @@ class VoiceDaemon:
                 elif self._capture_speech_sec > 0.0:
                     self._capture_trailing_silence_sec += dur
 
-                # Check dynamic interrupt/stop keywords even while capturing!
+                # Check dynamic interrupt/stop keywords while capturing (skipped in explicit PTT hold mode:
+                # while the user is actively holding the voice key, release is the sole stop boundary)
                 kws_hit_cap = ""
-                if has_interrupt_or_stop and self._kws is not None:
+                if self._capture_mode != "hold" and has_interrupt_or_stop and self._kws is not None:
                     try:
                         kws_hit_cap = str(self._kws.feed(pcm16) or "").strip()
                     except Exception:
@@ -3135,6 +3173,7 @@ class VoiceDaemon:
                 if self._continuation_until > 0.0 and ts >= self._continuation_until:
                     self._continuation_until = 0.0
                     self._continuation_onset_chunks = 0
+                    self._continuation_chain_count = 0
                     sync_lifecycle_after = True
 
                 suppressed, allow_interrupt, _sup_reason = self._get_active_suppress_locked(ts)
@@ -3169,6 +3208,7 @@ class VoiceDaemon:
                             self._capturing = True
                             self._continuation_until = 0.0
                             self._continuation_onset_chunks = 0
+                            self._continuation_chain_count = 0
                             self._capture_source = "wake_word"
                             self._capture_mode = "wake"
                             self._capture_chunks = []
@@ -3191,17 +3231,21 @@ class VoiceDaemon:
                         result_tag = "suppressed"
 
                 elif not suppressed and self._continuation_until > 0.0 and ts < self._continuation_until:
-                    cont_thr = max(eff_idle_thr * 1.25, 0.004)
+                    # Guard continuation against faint ambient murmur / ASR hallucinations:
+                    # require clearly audible speech energy AND (when Silero is active) high speech prob
+                    # for 3 consecutive chunks (300ms), and cap auto-continuation chain length.
+                    cont_thr = max(eff_idle_thr * 1.60, 0.006)
                     cont_hit = rms >= cont_thr
                     if self._silero_vad is not None and pre_silero_prob is not None:
-                        cont_hit = pre_silero_prob >= 0.50 and rms >= max(eff_idle_thr * 0.7, 0.002)
+                        cont_hit = pre_silero_prob >= 0.68 and rms >= max(eff_idle_thr * 1.45, 0.0055)
                     if cont_hit:
                         self._continuation_onset_chunks += 1
-                        if self._continuation_onset_chunks >= 2:
+                        if self._continuation_onset_chunks >= 3:
                             gap_sec = max(0.0, ts - self._continuation_commit_ts)
                             commit_ts = self._continuation_commit_ts
                             self._continuation_until = 0.0
                             self._continuation_onset_chunks = 0
+                            self._continuation_chain_count += 1
                             if self._last_commit_reason == "silence_debounce":
                                 self._eot.record_barge_in(gap_sec, trigger_source="continuation")
                             seg_id = self._alloc_segment_id_locked()
@@ -3231,7 +3275,10 @@ class VoiceDaemon:
                         self._continuation_onset_chunks = 0
 
                 elif not suppressed and boost_blk is not None and boost_blk.in_followup_window(ts, self._last_attention_ts):
-                    if rms >= eff_idle_thr * 1.25:
+                    followup_hit = rms >= max(eff_idle_thr * 1.25, 0.0045)
+                    if self._silero_vad is not None and pre_silero_prob is not None:
+                        followup_hit = pre_silero_prob >= 0.60 and rms >= max(eff_idle_thr * 1.20, 0.004)
+                    if followup_hit:
                         if boost_blk.once:
                             boost_blk.active = False
                         seg_id = self._alloc_segment_id_locked()
@@ -3395,7 +3442,12 @@ class VoiceDaemon:
 
         def _arm_continuation_if_eligible() -> None:
             cw = self._continuation_window_sec_locked()
-            if cw > 0.05 and src != "palette" and reason in ("silence_debounce", "wake_only", "max_duration"):
+            if (
+                cw > 0.05
+                and src != "palette"
+                and reason in ("silence_debounce", "wake_only", "max_duration")
+                and self._continuation_chain_count < 2
+            ):
                 self._continuation_commit_ts = ts
                 self._continuation_until = ts + cw
                 self._continuation_onset_chunks = 0
@@ -3467,7 +3519,14 @@ class VoiceDaemon:
             self._continuation_onset_chunks = 0
             return None
         min_rms_floor = max(0.0018, self._vad.noise_floor * 1.4) if eot_blk.dynamic_vad else 0.004
-        if dur < 0.15 or (speech_s <= 0.0 and rms < min_rms_floor):
+        if reason == "hold_release":
+            # Explicit push-to-talk hold: blindly send everything recorded until release
+            # (never reject soft speech on VAD/RMS gate; only drop <0.15s or dead digital zero).
+            if dur < 0.15 or rms < 1e-6:
+                self._continuation_until = 0.0
+                self._continuation_onset_chunks = 0
+                return None
+        elif dur < 0.15 or (speech_s <= 0.0 and rms < min_rms_floor):
             self._continuation_until = 0.0
             self._continuation_onset_chunks = 0
             return None
