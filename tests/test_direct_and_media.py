@@ -485,7 +485,7 @@ class TestDirectControlAndMedia(unittest.TestCase):
             def do_POST(self):
                 n = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(n)
-                if self.path == "/api/render-bundled":
+                if self.path == "/api/render":
                     if not self._require_studio_header():
                         return
                     seen_render.append(json.loads(raw.decode("utf-8")))
@@ -566,7 +566,7 @@ class TestDirectControlAndMedia(unittest.TestCase):
             self.assertEqual(parts["language"].get_content().strip(), "zh")
             self.assertEqual(
                 [p for p, _ in seen_routes],
-                ["/api/render-bundled", "/api/job", "/api/job", "/api/audio/aud-1", "/api/transcribe"],
+                ["/api/render", "/api/job", "/api/job", "/api/audio/aud-1", "/api/transcribe"],
             )
             self.assertTrue(all(h == "1" for _, h in seen_routes))
         finally:

@@ -117,8 +117,6 @@ default_device = ""            # "" = Windows default speaker; or substring matc
 default_volume = 1.0           # software PCM gain (0.0..2.0)
 hachimic_url = "http://127.0.0.1:8794"
 hachimic_voice = "kimi"        # HachiMic voice id (bundled preset: "kimi")
-hachimic_bundled = true
-
 [asr]
 backend = "hachimic"           # "hachimic" (SenseVoice) | "openai_compat" (Whisper/FunASR) | "auto"
 hachimic_url = "http://127.0.0.1:8794"

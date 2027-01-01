@@ -1128,7 +1128,6 @@ class TtsDriver:
     ) -> bytes:
         base = str(tcfg.get("hachimic_url") or "http://127.0.0.1:8794").rstrip("/")
         eff_voice = (voice or str(tcfg.get("hachimic_voice") or "kimi")).strip() or "kimi"
-        bundled = bool(tcfg.get("hachimic_bundled", eff_voice == "kimi"))
         timeout = float(tcfg.get("timeout_sec", 90.0))
         opener = _loopback_opener()
         headers = {"X-Voice-Studio": "1", "Content-Type": "application/json"}
@@ -1138,9 +1137,8 @@ class TtsDriver:
         if eff_speed is not None and abs(float(eff_speed) - 1.0) > 1e-3:
             payload["speed"] = float(eff_speed)
 
-        route = "/api/render-bundled" if bundled else "/api/render"
         req = urllib.request.Request(
-            f"{base}{route}",
+            f"{base}/api/render",
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
             headers=headers,
             method="POST",

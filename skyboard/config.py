@@ -126,7 +126,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "default_volume": 1.0,
         "hachimic_url": "http://127.0.0.1:8794",
         "hachimic_voice": "kimi",
-        "hachimic_bundled": True,
         "openai_base_url": "",
         "openai_api_key_env": "",
         "openai_model": "tts-1",
