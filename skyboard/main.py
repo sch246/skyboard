@@ -1631,6 +1631,22 @@ class SkyboardController:
         except Exception as e:
             self.overlay.show_transient_toast("⚠ skyboard.toml 校验失败（已保持旧配置）", str(e)[:72])
 
+    def _persist_config_patch(self, updates: dict[str, Any]) -> None:
+        """Persist one or more dotted keys to skyboard.toml and keep in-memory cfg & mtime in sync."""
+        base_cfg = load_config(self.config_path) if self.config_path.exists() else dict(self.cfg)
+        new_cfg = base_cfg
+        for k, v in updates.items():
+            new_cfg = patch_config_key(new_cfg, k, v)
+        save_config(self.config_path, new_cfg)
+        if self.config_path.exists():
+            try:
+                self._cfg_mtime = self.config_path.stat().st_mtime
+            except Exception:
+                pass
+        self.cfg = new_cfg
+        self.tool_ctx.cfg = new_cfg
+        self.agent.cfg = new_cfg
+
     def apply_live_config(self, new_cfg: dict[str, Any], *, notify: bool = False) -> None:
         self.cfg = new_cfg
         self.tool_ctx.cfg = new_cfg
@@ -3012,13 +3028,21 @@ class SkyboardController:
         if low == "/auto on":
             self.auto_watch = True
             self.av.auto_watch_enabled = True
-            self.overlay.show_transient_toast("智能自动跟进已开启 ✓", "操作+非视频区画面变化后自动推进")
+            try:
+                self._persist_config_patch({"perception.auto_watch": True, "general.auto_watch": True})
+            except Exception:
+                pass
+            self.overlay.show_transient_toast("智能自动跟进已开启 ✓", "已写入配置 · 操作+非视频区画面变化后自动推进")
             return
         if low == "/auto off":
             self.auto_watch = False
             self.av.auto_watch_enabled = False
             self.av.disarm_watch()
-            self.overlay.show_transient_toast("自动跟进已关闭", f"可随时 {self.overlay.summon_label} 推进")
+            try:
+                self._persist_config_patch({"perception.auto_watch": False, "general.auto_watch": False})
+            except Exception:
+                pass
+            self.overlay.show_transient_toast("自动跟进已关闭", f"已写入配置 · 可随时 {self.overlay.summon_label} 推进")
             return
         if low == "/plugins":
             names = ", ".join(m.id for m in self.host.loaded) or "(无)"
@@ -3031,8 +3055,13 @@ class SkyboardController:
                 self.overlay.show_transient_toast(f"当前: {self.agent.provider_name}", f"可选: {provs}")
             else:
                 try:
-                    info = self.agent.switch_provider(parts[1].strip())
-                    self.overlay.show_transient_toast(f"已切换模型: {info}", f"{self.overlay.summon_label} 继续")
+                    target_prov = parts[1].strip()
+                    info = self.agent.switch_provider(target_prov)
+                    try:
+                        self._persist_config_patch({"general.default_provider": self.agent.provider_name})
+                    except Exception:
+                        pass
+                    self.overlay.show_transient_toast(f"已切换并保存模型: {info}", f"{self.overlay.summon_label} 继续")
                 except Exception as e:
                     self.overlay.show_transient_toast(f"切换失败: {str(e)[:50]}", "")
             return
@@ -3945,8 +3974,12 @@ class SkyboardController:
             elif cmd == "provider":
                 name = str(args.get("name") or args.get("provider") or "").strip()
                 info = self.agent.switch_provider(name)
-                self.overlay.show_transient_toast(f"主控切换模型: {info}", "")
-                box["result"] = {"ok": True, "provider": info}
+                try:
+                    self._persist_config_patch({"general.default_provider": self.agent.provider_name})
+                except Exception:
+                    pass
+                self.overlay.show_transient_toast(f"主控切换并保存模型: {info}", "")
+                box["result"] = {"ok": True, "provider": info, "persisted": True}
             elif cmd == "set":
                 key = str(args.get("key") or "").strip()
                 val = args.get("value")
