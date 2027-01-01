@@ -20,9 +20,16 @@ A desktop overlay agent runs into a few conflicting constraints:
   - Model replies render in a wheel-scrollable top Markdown HUD banner with click-through hand-drawn ink arrows/polylines (default persistent; opt-in auto-fade via `overlay.annotation_auto_fade_sec`).
 - **In-process script runtime (`skyboard/script_runtime.py`)**
   - `sky_script` injects `canvas`, `screen`, `input`, `clipboard`, `uia`, and episode-scoped `mem` so the agent can inspect pixels/templates with NumPy/OpenCV, draw custom routes or layers, and run multi-step input flows in a single turn.
-- **Dual-stream perception (`skyboard/drivers/av_ring.py`, `win_ocr.py`)**
-  - 30s BitBlt video ring with a 16×9 temporal variance mask and adaptive 2×2–5×5 storyboard sheets (preserving deltas since the last trigger, up to 75 frames across sheets), plus consecutive black-frame detection for exclusive-fullscreen apps and ctypes WASAPI loopback.
+- **Dual-stream perception & predictive attention blocks (`skyboard/drivers/av_ring.py`, `attention_blocks.py`, `win_ocr.py`)**
+  - 30s BitBlt video ring with a 16×9 temporal variance mask and adaptive 2×2–5×5 storyboard sheets (preserving deltas since the last trigger, up to 75 frames / 2×5×5 sheets), plus consecutive black-frame detection for exclusive-fullscreen apps.
+  - Transparent composable attention blocks (`AttentionBoost`, `TotalChange`, `ChangeRate`, `TextAppear` / `TextGone`, `Heartbeat`, `SuppressRegion`, `SuppressWhileText`) configurable at runtime via `watch_blocks`.
+  - Pure ctypes WASAPI loopback with a 30s wall-clock-aligned PCM ring (`get_recent_loopback_wav`) for retroactive system-audio capture.
   - Lazy-started warm PowerShell worker wrapping WinRT `Windows.Media.Ocr.OcrEngine` for offline `zh-Hans-CN` + `en-US` OCR and fuzzy text-wait matching.
+- **Fast-brain-free Direct Control (`skyboard/direct_control.py`, `direct_client.py`, `peer_link.py`)**
+  - Set `general.default_provider = "none"` to run Skyboard with zero internal LLM calls as a pure desktop perception & media execution plane over bearer-authenticated Peer-Link (`/api/tools`, `/api/tool`, `/api/events`, `/api/camera`, `/api/speak`, `/api/listen`) via the zero-dep Python `SkyboardClient`.
+- **On-demand webcam & audio I/O (`skyboard/drivers/media.py`)**
+  - On-demand OpenCV camera snapshots (`CameraDriver`), zero-dep Windows `winmm.dll` multi-device WAV playback (`AudioOutputDriver`) and VAD microphone capture (`AudioInputDriver`).
+  - Optional, configurable TTS/ASR backends (`[tts]` / `[asr]` in `skyboard.example.toml`): local [HachiMic](https://github.com/Hajimi0721owo/HachiMic) (Qwen3-TTS + SenseVoice), GPT-SoVITS v2, OpenAI-compatible `/v1/audio/speech` & `/v1/audio/transcriptions`, and offline Windows SAPI fallback.
 - **Multi-provider direct APIs & config UI (`skyboard/providers.py`, `config_ui.py`)**
   - `openai_compat` (DeepSeek native vision, OpenAI, OpenRouter, Ollama/vLLM) and `gemini` (including `thoughtSignature` preservation and optional per-provider HTTP proxy).
   - On-demand localhost schema configuration page via `/ui` (zero resident overhead; saves atomically and hot-reloads).
@@ -86,7 +93,7 @@ Optional DSH & mailbox bridge:
 
 - **Windows 10/11 only.** Overlay cloaking, color-keying, offline OCR, and audio loopback rely on Win32 / WinRT / WASAPI APIs; Linux/macOS are not supported.
 - **Exclusive fullscreen is not supported.** Games or apps running in exclusive fullscreen must be switched to borderless windowed mode for the overlay to composite. The perception ring detects consecutive black frames to flag this cleanly.
-- **Optional external components.** Both DSH (`session-bus`) and `dsh-cua-windows.exe` (`general.cua_helper_path`) are optional. Skyboard works standalone with only Python, the packages above, and an LLM API key (or local Ollama).
+- **Optional external components.** DSH (`session-bus`), `dsh-cua-windows.exe` (`general.cua_helper_path`), and local voice backends such as [HachiMic](https://github.com/Hajimi0721owo/HachiMic) or GPT-SoVITS v2 are all optional. Skyboard works standalone with only Python, the packages above, and an LLM API key (or `default_provider = "none"` in direct-control mode).
 - **Trust boundary for `authority = "full"`.** The default `authority = "full"` allows autonomous local desktop, clipboard, shell, and config edits. It is meant for personal, trusted desktops only; switch to `authority = "guide"` if you want highlight-only guidance without automated clicks or shell calls.
 - **Not a general sandbox or packaged installer.** There is currently no signed executable/installer or background daemon packaging; you run it directly from source via `python supervisor.py`.
 
