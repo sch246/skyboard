@@ -36,6 +36,7 @@ from typing import Any, Callable
 import cv2
 import numpy as np
 
+from skyboard.drivers.attention_blocks import AttentionComposition, BlockTrigger
 from skyboard.drivers.screen import grab_screen_bgr
 from skyboard.drivers.win_ocr import WinOcrClient, match_ocr_text
 
@@ -610,6 +611,7 @@ class AVRingWatcher:
         self.storyboard_max_sheets = 2
 
         self.attention = GaussianAttentionField()
+        self.blocks = AttentionComposition(preset="passive")
         self.detector = SurpriseDetector(threshold=5.0)
         self.ocr = ocr if ocr is not None else WinOcrClient()
         self.telemetry = telemetry
@@ -642,6 +644,7 @@ class AVRingWatcher:
         # Guiding watch & sentinel wait state
         self.watch_armed = False
         self.wait_spec: dict[str, Any] | None = None
+        self._pending_block_triggers: list[BlockTrigger] = []
 
         # Telemetry
         self.dropped_count = 0
@@ -674,6 +677,11 @@ class AVRingWatcher:
             self.settle_sec = max(0.25, float(p.get("settle_ms", 650)) / 1000.0)
             self.self_action_mute_sec = max(0.2, float(p.get("self_action_mute_ms", 1200)) / 1000.0)
             self.detector.set_threshold(float(p.get("surprise_threshold", 5.0)))
+            if p.get("attention_preset"):
+                try:
+                    self.blocks.configure(preset=str(p["attention_preset"]))
+                except Exception:
+                    pass
 
     def start(self) -> None:
         if not hasattr(ctypes, "windll"):
@@ -689,12 +697,15 @@ class AVRingWatcher:
         now = time.monotonic()
         with self._lock:
             self._human_acted_ts = now
+            self.blocks.note_attention(now)
 
     def mark_self_action(self, duration_sec: float | None = None) -> None:
         """Suppress self-triggered screen diffs right after Skyboard executes cua_* / open_path."""
+        now = time.monotonic()
         dur = self.self_action_mute_sec if duration_sec is None else max(0.2, float(duration_sec))
         with self._lock:
-            self._self_mute_until = max(self._self_mute_until, time.monotonic() + dur)
+            self._self_mute_until = max(self._self_mute_until, now + dur)
+            self.blocks.note_attention(now)
 
     def set_reactor_busy(self, busy: bool) -> None:
         with self._lock:
@@ -735,16 +746,63 @@ class AVRingWatcher:
         self.delta_buffer.append(ev)
 
     def set_focus_waves(self, foci: list[dict[str, Any]], *, clear: bool = True) -> dict[str, Any]:
+        now = time.monotonic()
         with self._lock:
-            active = self.attention.set_foci(foci, clear=clear)
-            grid, alpha, _ = self.attention.compute()
+            active = self.attention.set_foci(foci, clear=clear, now=now)
+            self.blocks.note_attention(now)
+            grid, alpha, _ = self.attention.compute(now)
             return {
                 "ok": True,
                 "active_foci": active,
                 "focus_energy": round(alpha, 3),
                 "peak_gain": round(float(grid.max()), 2),
                 "peripheral_floor": round(float(grid.min()), 2),
+                "boost_sensitivity": round(self.blocks.sensitivity(now), 2),
             }
+
+    def configure_attention_blocks(
+        self,
+        *,
+        preset: str = "",
+        add: list[dict[str, Any]] | None = None,
+        remove: list[str] | None = None,
+        clear: bool = False,
+    ) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            st = self.blocks.configure(preset=preset, add=add, remove=remove, clear=clear, now=now)
+            self.blocks.note_attention(now)
+            return {"ok": True, **st}
+
+    def get_attention_blocks_status(self) -> dict[str, Any]:
+        with self._lock:
+            return self.blocks.status()
+
+    def _ocr_check_for_blocks(self, bgr: np.ndarray | None):
+        if bgr is None or not getattr(self.ocr, "available", False):
+            return None
+
+        def check(pattern: str, region_1000: list[int] | None, regex: bool) -> list[dict[str, Any]]:
+            if regex:
+                import re as _re
+                items = self.ocr.recognize_bgr(bgr, region_norm=self._pad_region(region_1000, pad=24) if region_1000 else None)
+                rx = _re.compile(pattern)
+                hits = [it for it in items if rx.search(str(it.get("text") or ""))]
+                return self._filter_matches_in_region(hits, region_1000)
+            return self._match_text_at_region(bgr, pattern, region_1000)
+
+        return check
+
+    @staticmethod
+    def _apply_block_mask_to_grid(attn_grid: np.ndarray, suppress_mask: np.ndarray | None, sens: float) -> np.ndarray:
+        grid = attn_grid.copy()
+        if sens > 1.0:
+            grid = grid * float(sens)
+        if suppress_mask is not None and suppress_mask.shape == (90, 160):
+            # Downsample 90x160 pixel suppression mask onto 9x16 cell grid (suppress cell if >=60% masked)
+            cell_sup = suppress_mask.reshape(9, 10, 16, 10).mean(axis=(1, 3)) >= 0.6
+            grid[cell_sup] = 0.0
+        return grid
 
     def get_focus_status(self) -> dict[str, Any]:
         with self._lock:
@@ -1035,9 +1093,11 @@ class AVRingWatcher:
                 else:
                     w_s = f", wait={ws['mode']}"
             bf_s = ", BLACK_FRAME(UAC/独占全屏/断连)" if self.black_frame_suspect else ""
+            blk_st = self.blocks.status()
+            b_s = f", blocks={len(blk_st['blocks'])}(preset={blk_st['preset']},sens={blk_st['sensitivity']}x)"
             return (
                 f"buf={len(self.delta_buffer)}ev, dyn_cells={self.dynamic_cells}/144, "
-                f"fired={self.fired_count}/drop={self.dropped_count}, audio={aud}({self.audio_rms_recent:.3f}){f_s}{w_s}{bf_s}"
+                f"fired={self.fired_count}/drop={self.dropped_count}, audio={aud}({self.audio_rms_recent:.3f}){f_s}{b_s}{w_s}{bf_s}"
             )
 
     def get_recent_keyframes(self, seconds: int = 8) -> list[dict[str, str]]:
@@ -1097,13 +1157,17 @@ class AVRingWatcher:
                 with self._lock:
                     self.video_ring.append((t0, enc.tobytes()))
                     attn_grid, focus_alpha, active_foci = self.attention.compute(t0)
+                    blk_triggers, blk_suppress_mask, blk_sens = self.blocks.step(
+                        gray90, t0, ocr_check=self._ocr_check_for_blocks(bgr)
+                    )
+                    eff_attn_grid = self._apply_block_mask_to_grid(attn_grid, blk_suppress_mask, blk_sens)
                     prev_gray = self._prev_gray90
-                    obs = self.detector.observe(gray90, attn_grid=attn_grid)
+                    obs = self.detector.observe(gray90, attn_grid=eff_attn_grid)
                     self._prev_gray90 = gray90
                     self.dynamic_cells = int(obs.get("dynamic_cells") or 0)
 
-                    # Expire old un-fired deltas ONLY while completely idle (never drop changes during busy/guiding/wait!)
-                    if not self._reactor_busy and not self.watch_armed and self.wait_spec is None:
+                    # Expire old un-fired deltas ONLY while completely idle (never drop changes during busy/guiding/wait/pending-blocks!)
+                    if not self._reactor_busy and not self.watch_armed and self.wait_spec is None and not self._pending_block_triggers:
                         while self.delta_buffer and (t0 - self.delta_buffer[0].ts) > self.buffer_ttl_sec:
                             self.delta_buffer.pop(0)
                             self.dropped_count += 1
@@ -1118,7 +1182,24 @@ class AVRingWatcher:
                         if obs["surprising"] or win_changed:
                             self.dropped_count += 1
                     elif not self._summon_open:
-                        if obs["scene_cut"]:
+                        if blk_triggers:
+                            for bt in blk_triggers:
+                                self._append_delta_locked(
+                                    DeltaEvent(
+                                        t0,
+                                        "block_trigger",
+                                        f"积木命中 [{bt.block}] ({bt.kind}) {bt.detail}",
+                                        max(obs["score"], 50.0),
+                                        bt.region_1000,
+                                        cur_title,
+                                        thumb_jpg=_encode_thumb_jpg(thumb),
+                                    )
+                                )
+                                self._pending_block_triggers.append(bt)
+                            if len(self._pending_block_triggers) > 24:
+                                self._pending_block_triggers = self._pending_block_triggers[-24:]
+                            self._last_change_ts = t0
+                        elif obs["scene_cut"]:
                             self._append_delta_locked(
                                 DeltaEvent(t0, "scene_cut", f"大切屏 -> {cur_title[:40]}", obs["score"], obs["bbox"], cur_title, thumb_jpg=_encode_thumb_jpg(thumb))
                             )
@@ -1205,6 +1286,18 @@ class AVRingWatcher:
                                 self.wait_spec = None
                                 self.fired_count += 1
                                 fire_bundle = self._build_bundle("wait_matched", evs, t0, cur_hwnd, cur_title)
+
+                        # Priority A2: explicit composable attention block triggers (including ones queued while Reactor was busy)
+                        elif self._pending_block_triggers and not in_self_mute:
+                            queued = list(self._pending_block_triggers)
+                            self._pending_block_triggers.clear()
+                            evs = list(self.delta_buffer)
+                            self.delta_buffer.clear()
+                            self.fired_count += 1
+                            note = "；".join(f"{bt.block}({bt.kind})" for bt in queued[:4])
+                            fire_bundle = self._build_bundle(
+                                "attention_block", evs, t0, cur_hwnd, cur_title, extra_note=f"注意力积木触发：{note}"
+                            )
 
                         # Priority B: guiding mode auto-advance (human-action or window-change gated)
                         elif self.watch_armed and self.auto_watch_enabled and has_buf and settled:

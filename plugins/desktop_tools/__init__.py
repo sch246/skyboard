@@ -434,6 +434,38 @@ def register(host) -> None:
     )
 
     host.register_tool(
+        name="watch_blocks",
+        description=(
+            "组合式预测注意力积木管理（与 phone-mesh 统一语法）：可切换默认配方(passive/watchful/gaming/quiet)，"
+            "或热增删积木：attention_boost（注视后增敏衰减）、heartbeat（定时唤醒）、total_change（区域总变动）、"
+            "change_rate（变动速率/停稳）、suppress_region（硬静音或预测速率带 max_rate）、suppress_while_text（文字存在时抑制）、"
+            "text_appear / text_gone（局部文字出现/消失）。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "preset": {"type": "string", "enum": ["passive", "watchful", "gaming", "quiet"], "description": "切换默认注意力积木配方"},
+                "add": {
+                    "type": "array",
+                    "description": "热添加的积木列表（每项含 kind 与对应参数，region 支持 0..1000 或 0..1）",
+                    "items": {"type": "object"},
+                },
+                "remove": {"type": "array", "items": {"type": "string"}, "description": "按 name 移除指定积木"},
+                "clear": {"type": "boolean", "description": "是否清空当前全部积木"},
+                "status": {"type": "boolean", "description": "仅查看当前所有积木与灵敏度状态"},
+            },
+        },
+        handler=lambda args, ctx: ctx.watch_blocks(
+            preset=str(args.get("preset") or ""),
+            add=list(args.get("add") or []),
+            remove=list(args.get("remove") or []),
+            clear=bool(args.get("clear", False)),
+            status=bool(args.get("status", False)),
+        ),
+        plugin_id="desktop_tools",
+    )
+
+    host.register_tool(
         name="find_text",
         description="使用本机 Windows 离线中英文 OCR 识别屏幕上或局部区域的文字及 0..1000 坐标（图片/监控大屏/游戏无 UIA 时特别好用）。",
         parameters={

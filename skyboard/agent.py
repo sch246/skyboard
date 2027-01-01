@@ -55,7 +55,7 @@ SYSTEM_PROMPT = """你是运行在用户 Windows 桌面上的轻量活副驾驶 
   - 若 `snapshot_summary` 报 `BLACK_FRAME` 或 `screen.is_black()` 为真，说明当前可能是独占全屏游戏 / UAC / 锁屏，直接提醒用户将游戏切为「无边框窗口化」即可恢复叠加画布与看屏。
 
 【感知与哨兵工具】
-- 收集流会自动把连贯变化打包成过程轨迹宫格与时间线；需要重点紧盯屏幕 1~4 处局部变化时，调 `watch_focus(foci=[{x, y, radius, weight, half_life_sec}])` 投入连续高斯注意力波（总量守恒、自动衰减，也可投负权重平滑压制视频区）；也可用 `watch_ambient` / `watch_mute` 抑噪。
+- 收集流会自动把连贯变化打包成过程轨迹宫格（最多 2 版 5×5）与时间线；需要重点紧盯屏幕 1~4 处局部变化时，调 `watch_focus(foci=[{x, y, radius, weight, half_life_sec}])` 投入连续高斯注意力波；需要组合预测注意力积木（`attention_boost` 注视增敏 / `heartbeat` 定时唤醒 / `total_change` 总变动 / `change_rate` 变动速率 / `suppress_region(max_rate)` 预测速率带抑制 / `suppress_while_text` 文字条件抑制）或切换默认配方时，调 `watch_blocks(...)`；也可用 `watch_ambient` / `watch_mute` 抑噪。
 - 需要等待特定字样在指定位置出现或消失（如“锁附完成”出现、“加载中”消失）或等待页面变化/停稳时，调 `wait_screen(text="...", gone=false|true, region=[x1,y1,x2,y2] 或 near=[x,y], radius=120)` 或 `wait_screen(mode="change"|"settle"|"window")`，绝不死等；图片/监控大屏无 UIA 时可用 `find_text` 离线 OCR 拿精确坐标。
 
 【长期记忆与自我演化】
@@ -277,6 +277,8 @@ class SkyboardAgent:
                 "[L1 影子探测] 收集流检测到显著画面变化。仅当确实需要主动提醒/协助用户（如报错、完成通知、明确卡点）时调用 draw_overlay；"
                 "否则直接只回复 `NOOP`（不调用任何工具），本次探测将无痕丢弃，不打扰用户。"
             )
+        elif event_type == "attention_block":
+            obs.append("[注意力积木触发] 你配置的预测注意力积木（定时心跳/区域变动/文字条件）已命中，请结合过程轨迹与最新画面处理。")
         elif event_type == "wait_matched":
             obs.append("[哨兵命中] 你之前设置的 wait_screen 条件已触发，请看收集流时间线与最新画面汇报或推进。")
         elif event_type == "wait_timeout":

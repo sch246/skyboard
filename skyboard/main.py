@@ -296,6 +296,19 @@ class _ToolRuntimeContext:
     def watch_focus(self, foci: list[dict[str, Any]], *, clear: bool = True) -> dict[str, Any]:
         return self.ctrl.av.set_focus_waves(foci, clear=clear)
 
+    def watch_blocks(
+        self,
+        *,
+        preset: str = "",
+        add: list[dict[str, Any]] | None = None,
+        remove: list[str] | None = None,
+        clear: bool = False,
+        status: bool = False,
+    ) -> dict[str, Any]:
+        if status and not preset and not add and not remove and not clear:
+            return {"ok": True, **self.ctrl.av.get_attention_blocks_status()}
+        return self.ctrl.av.configure_attention_blocks(preset=preset, add=add, remove=remove, clear=clear)
+
     def find_text(self, query: str = "", region: list[int] | None = None) -> dict[str, Any]:
         return self.ctrl.av.find_text_now(query=query, region=region, bgr=self.cur_bgr)
 
