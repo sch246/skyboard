@@ -88,10 +88,33 @@ mailbox_poll_sec = 12.0        # background pull interval for unread DSH mailbox
 mailbox_callback_url = ""      # optional explicit push callback URL (blank auto-discovers loopback or Tailscale/LAN IP when peer token is set)
 
 [peer_link]
-enabled = true                 # zero-dep HTTP peer server for DSH -> Skyboard chat, status & 233 reboot
+enabled = true                 # zero-dep HTTP peer server for DSH -> Skyboard direct control, chat, status & 233 reboot
 host = "127.0.0.1"             # use "0.0.0.0" for Tailscale LAN (requires SKYBOARD_PEER_TOKEN in .env!)
 port = 18765
 auth_token_env = "SKYBOARD_PEER_TOKEN"
+direct_tools = "desktop"       # "desktop" = screen/input/overlay/clipboard/watch/camera/tts; "all" = also sky_script/run_shell; "off" = disable /api/tool
+event_routing = "fast_brain"   # "fast_brain" = local copilot LLM; "direct" = push AV/watch/wait hits to /api/events with 0 LLM calls; "both" = both
+direct_event_buffer_max = 40   # bounded event queue for GET /api/events
+
+[media]
+camera_index = 0               # default OpenCV camera index for camera_snap / GET /api/camera
+camera_width = 1280
+camera_height = 720
+
+[tts]
+backend = "gpt_sovits_v2"      # "gpt_sovits_v2" | "openai_compat" | "sapi" | "auto"
+server_url = "http://127.0.0.1:19881"
+ref_audio_path = ""            # local reference WAV for GPT-SoVITS v2 (sibling .txt auto-loaded if prompt_text is blank)
+prompt_text = ""
+prompt_lang = "zh"
+text_lang = "zh"
+speed_factor = 1.0
+sample_steps = 32
+text_split_method = "cut5"
+timeout_sec = 90.0
+fallback_sapi = true           # fall back to Windows built-in SAPI if primary local TTS server is unreachable
+default_device = ""            # "" = Windows default speaker; or substring match e.g. "扬声器1" / "Voicemeeter Input"
+default_volume = 1.0           # software PCM gain (0.0..2.0)
 
 [plugins]
 enabled = ["memory_intent", "desktop_tools", "self_ops"]

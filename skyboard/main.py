@@ -25,8 +25,11 @@ from PyQt6.QtWidgets import QApplication
 
 from skyboard.agent import OverlayDirective, SkyboardAgent
 from skyboard.config import load_config, patch_config_key, save_config, snapshot_last_good, validate_config
+from skyboard.providers import NullProvider
 from skyboard.config_ui import OnDemandConfigServer
+from skyboard.direct_control import DirectControlHub
 from skyboard.drivers.av_ring import AVRingWatcher, DeltaBundle
+from skyboard.drivers.media import AudioOutputDriver, CameraDriver, TtsDriver
 from skyboard.drivers.cua_bridge import (
     CuaBridge,
     send_key_combo,
@@ -336,6 +339,94 @@ class _ToolRuntimeContext:
             cur_bgr=self.cur_bgr,
         )
 
+    def camera_list(self, max_index: int = 5) -> dict[str, Any]:
+        return self.ctrl.camera.list_cameras(max_index=max_index)
+
+    def camera_snap(
+        self,
+        *,
+        index: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        warmup_frames: int = 2,
+        quality: int = 82,
+        max_size: int = 1280,
+    ) -> dict[str, Any]:
+        res = self.ctrl.camera.capture_frame(
+            index=index,
+            width=width,
+            height=height,
+            warmup_frames=warmup_frames,
+            quality=quality,
+            max_size=max_size,
+        )
+        if not res.get("ok"):
+            return res
+        b64 = str(res.pop("image_b64", ""))
+        lbl = f"camera[{res.get('index', 0)}] ({res.get('width')}x{res.get('height')})"
+        res["_extra_images"] = [{"label": lbl, "b64": b64}]
+        return res
+
+    def audio_devices(self) -> dict[str, Any]:
+        devs = self.ctrl.audio_out.list_output_devices()
+        return {"ok": True, "count": len(devs), "devices": devs}
+
+    def speak(
+        self,
+        *,
+        text: str,
+        device: str = "",
+        volume: float | None = None,
+        backend: str = "",
+        voice: str = "",
+        ref_audio_path: str = "",
+        prompt_text: str = "",
+        speed: float | None = None,
+        text_lang: str = "",
+        prompt_lang: str = "",
+        wait: bool = False,
+        save_path: str = "",
+        play: bool = True,
+    ) -> dict[str, Any]:
+        return self.ctrl.tts.speak(
+            text,
+            device=device,
+            volume=volume,
+            backend=backend,
+            voice=voice,
+            ref_audio_path=ref_audio_path,
+            prompt_text=prompt_text,
+            speed=speed,
+            text_lang=text_lang,
+            prompt_lang=prompt_lang,
+            wait=wait,
+            save_path=save_path,
+            play=play,
+        )
+
+    def play_audio(
+        self,
+        *,
+        path: str = "",
+        wav_b64: str = "",
+        device: str = "",
+        volume: float = 1.0,
+        wait: bool = False,
+        stop: bool = False,
+    ) -> dict[str, Any]:
+        if stop:
+            return self.ctrl.audio_out.stop()
+        if wav_b64:
+            import base64
+            try:
+                raw = base64.b64decode(wav_b64)
+            except Exception as e:
+                return {"ok": False, "error": f"Invalid wav_b64: {e}"}
+            return self.ctrl.audio_out.play_wav_bytes(raw, device=device, volume=volume, wait=wait)
+        if path:
+            return self.ctrl.audio_out.play_wav_file(path, device=device, volume=volume, wait=wait)
+        return {"ok": False, "error": "Provide path, wav_b64, or stop=true"}
+
     def schedule_reboot_233(self, *, reason: str, resume: bool, pending_prompt: str = "") -> None:
         write_reboot_envelope(
             self.ctrl.state_dir,
@@ -386,6 +477,9 @@ class SkyboardController:
         ov_cfg = self.cfg.get("overlay") or {}
         self.cua = CuaBridge(gen.get("cua_helper_path"))
         self.av = AVRingWatcher(self.cfg, telemetry=self.telemetry)
+        self.camera = CameraDriver(self.cfg)
+        self.audio_out = AudioOutputDriver()
+        self.tts = TtsDriver(root, self.cfg, self.audio_out)
         self.script_rt = ScriptRuntime()
         self.overlay = ColorKeyOverlay(
             summon_key=str(hk.get("summon") or "double_rctrl"),
@@ -438,6 +532,18 @@ class SkyboardController:
             get_runtime_stats=self._runtime_stats,
         )
 
+        # Direct-control facade (bypass fast-brain LLM when invoked over Peer-Link)
+        self.direct = DirectControlHub(
+            host=self.host,
+            tool_ctx=self.tool_ctx,
+            lock=self._agent_lock,
+            get_cfg=lambda: self.cfg,
+            on_overlay=self._direct_present_overlay,
+            on_refresh_frame=self._direct_refresh_frame,
+            on_before_desktop_action=lambda: self.av.mark_self_action(),
+            on_after_action=lambda: self.av.note_attention(),
+        )
+
         # Authenticated bidirectional Peer-Link HTTP server (DSH session -> Skyboard)
         self.peer_link = PeerLinkServer(
             root,
@@ -451,6 +557,11 @@ class SkyboardController:
             handle_bind=self._peer_handle_bind,
             handle_mailbox_push=self._peer_handle_mailbox_push,
             get_mailbox=self._peer_get_mailbox,
+            get_tools=self.direct.list_tools,
+            handle_tool=self.direct.call_tool,
+            get_events=self._peer_get_events,
+            get_camera=self._peer_get_camera,
+            handle_speak=self._peer_handle_speak,
         )
 
         # Lightweight TOML mtime watcher for Ctrl+S hot-reload
@@ -458,7 +569,7 @@ class SkyboardController:
         self._cfg_timer.timeout.connect(self._poll_config_file)
 
         # Wiring
-        self.av.on_gate_fire = lambda bundle: self.sig.gate_fired.emit(bundle)
+        self.av.on_gate_fire = self._on_av_gate_fire
         self.av.on_auto_advance = lambda: self.sig.auto_advance_fired.emit()
         self.overlay.double_rctrl.connect(self.on_double_rctrl)
         self.overlay.single_esc.connect(self.cancel_summon)
@@ -1167,6 +1278,8 @@ class SkyboardController:
         self.auto_watch = bool(perc.get("auto_watch", gen.get("auto_watch", True)))
         self.telemetry.apply_config(new_cfg)
         self.av.apply_config(new_cfg)
+        self.camera.apply_config(new_cfg)
+        self.tts.apply_config(new_cfg)
         if self.host.memory is not None and hasattr(self.host.memory, "apply_config"):
             self.host.memory.apply_config(new_cfg)
         self.mailbox.apply_config(new_cfg)
@@ -1184,7 +1297,7 @@ class SkyboardController:
         self.palette.set_hotkey_labels(self.overlay.summon_label)
 
         want_prov = str(gen.get("default_provider") or self.agent.provider_name)
-        if want_prov in (new_cfg.get("providers") or {}):
+        if want_prov == "none" or want_prov in (new_cfg.get("providers") or {}):
             try:
                 self.agent.switch_provider(want_prov)
             except Exception:
@@ -1862,7 +1975,70 @@ class SkyboardController:
         self._last_banner_detail = detail
         self.overlay.set_present([], head, detail, transient=False)
 
+    def _on_av_gate_fire(self, bundle: DeltaBundle) -> None:
+        routing = self.direct.event_routing_mode()
+        no_fast_brain = isinstance(self.agent.provider, NullProvider)
+        if routing in ("direct", "both") or no_fast_brain:
+            self.direct.record_event(bundle)
+        if routing in ("fast_brain", "both") and not no_fast_brain:
+            self.sig.gate_fired.emit(bundle)
+
+    def _direct_present_overlay(self, directive: OverlayDirective) -> None:
+        if directive.clipboard_text:
+            try:
+                set_clipboard_text(directive.clipboard_text)
+            except Exception:
+                pass
+        self.sig.peer_present.emit(
+            list(directive.annotations or []),
+            str(directive.top_toast or ""),
+            str(directive.detail_line or ""),
+            bool(directive.transient),
+        )
+
+    def _direct_refresh_frame(self) -> None:
+        hwnd = win32gui.GetForegroundWindow() if hasattr(ctypes, "windll") else 0
+        bgr = grab_screen_bgr()
+        self.tool_ctx.set_frame(bgr, hwnd)
+
+    def _peer_get_events(
+        self,
+        drain: bool,
+        limit: int,
+        include_images: bool,
+        wait_sec: float,
+        after_seq: int,
+    ) -> dict[str, Any]:
+        return self.direct.get_events(
+            drain=drain,
+            limit=limit,
+            include_images=include_images,
+            wait_sec=wait_sec,
+            after_seq=after_seq,
+        )
+
+    def _peer_get_camera(self, params: dict[str, Any]) -> dict[str, Any]:
+        if self.direct.direct_tools_mode() == "off":
+            return {
+                "ok": False,
+                "error": "Direct camera access is disabled (peer_link.direct_tools='off')",
+                "_http_status": 403,
+            }
+        return self.camera.capture_frame(
+            index=params.get("index"),
+            width=params.get("width"),
+            height=params.get("height"),
+            warmup_frames=int(params.get("warmup_frames", 2)),
+            quality=int(params.get("quality", 82)),
+            max_size=int(params.get("max_size", 1280)),
+        )
+
+    def _peer_handle_speak(self, body: dict[str, Any]) -> dict[str, Any]:
+        return self.direct.call_tool("speak", dict(body or {}), {"refresh_frame": False})
+
     def on_auto_advance(self) -> None:
+        if self.direct.event_routing_mode() == "direct" or isinstance(self.agent.provider, NullProvider):
+            return
         if not self.auto_watch or self.summon_open or self.agent.step_count == 0:
             return
         hwnd = win32gui.GetForegroundWindow() if hasattr(ctypes, "windll") else 0
@@ -1871,6 +2047,8 @@ class SkyboardController:
         self._start_turn("auto_advance", "", bgr, hwnd, title, [])
 
     def on_gate_fired(self, bundle: DeltaBundle) -> None:
+        if self.direct.event_routing_mode() == "direct" or isinstance(self.agent.provider, NullProvider):
+            return
         if self.summon_open:
             return
         reason = bundle.trigger_reason
@@ -2119,6 +2297,23 @@ class SkyboardController:
                 self.on_panic()
                 self.overlay.show_transient_toast("主控已清屏 ✓", "", clear_annotations=True)
                 box["result"] = {"ok": True, "cleared": True}
+            elif cmd == "direct_mode":
+                new_cfg = load_config(self.config_path) if self.config_path.exists() else dict(self.cfg)
+                routing = str(args.get("routing") or args.get("event_routing") or "").strip().lower()
+                if not routing:
+                    raise ValueError("direct_mode requires routing='fast_brain' | 'direct' | 'both'")
+                if routing not in ("fast_brain", "direct", "both"):
+                    raise ValueError("routing must be 'fast_brain', 'direct', or 'both'")
+                new_cfg = patch_config_key(new_cfg, "peer_link.event_routing", routing)
+                if self.config_path.exists():
+                    save_config(self.config_path, new_cfg)
+                    new_cfg = load_config(self.config_path)
+                self.apply_live_config(new_cfg, notify=False)
+                box["result"] = {
+                    "ok": True,
+                    "event_routing": self.direct.event_routing_mode(),
+                    "direct_tools": self.direct.direct_tools_mode(),
+                }
             else:
                 box["result"] = {"ok": False, "error": f"Unknown command: {cmd}"}
         except Exception as e:
@@ -2141,6 +2336,11 @@ class SkyboardController:
             else {}
         )
         st["mailbox"] = self.mailbox.status_info()
+        st["direct_control"] = {
+            "direct_tools": self.direct.direct_tools_mode(),
+            "event_routing": self.direct.event_routing_mode(),
+            "authority": self.direct.authority(),
+        }
         return st
 
     def _peer_get_mailbox(self, unread_only: bool, limit: int) -> dict[str, Any]:
@@ -2367,6 +2567,7 @@ class SkyboardController:
         self.mailbox.stop()
         self.peer_link.stop()
         self.config_ui.stop()
+        self.audio_out.stop()
         self.av.stop()
         self.telemetry.close()
         self.cua.close()

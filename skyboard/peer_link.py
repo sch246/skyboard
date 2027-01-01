@@ -7,11 +7,16 @@ Enables true event-driven bidirectional communication between a remote/local DSH
   - GET  /api/status            : runtime health, provider/model, KV cache, bound DSH session, last reply
   - GET  /api/history?limit=20  : recent assistant replies & user inputs
   - GET  /api/screen            : fresh cloaked desktop screenshot (JPEG b64) + active window
+  - GET  /api/camera            : on-demand webcam snapshot (JPEG b64)
   - GET  /api/clipboard         : current clipboard snapshot (text/files/image)
+  - GET  /api/tools             : list direct-control tools & current policy
+  - POST /api/tool              : invoke a Skyboard tool directly (bypasses fast-brain LLM!)
+  - GET  /api/events            : poll/drain AV-ring & watch_blocks/wait_screen events (supports wait_sec long-poll)
+  - POST /api/speak             : synthesize TTS & play to speaker / virtual audio device directly
   - POST /api/message           : chat/instruct/notify/mail Skyboard directly (sync reply, async callback, or non-intrusive mailbox)
   - POST /api/mailbox/push      : receive real-time DSH mailbox push envelopes (persisted without interrupting desktop)
   - GET  /api/mailbox           : inspect local mailbox unread/recent messages
-  - POST /api/command           : remote control (reboot [233], reload, new, provider, set, probe, panic)
+  - POST /api/command           : remote control (reboot [233], reload, new, provider, set, probe, panic, direct_mode)
   - POST /api/bind              : dynamically bind/unbind a DSH session (persisted to skyboard.toml)
 
 Security:
@@ -55,6 +60,11 @@ class PeerLinkServer:
         handle_bind: Callable[[dict[str, Any]], dict[str, Any]],
         handle_mailbox_push: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         get_mailbox: Callable[[bool, int], dict[str, Any]] | None = None,
+        get_tools: Callable[[], dict[str, Any]] | None = None,
+        handle_tool: Callable[[str, dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None,
+        get_events: Callable[[bool, int, bool, float, int], dict[str, Any]] | None = None,
+        get_camera: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        handle_speak: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ):
         self.root = root
         self.cfg = cfg
@@ -67,6 +77,11 @@ class PeerLinkServer:
         self.handle_bind = handle_bind
         self.handle_mailbox_push = handle_mailbox_push
         self.get_mailbox = get_mailbox
+        self.get_tools = get_tools
+        self.handle_tool = handle_tool
+        self.get_events = get_events
+        self.get_camera = get_camera
+        self.handle_speak = handle_speak
 
         self._lock = threading.Lock()
         self._server: _ReusableThreadingHTTPServer | None = None
@@ -213,6 +228,28 @@ class PeerLinkServer:
                     if path == "/api/screen":
                         self._send(200, outer.get_screen())
                         return
+                    if path == "/api/camera" and outer.get_camera is not None:
+                        params: dict[str, Any] = {}
+                        for k in ("index", "width", "height", "warmup_frames", "quality", "max_size"):
+                            if k in qs and qs[k]:
+                                params[k] = int(qs[k][0])
+                        res = outer.get_camera(params)
+                        code = int(res.pop("_http_status", 200 if res.get("ok", True) else 500))
+                        self._send(code, res)
+                        return
+                    if path == "/api/tools" and outer.get_tools is not None:
+                        self._send(200, outer.get_tools())
+                        return
+                    if path == "/api/events" and outer.get_events is not None:
+                        dr_raw = str((qs.get("drain") or ["true"])[0]).strip().lower()
+                        drain = dr_raw not in ("0", "false", "no")
+                        limit = max(1, min(100, int((qs.get("limit") or ["20"])[0])))
+                        img_raw = str((qs.get("include_images") or ["true"])[0]).strip().lower()
+                        include_images = img_raw not in ("0", "false", "no")
+                        wait_sec = max(0.0, min(30.0, float((qs.get("wait_sec") or ["0"])[0])))
+                        after_seq = max(0, int((qs.get("after_seq") or ["0"])[0]))
+                        self._send(200, outer.get_events(drain, limit, include_images, wait_sec, after_seq))
+                        return
                     if path == "/api/clipboard":
                         sl = max(1, int((qs.get("start_line") or ["1"])[0]))
                         ml = max(1, min(300, int((qs.get("max_lines") or ["120"])[0])))
@@ -259,6 +296,26 @@ class PeerLinkServer:
                             return
                         res = outer.handle_mailbox_push(body)
                         self._send(200 if res.get("ok", True) else 400, res)
+                        return
+                    if path == "/api/tool":
+                        if outer.handle_tool is None:
+                            self._send(501, {"ok": False, "error": "direct tool execution not enabled"})
+                            return
+                        name = str(body.get("name") or body.get("tool") or "").strip()
+                        raw_args = body.get("args") if isinstance(body.get("args"), dict) else body.get("arguments")
+                        args = dict(raw_args) if isinstance(raw_args, dict) else {}
+                        opts = {k: v for k, v in body.items() if k not in ("name", "tool", "args", "arguments")}
+                        res = outer.handle_tool(name, args, opts)
+                        code = int(res.pop("_http_status", 200 if res.get("ok", True) else 400))
+                        self._send(code, res)
+                        return
+                    if path == "/api/speak":
+                        if outer.handle_speak is None:
+                            self._send(501, {"ok": False, "error": "speak handler not enabled"})
+                            return
+                        res = outer.handle_speak(body)
+                        code = int(res.pop("_http_status", 200 if res.get("ok", True) else 400))
+                        self._send(code, res)
                         return
                     self._send(404, {"ok": False, "error": f"Unknown POST route: {path}"})
                 except Exception as e:

@@ -536,3 +536,117 @@ def register(host) -> None:
         ),
         plugin_id="desktop_tools",
     )
+
+    host.register_tool(
+        name="camera_list",
+        description="枚举本机可用的 USB/UVC 摄像头索引与设备名（不长驻占用摄像头）。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "max_index": {"type": "integer", "description": "最多探测的摄像头索引数（默认 5）"},
+            },
+        },
+        handler=lambda args, ctx: ctx.camera_list(int(args.get("max_index") or 5)),
+        plugin_id="desktop_tools",
+    )
+
+    host.register_tool(
+        name="camera_snap",
+        description="按需打开本机摄像头拍一张照片并立刻释放句柄（不占着摄像头红灯，也不影响腾讯会议等应用）。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "index": {"type": "integer", "description": "摄像头索引（留空使用 media.camera_index 默认 0）"},
+                "width": {"type": "integer", "description": "期望宽度（默认 1280）"},
+                "height": {"type": "integer", "description": "期望高度（默认 720）"},
+                "warmup_frames": {"type": "integer", "description": "预热丢弃帧数以等自动曝光稳定（默认 2）"},
+                "quality": {"type": "integer", "description": "JPEG 质量 30..95（默认 82）"},
+                "max_size": {"type": "integer", "description": "输出长边上限（默认 1280）"},
+            },
+        },
+        handler=lambda args, ctx: ctx.camera_snap(
+            index=int(args["index"]) if args.get("index") is not None else None,
+            width=int(args["width"]) if args.get("width") is not None else None,
+            height=int(args["height"]) if args.get("height") is not None else None,
+            warmup_frames=int(args.get("warmup_frames") or 2),
+            quality=int(args.get("quality") or 82),
+            max_size=int(args.get("max_size") or 1280),
+        ),
+        plugin_id="desktop_tools",
+    )
+
+    host.register_tool(
+        name="audio_devices",
+        description="列出本机 Windows 音频输出设备（扬声器、耳机、Voicemeeter 虚拟通道等），供 speak / play_audio 指定发声出口。",
+        parameters={"type": "object", "properties": {}},
+        handler=lambda _args, ctx: ctx.audio_devices(),
+        plugin_id="desktop_tools",
+    )
+
+    host.register_tool(
+        name="speak",
+        description=(
+            "调用配置的 TTS 引擎（GPT-SoVITS v2 / OpenAI-compat / Windows SAPI）合成语音并通过指定扬声器或 Voicemeeter 虚拟通道播放。"
+            "支持软件音量调节 volume(0.0..2.0)、倍速 speed、落盘 save_path 与同步/异步播放 wait。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "要朗读的文字"},
+                "device": {"type": "string", "description": "音频输出设备名关键字或编号（如 '扬声器1' / 'Voicemeeter Input'；留空走默认）"},
+                "volume": {"type": "number", "description": "软件音量增益 0.0..2.0（默认 1.0）"},
+                "backend": {"type": "string", "enum": ["gpt_sovits_v2", "openai_compat", "sapi", "auto"], "description": "可选覆盖 TTS 后端"},
+                "voice": {"type": "string", "description": "可选音色名（openai_compat / sapi）"},
+                "ref_audio_path": {"type": "string", "description": "可选覆盖 GPT-SoVITS 参考音频路径"},
+                "prompt_text": {"type": "string", "description": "可选覆盖 GPT-SoVITS 参考文本"},
+                "speed": {"type": "number", "description": "语速倍率（如 1.0）"},
+                "text_lang": {"type": "string", "description": "合成语种（默认 zh）"},
+                "prompt_lang": {"type": "string", "description": "参考文本语种（默认 zh）"},
+                "wait": {"type": "boolean", "description": "true=播完再返回，false=后台异步播放（默认 false）"},
+                "save_path": {"type": "string", "description": "可选同时保存合成的 WAV 文件路径"},
+                "play": {"type": "boolean", "description": "是否立即播放（默认 true；false 则仅合成落盘）"},
+            },
+            "required": ["text"],
+        },
+        handler=lambda args, ctx: ctx.speak(
+            text=str(args.get("text") or ""),
+            device=str(args.get("device") or ""),
+            volume=float(args["volume"]) if args.get("volume") is not None else None,
+            backend=str(args.get("backend") or ""),
+            voice=str(args.get("voice") or ""),
+            ref_audio_path=str(args.get("ref_audio_path") or ""),
+            prompt_text=str(args.get("prompt_text") or ""),
+            speed=float(args["speed"]) if args.get("speed") is not None else None,
+            text_lang=str(args.get("text_lang") or ""),
+            prompt_lang=str(args.get("prompt_lang") or ""),
+            wait=bool(args.get("wait", False)),
+            save_path=str(args.get("save_path") or ""),
+            play=bool(args.get("play", True)),
+        ),
+        plugin_id="desktop_tools",
+    )
+
+    host.register_tool(
+        name="play_audio",
+        description="向本机扬声器或指定音频设备播放本地 WAV 文件或 base64 WAV（支持 volume 调节，或传 stop=true 立即打断当前播放）。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "本地 WAV 文件路径"},
+                "wav_b64": {"type": "string", "description": "base64 编码的 WAV 字节"},
+                "device": {"type": "string", "description": "音频输出设备名关键字或编号（留空走默认）"},
+                "volume": {"type": "number", "description": "软件音量增益 0.0..2.0（默认 1.0）"},
+                "wait": {"type": "boolean", "description": "是否等待播完（默认 false）"},
+                "stop": {"type": "boolean", "description": "true 时立即停止当前正在播放的语音"},
+            },
+        },
+        handler=lambda args, ctx: ctx.play_audio(
+            path=str(args.get("path") or ""),
+            wav_b64=str(args.get("wav_b64") or ""),
+            device=str(args.get("device") or ""),
+            volume=float(args["volume"]) if args.get("volume") is not None else 1.0,
+            wait=bool(args.get("wait", False)),
+            stop=bool(args.get("stop", False)),
+        ),
+        plugin_id="desktop_tools",
+    )

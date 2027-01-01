@@ -101,6 +101,33 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "host": "127.0.0.1",
         "port": 18765,
         "auth_token_env": "SKYBOARD_PEER_TOKEN",
+        "direct_tools": "desktop",
+        "event_routing": "fast_brain",
+        "direct_event_buffer_max": 40,
+    },
+    "media": {
+        "camera_index": 0,
+        "camera_width": 1280,
+        "camera_height": 720,
+    },
+    "tts": {
+        "backend": "gpt_sovits_v2",
+        "server_url": "http://127.0.0.1:19881",
+        "ref_audio_path": "",
+        "prompt_text": "",
+        "prompt_lang": "zh",
+        "text_lang": "zh",
+        "speed_factor": 1.0,
+        "sample_steps": 32,
+        "text_split_method": "cut5",
+        "timeout_sec": 90.0,
+        "fallback_sapi": True,
+        "default_device": "",
+        "default_volume": 1.0,
+        "openai_base_url": "",
+        "openai_api_key_env": "",
+        "openai_model": "tts-1",
+        "openai_voice": "alloy",
     },
     "plugins": {
         "enabled": ["memory_intent", "desktop_tools", "self_ops"],
@@ -152,22 +179,33 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
             errs.append("general.toast_fade_ms must be between 200 and 15000")
 
     provs = cfg.get("providers")
-    if not isinstance(provs, dict) or not provs:
-        errs.append("missing [providers.*] definitions")
-    else:
-        default_p = (gen or {}).get("default_provider")
-        if default_p and default_p not in provs:
-            errs.append(f"general.default_provider='{default_p}' not found in [providers]")
+    default_p = (gen or {}).get("default_provider")
+    if default_p != "none":
+        if not isinstance(provs, dict) or not provs:
+            errs.append("missing [providers.*] definitions")
+        else:
+            if default_p and default_p not in provs:
+                errs.append(f"general.default_provider='{default_p}' not found in [providers]")
+    if isinstance(provs, dict):
         for name, p in provs.items():
             if not isinstance(p, dict):
                 errs.append(f"providers.{name} must be a table")
                 continue
-            if p.get("kind") not in ("openai_compat", "gemini", "relay"):
-                errs.append(f"providers.{name}.kind must be 'openai_compat', 'gemini', or 'relay'")
-            if not p.get("base_url"):
+            if p.get("kind") not in ("openai_compat", "gemini", "relay", "none"):
+                errs.append(f"providers.{name}.kind must be 'openai_compat', 'gemini', 'relay', or 'none'")
+            if p.get("kind") != "none" and not p.get("base_url"):
                 errs.append(f"providers.{name}.base_url is required")
-            if p.get("kind") != "relay" and not p.get("model"):
+            if p.get("kind") not in ("relay", "none") and not p.get("model"):
                 errs.append(f"providers.{name}.model is required")
+
+    pl = cfg.get("peer_link")
+    if isinstance(pl, dict):
+        dt = pl.get("direct_tools", "desktop")
+        if dt not in ("off", "desktop", "all"):
+            errs.append("peer_link.direct_tools must be 'off', 'desktop', or 'all'")
+        er = pl.get("event_routing", "fast_brain")
+        if er not in ("fast_brain", "direct", "both"):
+            errs.append("peer_link.event_routing must be 'fast_brain', 'direct', or 'both'")
 
     dsh = cfg.get("dsh_bridge")
     if isinstance(dsh, dict) and "mailbox_poll_sec" in dsh:

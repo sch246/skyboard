@@ -14,6 +14,8 @@ Skyboard is designed so the copilot itself can safely inspect, configure, extend
 - `skyboard/script_runtime.py` — In-process `sky_script` runtime injecting `canvas`, `screen`, `input`, `clipboard`, `uia`, and episode `mem` for game UIs, custom drawing layers, and millisecond multi-step automation.
 - `skyboard/drivers/cua_bridge.py` — Persistent Named Pipe bridge to official signed `dsh-cua-windows.exe` + minimum-jerk smooth pointer, pre-click foreground check, drag, and Win32 input helpers.
 - `skyboard/drivers/av_ring.py` — 30s BitBlt video ring + 16×9 temporal variance mask + consecutive black-frame/exclusive-fullscreen detector + pure ctypes WASAPI Loopback.
+- `skyboard/drivers/media.py` — On-demand OpenCV webcam snapshot (`CameraDriver`), zero-dep Windows `winmm.dll` multi-device WAV playback (`AudioOutputDriver`), and multi-backend TTS (`TtsDriver`: GPT-SoVITS v2 / OpenAI-compat / SAPI).
+- `skyboard/direct_control.py` & `skyboard/direct_client.py` — Fast-brain-free Peer-Link direct tool routing (`/api/tools`, `/api/tool`, `/api/events`, `/api/camera`, `/api/speak`) and zero-dep Python `SkyboardClient`.
 - `plugins/` — Built-in plugins (`memory_intent`, `desktop_tools`, `self_ops`).
 - `docs/decisions/` — Architecture & UX decision records (read [2026-12-30-agent-native-ink-and-script.md](docs/decisions/2026-12-30-agent-native-ink-and-script.md) before changing overlay defaults, auto-fade, UIA injection, or `sky_script`).
 

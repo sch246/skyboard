@@ -485,12 +485,33 @@ class GeminiProvider(BaseProvider):
         )
 
 
+class NullProvider(BaseProvider):
+    """No-op provider for pure direct-control Skyboard deployments (zero fast-brain LLM calls)."""
+
+    def __init__(self, root: Path):
+        super().__init__("none", {"model": "none", "base_url": "", "supports_vision": False}, root)
+
+    def generate(
+        self,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+    ) -> ModelTurn:
+        raise RuntimeError(
+            "Fast brain is disabled (default_provider='none'); use Peer-Link direct control (/api/tool, /api/events) or switch provider."
+        )
+
+
 def build_provider(name: str, cfg: dict[str, Any], root: Path) -> BaseProvider:
+    if (name or "").strip().lower() == "none":
+        return NullProvider(root)
     provs = cfg.get("providers") or {}
     if name not in provs:
         raise KeyError(f"Unknown provider '{name}'. Available: {list(provs.keys())}")
     pcfg = provs[name]
     kind = pcfg.get("kind")
+    if kind == "none":
+        return NullProvider(root)
     if kind == "openai_compat":
         return OpenAICompatProvider(name, pcfg, root)
     if kind == "gemini":
