@@ -686,7 +686,15 @@ def register(host) -> None:
         handler=lambda args, ctx: ctx.speak(
             text=str(args.get("text") or ""),
             device=str(args.get("device") or ""),
-            volume=float(args["volume"]) if args.get("volume") is not None else None,
+            volume=(
+                float(args["volume"])
+                if args.get("volume") is not None
+                else float(
+                    ((getattr(ctx, "cfg", None) or {}).get("tts") or {}).get("default_volume", 1.0)
+                    if isinstance(getattr(ctx, "cfg", None), dict)
+                    else 1.0
+                )
+            ),
             backend=str(args.get("backend") or ""),
             voice=str(args.get("voice") or ""),
             ref_audio_path=str(args.get("ref_audio_path") or ""),
@@ -719,7 +727,15 @@ def register(host) -> None:
             path=str(args.get("path") or ""),
             wav_b64=str(args.get("wav_b64") or ""),
             device=str(args.get("device") or ""),
-            volume=float(args["volume"]) if args.get("volume") is not None else 1.0,
+            volume=(
+                float(args["volume"])
+                if args.get("volume") is not None
+                else float(
+                    ((getattr(ctx, "cfg", None) or {}).get("tts") or {}).get("default_volume", 1.0)
+                    if isinstance(getattr(ctx, "cfg", None), dict)
+                    else 1.0
+                )
+            ),
             wait=bool(args.get("wait", False)),
             stop=bool(args.get("stop", False)),
         ),
@@ -731,6 +747,110 @@ def register(host) -> None:
         description="列出本机 Windows 麦克风/音频输入设备（及系统声音回环缓冲是否就绪），供 listen 选用。",
         parameters={"type": "object", "properties": {}},
         handler=lambda _args, ctx: ctx.audio_inputs(),
+        plugin_id="desktop_tools",
+    )
+
+    host.register_tool(
+        name="audio_config",
+        description=(
+            "交互式查看、探测、试音并热切换 Skyboard 的音频输入/输出/系统回环路由（支持 Voicemeeter / 多麦克风 / 多扬声器复杂环境）。"
+            "action='status' 返回当前生效配置与全部可用输出/输入/回环设备列表；"
+            "action='probe_inputs' 批量短采候选麦克风 RMS 音量帮用户找出真正有声的通道；"
+            "action='test_output' 向指定扬声器/耳机播放短试音（TTS 不可用或 tone_only=true 时自动放柔和提示音）；"
+            "action='set' 热切换 output_device / output_volume / input_device / voice_input_device / loopback_device 并可选写回 skyboard.toml。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "set", "probe_inputs", "test_output"],
+                    "description": "操作类型：status(默认查询) | set(热切换并保存) | probe_inputs(批量探麦克风电平) | test_output(向指定出口试音)",
+                },
+                "output_device": {
+                    "type": "string",
+                    "description": "action=set 时设置默认输出设备（扬声器/耳机/Voicemeeter 关键字或编号；传 'default' 恢复系统默认）",
+                },
+                "output_volume": {
+                    "type": "number",
+                    "description": "action=set 时设置默认输出软件音量增益 0.0..2.0",
+                },
+                "input_device": {
+                    "type": "string",
+                    "description": "action=set 时设置默认麦克风输入设备（同时供 listen 与未单独指定时的语音监听；传 'default' 恢复系统默认）",
+                },
+                "voice_input_device": {
+                    "type": "string",
+                    "description": "action=set 时单独覆盖常驻语音/唤醒麦克风（留空或 'default' 则继承 input_device）",
+                },
+                "loopback_device": {
+                    "type": "string",
+                    "description": "action=set 时设置系统声音回环采集出口（WASAPI render 关键字或编号；传 'default' 恢复系统默认）",
+                },
+                "persist": {
+                    "type": "boolean",
+                    "description": "action=set 时是否持久化写入 skyboard.toml（默认 true）",
+                },
+                "devices": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "action=probe_inputs 时指定要探测的候选输入设备列表（编号或关键字）",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "action=probe_inputs 时按关键字筛选候选麦克风（如 'Voicemeeter' / 'Blue'）",
+                },
+                "duration_sec": {
+                    "type": "number",
+                    "description": "action=probe_inputs 时每个通道探测秒数（0.3..2.0，默认 0.6）",
+                },
+                "max_devices": {
+                    "type": "integer",
+                    "description": "action=probe_inputs 时最多探测设备数（默认 8）",
+                },
+                "device": {
+                    "type": "string",
+                    "description": "action=test_output 时目标输出设备名关键字或编号（留空测当前默认输出）",
+                },
+                "volume": {
+                    "type": "number",
+                    "description": "action=test_output 时试音音量 0.0..2.0",
+                },
+                "text": {
+                    "type": "string",
+                    "description": "action=test_output 时试音播报文字（默认短提示语）",
+                },
+                "tone_only": {
+                    "type": "boolean",
+                    "description": "action=test_output 时 true=直接播柔和双音提示音（免等 TTS，秒测通道）",
+                },
+            },
+        },
+        handler=lambda args, ctx: ctx.audio_config(
+            action=str(args.get("action") or "status"),
+            output_device=args.get("output_device"),
+            output_volume=float(args["output_volume"]) if args.get("output_volume") is not None else None,
+            input_device=args.get("input_device"),
+            voice_input_device=args.get("voice_input_device"),
+            loopback_device=args.get("loopback_device"),
+            persist=bool(args.get("persist", True)),
+            devices=args.get("devices"),
+            query=str(args.get("query") or ""),
+            duration_sec=float(args["duration_sec"]) if args.get("duration_sec") is not None else 0.6,
+            max_devices=int(args["max_devices"]) if args.get("max_devices") is not None else 8,
+            device=str(args.get("device") or ""),
+            volume=(
+                float(args["volume"])
+                if args.get("volume") is not None
+                else float(
+                    ((getattr(ctx, "cfg", None) or {}).get("tts") or {}).get("default_volume", 1.0)
+                    if isinstance(getattr(ctx, "cfg", None), dict)
+                    else 1.0
+                )
+            ),
+            text=str(args.get("text") or ""),
+            tone_only=bool(args.get("tone_only", False)),
+        ),
         plugin_id="desktop_tools",
     )
 

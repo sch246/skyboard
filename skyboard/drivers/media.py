@@ -116,6 +116,27 @@ def pcm16_rms(pcm: bytes) -> float:
     return float(np.sqrt(np.mean(arr * arr)))
 
 
+def generate_test_tone_wav(
+    *,
+    duration_sec: float = 0.45,
+    sample_rate: int = 24000,
+    amplitude: float = 0.25,
+) -> bytes:
+    """Generate a gentle two-note chime WAV (zero external deps) for interactive speaker testing."""
+    sr = max(8000, min(48000, int(sample_rate)))
+    dur = max(0.15, min(2.0, float(duration_sec)))
+    amp = max(0.05, min(0.8, float(amplitude)))
+    n = int(sr * dur)
+    t = np.linspace(0.0, dur, n, endpoint=False, dtype=np.float32)
+    mid = dur * 0.48
+    # Gentle C5 -> G5 soft chime with smooth fade in/out envelope
+    freq = np.where(t < mid, 523.25, 783.99)
+    wave_f = np.sin(2.0 * np.pi * freq * t)
+    env = np.minimum(1.0, np.minimum(t / 0.03, (dur - t) / 0.08))
+    pcm = np.clip(np.rint(wave_f * env * amp * 32767.0), -32768, 32767).astype("<i2").tobytes()
+    return encode_pcm16_wav(pcm, sample_rate=sr, channels=1)
+
+
 class VadChunkCollector:
     """
     Incremental RMS Voice Activity Detector over fixed-duration PCM16 chunks.
@@ -1002,6 +1023,84 @@ class AudioInputDriver:
                 if self._active_cancel is cancel_evt:
                     self._active_cancel = None
             self._lock.release()
+
+    def probe_devices(
+        self,
+        *,
+        devices: list[str] | None = None,
+        query: str = "",
+        duration_sec: float = 0.6,
+        sample_rate: int = 16000,
+        max_devices: int = 8,
+    ) -> dict[str, Any]:
+        """
+        Sample brief RMS amplitude across candidate input devices so an agent can
+        interactively identify which mic / Voicemeeter channel carries live voice.
+        """
+        dur = max(0.3, min(2.0, float(duration_sec)))
+        cap_n = max(1, min(16, int(max_devices)))
+        all_devs = self.list_input_devices()
+        targets: list[str] = []
+        if devices:
+            for item in devices:
+                s = str(item or "").strip()
+                if s:
+                    targets.append(s)
+        else:
+            q = (query or "").strip().lower()
+            for d in all_devs:
+                if q and q not in d["name"].lower() and q != str(d["id"]):
+                    continue
+                targets.append(str(d["id"]))
+        if not targets:
+            targets = ["default"]
+        targets = targets[:cap_n]
+
+        results: list[dict[str, Any]] = []
+        for req in targets:
+            try:
+                rec = self.record_wav(
+                    device=req,
+                    max_sec=dur,
+                    sample_rate=sample_rate,
+                    vad_silence_sec=0.0,
+                    vad_threshold=0.008,
+                )
+            except Exception as e:
+                results.append({"requested": req, "ok": False, "error": str(e), "peak_rms": 0.0, "has_signal": False})
+                continue
+            if rec.get("ok"):
+                pk = float(rec.get("peak_rms") or 0.0)
+                results.append(
+                    {
+                        "requested": req,
+                        "ok": True,
+                        "device": str(rec.get("device") or req),
+                        "duration_sec": float(rec.get("duration_sec") or 0.0),
+                        "peak_rms": round(pk, 4),
+                        "has_signal": pk >= 0.008,
+                    }
+                )
+            else:
+                results.append(
+                    {
+                        "requested": req,
+                        "ok": False,
+                        "device": str(rec.get("device") or req),
+                        "error": str(rec.get("error") or "probe failed"),
+                        "peak_rms": 0.0,
+                        "has_signal": False,
+                    }
+                )
+        results.sort(key=lambda r: float(r.get("peak_rms") or 0.0), reverse=True)
+        best = next((r for r in results if r.get("ok") and r.get("has_signal")), None)
+        return {
+            "ok": True,
+            "probed": len(results),
+            "duration_sec": dur,
+            "best_device": best.get("device") if best else "",
+            "results": results,
+        }
 
 
 class TtsDriver:

@@ -187,6 +187,49 @@
       "default": true
     },
     {
+      "key": "tts.default_device",
+      "group": "voice",
+      "type": "string",
+      "label": "默认音频输出设备 (扬声器/耳机/Voicemeeter)",
+      "description": "留空走 Windows 默认输出；支持设备名关键字（如 耳机1 / 扬声器1 / Voicemeeter Input）或编号，也可让 Agent 用 audio_config 交互试音配置。",
+      "default": ""
+    },
+    {
+      "key": "tts.default_volume",
+      "group": "voice",
+      "type": "number",
+      "label": "默认播放软件音量增益",
+      "description": "0.0..2.0（默认 1.0），用于 speak 与 play_audio。",
+      "default": 1.0,
+      "min": 0.0,
+      "max": 2.0,
+      "step": 0.1
+    },
+    {
+      "key": "asr.default_input_device",
+      "group": "voice",
+      "type": "string",
+      "label": "默认麦克风输入设备 (ASR/语音监听)",
+      "description": "留空走 Windows 默认麦克风；支持关键字（如 Blue Snowball / NVIDIA Broadcast / Voicemeeter Out B1）或编号，热更新立刻生效。",
+      "default": ""
+    },
+    {
+      "key": "voice.input_device",
+      "group": "voice",
+      "type": "string",
+      "label": "常驻语音/唤醒专用麦克风 (可选覆盖)",
+      "description": "留空则自动继承默认麦克风 asr.default_input_device；适合把唤醒监听和主动录音分到不同通道。",
+      "default": ""
+    },
+    {
+      "key": "asr.loopback_device",
+      "group": "voice",
+      "type": "string",
+      "label": "系统声音回环采集出口 (WASAPI Loopback)",
+      "description": "留空采集 Windows 默认播放出口（如会议/桌面声音）；多声卡/Voicemeeter 环境可指定具体播放设备关键字或编号，热更新即切。",
+      "default": ""
+    },
+    {
       "key": "overlay.annotation_auto_fade_sec",
       "group": "overlay",
       "type": "number",

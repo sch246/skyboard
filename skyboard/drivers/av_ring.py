@@ -648,6 +648,9 @@ class AVRingWatcher:
         self.audio_rms_recent = 0.0
         self.audio_active_ts = 0.0
         self.audio_ok = False
+        self.loopback_device_pref: str = ""
+        self.loopback_device_name: str = ""
+        self._audio_restart_evt = threading.Event()
         self._audio_ring_lock = threading.Lock()
         self._audio_pcm_ring: collections.deque[tuple[float, bytes]] = collections.deque()
         self._audio_ring_samples: int = 0
@@ -693,6 +696,11 @@ class AVRingWatcher:
     def apply_config(self, cfg: dict[str, Any]) -> None:
         p = cfg.get("perception") or {}
         g = cfg.get("general") or {}
+        asr = cfg.get("asr") or {}
+        new_lb = str(asr.get("loopback_device") or "").strip()
+        if new_lb.lower() == "default":
+            new_lb = ""
+        lb_changed = False
         with self._lock:
             self.auto_watch_enabled = bool(p.get("auto_watch", g.get("auto_watch", True)))
             self.proactive_probe_enabled = bool(p.get("proactive_probe", False))
@@ -703,11 +711,16 @@ class AVRingWatcher:
             self.settle_sec = max(0.25, float(p.get("settle_ms", 650)) / 1000.0)
             self.self_action_mute_sec = max(0.2, float(p.get("self_action_mute_ms", 1200)) / 1000.0)
             self.detector.set_threshold(float(p.get("surprise_threshold", 5.0)))
+            if new_lb != self.loopback_device_pref:
+                self.loopback_device_pref = new_lb
+                lb_changed = True
             if p.get("attention_preset"):
                 try:
                     self.blocks.configure(preset=str(p["attention_preset"]))
                 except Exception:
                     pass
+        if lb_changed:
+            self._audio_restart_evt.set()
 
     def start(self) -> None:
         if not hasattr(ctypes, "windll"):
@@ -1451,103 +1464,293 @@ class AVRingWatcher:
                         self.black_frame_suspect = True
             time.sleep(max(0.05, 0.38 - (time.monotonic() - t0)))
 
+    @staticmethod
+    def _wasapi_device_friendly_name(ole32: Any, p_dev_val: int) -> str:
+        """Read PKEY_Device_FriendlyName from an IMMDevice* via IPropertyStore."""
+
+        class _PROPERTYKEY(ctypes.Structure):
+            _fields_ = [("fmtid", _GUID), ("pid", ctypes.c_uint32)]
+
+        class _PROPVARIANT(ctypes.Structure):
+            _fields_ = [
+                ("vt", ctypes.c_uint16),
+                ("r1", ctypes.c_uint16),
+                ("r2", ctypes.c_uint16),
+                ("r3", ctypes.c_uint16),
+                ("val", ctypes.c_void_p),
+                ("pad", ctypes.c_uint64),
+            ]
+
+        p_store = ctypes.c_void_p()
+        if _vt(p_dev_val, 4, ctypes.c_long, [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)], 0, ctypes.byref(p_store)) != 0:
+            return ""
+        if not p_store.value:
+            return ""
+        try:
+            pkey = _PROPERTYKEY(_GUID.from_str("{A45C254E-DF1C-4EFD-8020-67D146A850E0}"), 14)
+            pv = _PROPVARIANT()
+            if _vt(
+                p_store.value,
+                5,
+                ctypes.c_long,
+                [ctypes.POINTER(_PROPERTYKEY), ctypes.POINTER(_PROPVARIANT)],
+                ctypes.byref(pkey),
+                ctypes.byref(pv),
+            ) != 0:
+                return ""
+            try:
+                if pv.vt == 31 and pv.val:
+                    return str(ctypes.wstring_at(pv.val)).strip()
+                return ""
+            finally:
+                try:
+                    ole32.PropVariantClear(ctypes.byref(pv))
+                except Exception:
+                    if pv.vt == 31 and pv.val:
+                        try:
+                            ole32.CoTaskMemFree(pv.val)
+                        except Exception:
+                            pass
+        finally:
+            try:
+                _vt(p_store.value, 2, ctypes.c_ulong, [])
+            except Exception:
+                pass
+
+    @classmethod
+    def list_wasapi_render_devices(cls) -> list[dict[str, Any]]:
+        """Enumerate active Windows WASAPI render endpoints usable for system loopback capture."""
+        if not hasattr(ctypes, "windll"):
+            return []
+        ole32 = ctypes.windll.ole32
+        co_inited = False
+        p_enum = ctypes.c_void_p()
+        p_coll = ctypes.c_void_p()
+        p_def = ctypes.c_void_p()
+        out: list[dict[str, Any]] = []
+        try:
+            hr = int(ole32.CoInitializeEx(None, 0))
+            co_inited = hr in (0, 1)
+            clsid_enum = _GUID.from_str("{BCDE0395-E52F-467C-8E3D-C4579291692E}")
+            iid_enum = _GUID.from_str("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+            if ole32.CoCreateInstance(ctypes.byref(clsid_enum), None, 23, ctypes.byref(iid_enum), ctypes.byref(p_enum)) != 0:
+                return []
+            def_name = ""
+            if _vt(p_enum.value, 4, ctypes.c_long, [ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)], 0, 1, ctypes.byref(p_def)) == 0 and p_def.value:
+                def_name = cls._wasapi_device_friendly_name(ole32, p_def.value)
+            # EnumAudioEndpoints(eRender=0, DEVICE_STATE_ACTIVE=1)
+            if _vt(p_enum.value, 3, ctypes.c_long, [ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)], 0, 1, ctypes.byref(p_coll)) != 0 or not p_coll.value:
+                return []
+            cnt = ctypes.c_uint(0)
+            if _vt(p_coll.value, 3, ctypes.c_long, [ctypes.POINTER(ctypes.c_uint)], ctypes.byref(cnt)) != 0:
+                return []
+            for idx in range(int(cnt.value)):
+                p_dev = ctypes.c_void_p()
+                if _vt(p_coll.value, 4, ctypes.c_long, [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)], idx, ctypes.byref(p_dev)) != 0 or not p_dev.value:
+                    continue
+                try:
+                    name = cls._wasapi_device_friendly_name(ole32, p_dev.value) or f"RenderDevice[{idx}]"
+                    out.append({"id": idx, "name": name, "is_default": bool(def_name and name == def_name)})
+                finally:
+                    try:
+                        _vt(p_dev.value, 2, ctypes.c_ulong, [])
+                    except Exception:
+                        pass
+        except Exception:
+            return out
+        finally:
+            for ptr in (p_def, p_coll, p_enum):
+                if ptr.value:
+                    try:
+                        _vt(ptr.value, 2, ctypes.c_ulong, [])
+                    except Exception:
+                        pass
+            if co_inited:
+                try:
+                    ole32.CoUninitialize()
+                except Exception:
+                    pass
+        return out
+
+    def _select_wasapi_render_device(self, ole32: Any, p_enum_val: int, pref: str) -> tuple[ctypes.c_void_p, str]:
+        """Resolve preferred WASAPI render IMMDevice* by index or substring, falling back to default."""
+        req = (pref or "").strip()
+        if req and req.lower() != "default":
+            p_coll = ctypes.c_void_p()
+            if _vt(p_enum_val, 3, ctypes.c_long, [ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)], 0, 1, ctypes.byref(p_coll)) == 0 and p_coll.value:
+                try:
+                    cnt = ctypes.c_uint(0)
+                    if _vt(p_coll.value, 3, ctypes.c_long, [ctypes.POINTER(ctypes.c_uint)], ctypes.byref(cnt)) == 0:
+                        total = int(cnt.value)
+                        if req.isdigit():
+                            idx = int(req)
+                            if 0 <= idx < total:
+                                p_dev = ctypes.c_void_p()
+                                if _vt(p_coll.value, 4, ctypes.c_long, [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)], idx, ctypes.byref(p_dev)) == 0 and p_dev.value:
+                                    name = self._wasapi_device_friendly_name(ole32, p_dev.value) or f"RenderDevice[{idx}]"
+                                    return p_dev, name
+                        else:
+                            low = req.lower()
+                            for idx in range(total):
+                                p_dev = ctypes.c_void_p()
+                                if _vt(p_coll.value, 4, ctypes.c_long, [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)], idx, ctypes.byref(p_dev)) != 0 or not p_dev.value:
+                                    continue
+                                name = self._wasapi_device_friendly_name(ole32, p_dev.value)
+                                if low in name.lower():
+                                    return p_dev, name
+                                try:
+                                    _vt(p_dev.value, 2, ctypes.c_ulong, [])
+                                except Exception:
+                                    pass
+                finally:
+                    try:
+                        _vt(p_coll.value, 2, ctypes.c_ulong, [])
+                    except Exception:
+                        pass
+        p_dev = ctypes.c_void_p()
+        if _vt(p_enum_val, 4, ctypes.c_long, [ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)], 0, 1, ctypes.byref(p_dev)) == 0 and p_dev.value:
+            name = self._wasapi_device_friendly_name(ole32, p_dev.value) or "default"
+            return p_dev, name
+        return ctypes.c_void_p(), ""
+
     def _audio_loop(self) -> None:
         ole32 = None
-        p_fmt = ctypes.c_void_p()
+        co_inited = False
         try:
             ole32 = ctypes.windll.ole32
-            ole32.CoInitializeEx(None, 0)
+            hr = int(ole32.CoInitializeEx(None, 0))
+            co_inited = hr in (0, 1)
             clsid_enum = _GUID.from_str("{BCDE0395-E52F-467C-8E3D-C4579291692E}")
             iid_enum = _GUID.from_str("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
             iid_ac = _GUID.from_str("{1CB9AD4C-DBFA-4c32-B178-C2F568A703B2}")
             iid_cap = _GUID.from_str("{C8ADBD64-E71E-48a0-A4DE-185C395CD317}")
-            p_enum = ctypes.c_void_p()
-            if ole32.CoCreateInstance(ctypes.byref(clsid_enum), None, 23, ctypes.byref(iid_enum), ctypes.byref(p_enum)) != 0:
-                return
-            p_dev = ctypes.c_void_p()
-            if _vt(p_enum.value, 4, ctypes.c_long, [ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)], 0, 1, ctypes.byref(p_dev)) != 0:
-                return
-            p_ac = ctypes.c_void_p()
-            if _vt(p_dev.value, 3, ctypes.c_long, [ctypes.POINTER(_GUID), ctypes.c_uint, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(iid_ac), 23, None, ctypes.byref(p_ac)) != 0:
-                return
-            if _vt(p_ac.value, 8, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(p_fmt)) != 0:
-                return
-            wfx = ctypes.cast(p_fmt, ctypes.POINTER(_WAVEFORMATEX)).contents
-            ch, bits, sr = int(wfx.nChannels), int(wfx.wBitsPerSample), int(wfx.nSamplesPerSec)
-            tag = int(wfx.wFormatTag)
-            if sr <= 0:
-                sr = 48000
-            if ch <= 0:
-                return
-            # Identify mix sample format explicitly (IEEE float32 vs PCM int16/int32)
-            sample_kind = ""
-            if tag == 3 and bits == 32:
-                sample_kind = "f32"
-            elif tag == 1 and bits == 16:
-                sample_kind = "i16"
-            elif tag == 1 and bits == 32:
-                sample_kind = "i32"
-            elif tag == 0xFFFE and int(wfx.cbSize) >= 22:
-                wfxe = ctypes.cast(p_fmt, ctypes.POINTER(_WAVEFORMATEXTENSIBLE)).contents
-                if _guid_eq(wfxe.SubFormat, _KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) and bits == 32:
-                    sample_kind = "f32"
-                elif _guid_eq(wfxe.SubFormat, _KSDATAFORMAT_SUBTYPE_PCM) and bits == 16:
-                    sample_kind = "i16"
-                elif _guid_eq(wfxe.SubFormat, _KSDATAFORMAT_SUBTYPE_PCM) and bits == 32:
-                    sample_kind = "i32"
-            if not sample_kind:
-                return
-            if _vt(p_ac.value, 3, ctypes.c_long, [ctypes.c_uint, ctypes.c_uint, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_void_p, ctypes.c_void_p], 0, 0x00020000, 10_000_000, 0, p_fmt, None) != 0:
-                return
-            p_cap = ctypes.c_void_p()
-            if _vt(p_ac.value, 14, ctypes.c_long, [ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(iid_cap), ctypes.byref(p_cap)) != 0:
-                return
-            if _vt(p_ac.value, 10, ctypes.c_long, []) != 0:
-                return
-            self.audio_ok = True
-            bytes_per_sample = bits // 8
             while not self.stop_evt.is_set():
-                pkt = ctypes.c_uint32(0)
-                if _vt(p_cap.value, 5, ctypes.c_long, [ctypes.POINTER(ctypes.c_uint32)], ctypes.byref(pkt)) != 0:
-                    break
-                while pkt.value > 0:
-                    p_data = ctypes.c_void_p()
-                    nframes = ctypes.c_uint32(0)
-                    flags = ctypes.c_uint32(0)
-                    if _vt(p_cap.value, 3, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p, ctypes.c_void_p], ctypes.byref(p_data), ctypes.byref(nframes), ctypes.byref(flags), None, None) != 0:
-                        break
-                    nf = int(nframes.value)
-                    if nf > 0:
-                        if (flags.value & 0x2) or not p_data.value:
-                            self.push_loopback_pcm(bytes(nf * 2), sample_rate=sr)
-                        else:
-                            raw = ctypes.string_at(p_data.value, nf * ch * bytes_per_sample)
-                            if sample_kind == "f32":
-                                arr = np.frombuffer(raw, dtype=np.float32)
-                            elif sample_kind == "i16":
-                                arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
-                            else:
-                                arr = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
-                            rms = float(np.sqrt(np.mean(arr * arr)))
-                            with self._lock:
-                                self.audio_rms_recent = rms
-                                if rms > 0.004:
-                                    self.audio_active_ts = time.monotonic()
-                            mono = arr.reshape(-1, ch).mean(axis=1) if ch > 1 else arr
-                            pcm16 = np.clip(np.rint(mono * 32767.0), -32768, 32767).astype("<i2").tobytes()
-                            self.push_loopback_pcm(pcm16, sample_rate=sr)
-                    _vt(p_cap.value, 4, ctypes.c_long, [ctypes.c_uint32], nframes.value)
-                    if _vt(p_cap.value, 5, ctypes.c_long, [ctypes.POINTER(ctypes.c_uint32)], ctypes.byref(pkt)) != 0:
-                        pkt.value = 0
-                        break
-                time.sleep(0.08)
+                self._audio_restart_evt.clear()
+                p_enum = ctypes.c_void_p()
+                p_dev = ctypes.c_void_p()
+                p_ac = ctypes.c_void_p()
+                p_cap = ctypes.c_void_p()
+                p_fmt = ctypes.c_void_p()
+                try:
+                    if ole32.CoCreateInstance(ctypes.byref(clsid_enum), None, 23, ctypes.byref(iid_enum), ctypes.byref(p_enum)) != 0:
+                        time.sleep(1.5)
+                        continue
+                    with self._lock:
+                        pref = self.loopback_device_pref
+                    p_dev, dev_name = self._select_wasapi_render_device(ole32, p_enum.value, pref)
+                    if not p_dev.value:
+                        time.sleep(1.5)
+                        continue
+                    if _vt(p_dev.value, 3, ctypes.c_long, [ctypes.POINTER(_GUID), ctypes.c_uint, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(iid_ac), 23, None, ctypes.byref(p_ac)) != 0:
+                        time.sleep(1.5)
+                        continue
+                    if _vt(p_ac.value, 8, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(p_fmt)) != 0:
+                        time.sleep(1.5)
+                        continue
+                    wfx = ctypes.cast(p_fmt, ctypes.POINTER(_WAVEFORMATEX)).contents
+                    ch, bits, sr = int(wfx.nChannels), int(wfx.wBitsPerSample), int(wfx.nSamplesPerSec)
+                    tag = int(wfx.wFormatTag)
+                    if sr <= 0:
+                        sr = 48000
+                    if ch <= 0:
+                        time.sleep(1.5)
+                        continue
+                    sample_kind = ""
+                    if tag == 3 and bits == 32:
+                        sample_kind = "f32"
+                    elif tag == 1 and bits == 16:
+                        sample_kind = "i16"
+                    elif tag == 1 and bits == 32:
+                        sample_kind = "i32"
+                    elif tag == 0xFFFE and int(wfx.cbSize) >= 22:
+                        wfxe = ctypes.cast(p_fmt, ctypes.POINTER(_WAVEFORMATEXTENSIBLE)).contents
+                        if _guid_eq(wfxe.SubFormat, _KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) and bits == 32:
+                            sample_kind = "f32"
+                        elif _guid_eq(wfxe.SubFormat, _KSDATAFORMAT_SUBTYPE_PCM) and bits == 16:
+                            sample_kind = "i16"
+                        elif _guid_eq(wfxe.SubFormat, _KSDATAFORMAT_SUBTYPE_PCM) and bits == 32:
+                            sample_kind = "i32"
+                    if not sample_kind:
+                        time.sleep(1.5)
+                        continue
+                    if _vt(p_ac.value, 3, ctypes.c_long, [ctypes.c_uint, ctypes.c_uint, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_void_p, ctypes.c_void_p], 0, 0x00020000, 10_000_000, 0, p_fmt, None) != 0:
+                        time.sleep(1.5)
+                        continue
+                    if _vt(p_ac.value, 14, ctypes.c_long, [ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(iid_cap), ctypes.byref(p_cap)) != 0:
+                        time.sleep(1.5)
+                        continue
+                    if _vt(p_ac.value, 10, ctypes.c_long, []) != 0:
+                        time.sleep(1.5)
+                        continue
+                    with self._audio_ring_lock:
+                        self._audio_pcm_ring.clear()
+                        self._audio_ring_samples = 0
+                        self._audio_ring_last_ts = 0.0
+                    self.loopback_device_name = dev_name
+                    self.audio_ok = True
+                    bytes_per_sample = bits // 8
+                    while not self.stop_evt.is_set() and not self._audio_restart_evt.is_set():
+                        pkt = ctypes.c_uint32(0)
+                        if _vt(p_cap.value, 5, ctypes.c_long, [ctypes.POINTER(ctypes.c_uint32)], ctypes.byref(pkt)) != 0:
+                            break
+                        while pkt.value > 0:
+                            p_data = ctypes.c_void_p()
+                            nframes = ctypes.c_uint32(0)
+                            flags = ctypes.c_uint32(0)
+                            if _vt(p_cap.value, 3, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p, ctypes.c_void_p], ctypes.byref(p_data), ctypes.byref(nframes), ctypes.byref(flags), None, None) != 0:
+                                break
+                            nf = int(nframes.value)
+                            if nf > 0:
+                                if (flags.value & 0x2) or not p_data.value:
+                                    self.push_loopback_pcm(bytes(nf * 2), sample_rate=sr)
+                                else:
+                                    raw = ctypes.string_at(p_data.value, nf * ch * bytes_per_sample)
+                                    if sample_kind == "f32":
+                                        arr = np.frombuffer(raw, dtype=np.float32)
+                                    elif sample_kind == "i16":
+                                        arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+                                    else:
+                                        arr = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+                                    rms = float(np.sqrt(np.mean(arr * arr)))
+                                    with self._lock:
+                                        self.audio_rms_recent = rms
+                                        if rms > 0.004:
+                                            self.audio_active_ts = time.monotonic()
+                                    mono = arr.reshape(-1, ch).mean(axis=1) if ch > 1 else arr
+                                    pcm16 = np.clip(np.rint(mono * 32767.0), -32768, 32767).astype("<i2").tobytes()
+                                    self.push_loopback_pcm(pcm16, sample_rate=sr)
+                            _vt(p_cap.value, 4, ctypes.c_long, [ctypes.c_uint32], nframes.value)
+                            if _vt(p_cap.value, 5, ctypes.c_long, [ctypes.POINTER(ctypes.c_uint32)], ctypes.byref(pkt)) != 0:
+                                pkt.value = 0
+                                break
+                        time.sleep(0.08)
+                except Exception:
+                    time.sleep(1.0)
+                finally:
+                    self.audio_ok = False
+                    if p_ac.value:
+                        try:
+                            _vt(p_ac.value, 11, ctypes.c_long, [])  # IAudioClient::Stop
+                        except Exception:
+                            pass
+                    if ole32 is not None and p_fmt.value:
+                        try:
+                            ole32.CoTaskMemFree(p_fmt)
+                        except Exception:
+                            pass
+                    for ptr in (p_cap, p_ac, p_dev, p_enum):
+                        if ptr.value:
+                            try:
+                                _vt(ptr.value, 2, ctypes.c_ulong, [])
+                            except Exception:
+                                pass
         except Exception:
             pass
         finally:
             self.audio_ok = False
-            if ole32 is not None and p_fmt.value:
+            if co_inited and ole32 is not None:
                 try:
-                    ole32.CoTaskMemFree(p_fmt)
+                    ole32.CoUninitialize()
                 except Exception:
                     pass
 

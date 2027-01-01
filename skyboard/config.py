@@ -142,10 +142,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "openai_model": "whisper-1",
         "language": "zh",
         "default_input_device": "",
+        "loopback_device": "",
         "timeout_sec": 45.0,
     },
     "voice": {
         "enabled": True,
+        "input_device": "",
         "hotkey_mode": "hybrid",
         "auto_submit_desktop": True,
         "auto_submit_palette": False,
@@ -285,6 +287,12 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
         swo = str(hk.get("summon_when_open") or "close").strip().lower()
         if swo not in ("close", "submit"):
             errs.append("hotkey.summon_when_open must be 'close' or 'submit'")
+
+    tts = cfg.get("tts")
+    if isinstance(tts, dict) and "default_volume" in tts:
+        dv = tts.get("default_volume")
+        if isinstance(dv, bool) or not isinstance(dv, (int, float)) or dv < 0.0 or dv > 2.0:
+            errs.append("tts.default_volume must be between 0.0 and 2.0")
 
     vc = cfg.get("voice")
     if isinstance(vc, dict):

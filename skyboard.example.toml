@@ -127,11 +127,13 @@ openai_base_url = ""           # e.g. "http://127.0.0.1:8000" for local Whisper 
 openai_api_key_env = ""
 openai_model = "whisper-1"
 language = "zh"
-default_input_device = ""      # "" = Windows default mic; or substring match e.g. "Blue Snowball" / "Voicemeeter Out"
+default_input_device = ""      # "" = Windows default mic; or substring/index e.g. "Blue Snowball" / "Voicemeeter Out B1"
+loopback_device = ""           # "" = Windows default render endpoint; or substring/index for WASAPI system loopback
 timeout_sec = 45.0
 
 [voice]
 enabled = true
+input_device = ""              # "" = inherit asr.default_input_device (or Windows default); override for dedicated KWS/hotkey mic
 hotkey_mode = "hybrid"         # "hybrid" (hold-to-talk + tap-to-toggle) | "hold" | "toggle"
 auto_submit_desktop = true     # direct desktop voice wake/hotkey submits immediately after debounce
 auto_submit_palette = false    # inside open palette, append to input box so you can sketch before Enter

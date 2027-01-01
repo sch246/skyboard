@@ -1298,6 +1298,9 @@ class VoiceDaemon:
         self._running = False
         self._stream_stop = threading.Event()
         self._stream_thread: threading.Thread | None = None
+        self._active_input_device_id: int = WAVE_MAPPER
+        self._active_input_device_name: str = "default"
+        self._active_input_pref: str = ""
         self._leaked_refs: list[Any] = []
 
         # Pre-roll ring (~1.8s of 16kHz PCM16 for wake-word voiceprint verification & smooth onset)
@@ -1366,7 +1369,12 @@ class VoiceDaemon:
                 self._base_blocks = make_audio_attention_preset("wake_default")
 
             self._sync_backends_locked()
+            new_pref = self._configured_input_pref()
+            dev_changed = new_pref != self._active_input_pref
+            self._active_input_pref = new_pref
             if self._running:
+                if dev_changed and self._stream_thread is not None and self._stream_thread.is_alive():
+                    self._stop_stream_locked()
                 self._sync_stream_lifecycle_locked()
 
     def _effective_blocks_locked(self) -> list[AudioAttentionBlock]:
@@ -1393,7 +1401,12 @@ class VoiceDaemon:
         self._overlay_blocks = kept_ov
         if changed:
             self._sync_backends_locked()
+            new_pref = self._configured_input_pref()
+            dev_changed = new_pref != self._active_input_pref
+            self._active_input_pref = new_pref
             if self._running:
+                if dev_changed and self._stream_thread is not None and self._stream_thread.is_alive():
+                    self._stop_stream_locked()
                 self._sync_stream_lifecycle_locked()
         return changed
 
@@ -1719,7 +1732,12 @@ class VoiceDaemon:
             else:
                 blk.enabled = bool(enabled)
             self._sync_backends_locked()
+            new_pref = self._configured_input_pref()
+            dev_changed = new_pref != self._active_input_pref
+            self._active_input_pref = new_pref
             if self._running:
+                if dev_changed and self._stream_thread is not None and self._stream_thread.is_alive():
+                    self._stop_stream_locked()
                 self._sync_stream_lifecycle_locked()
             return [b.to_spec() for b in self._base_blocks]
 
@@ -1728,7 +1746,12 @@ class VoiceDaemon:
         with self._lock:
             self._base_blocks = built
             self._sync_backends_locked()
+            new_pref = self._configured_input_pref()
+            dev_changed = new_pref != self._active_input_pref
+            self._active_input_pref = new_pref
             if self._running:
+                if dev_changed and self._stream_thread is not None and self._stream_thread.is_alive():
+                    self._stop_stream_locked()
                 self._sync_stream_lifecycle_locked()
             return [b.to_spec() for b in self._base_blocks]
 
@@ -1774,7 +1797,12 @@ class VoiceDaemon:
                     target_list.append(blk)
                     added_names.append(blk.name)
             self._sync_backends_locked()
+            new_pref = self._configured_input_pref()
+            dev_changed = new_pref != self._active_input_pref
+            self._active_input_pref = new_pref
             if self._running:
+                if dev_changed and self._stream_thread is not None and self._stream_thread.is_alive():
+                    self._stop_stream_locked()
                 self._sync_stream_lifecycle_locked()
             st = self.status(now=ts)
             st["added"] = added_names
@@ -1807,6 +1835,9 @@ class VoiceDaemon:
             return {
                 "enabled": bool(self._voice_cfg().get("enabled", True)),
                 "stream_running": bool(self._stream_thread and self._stream_thread.is_alive()),
+                "input_device": self._configured_input_pref() or "default",
+                "active_input_device_id": self._active_input_device_id,
+                "active_input_device_name": self._active_input_device_name,
                 "capturing": self._capturing,
                 "capture_mode": self._capture_mode if self._capturing else "",
                 "kws_ready": self._kws is not None,
@@ -2304,25 +2335,60 @@ class VoiceDaemon:
 
     # --- Real Windows winmm continuous capture loop (safe buffer ownership) ---
 
-    def _resolve_winmm_device_id(self) -> int:
-        req = str(self._asr_cfg().get("default_input_device") or "").strip()
-        if not req or req.lower() == "default":
-            return WAVE_MAPPER
-        if req.isdigit():
-            return int(req)
+    def _configured_input_pref(self) -> str:
+        """Prefer voice.input_device if explicitly set, else fall back to asr.default_input_device."""
+        v_req = str(self._voice_cfg().get("input_device") or "").strip()
+        if v_req:
+            return "" if v_req.lower() == "default" else v_req
+        a_req = str(self._asr_cfg().get("default_input_device") or "").strip()
+        return "" if a_req.lower() == "default" else a_req
+
+    def _resolve_winmm_device(self) -> tuple[int, str]:
+        req = self._configured_input_pref()
+        if not req:
+            return WAVE_MAPPER, "default"
         winmm = self._winmm()
         if winmm is None:
-            return WAVE_MAPPER
+            return (int(req), f"device[{req}]") if req.isdigit() else (WAVE_MAPPER, "default")
         from skyboard.drivers.media import _WAVEINCAPSW
 
         count = int(winmm.waveInGetNumDevs())
+        if req.isdigit():
+            idx = int(req)
+            if 0 <= idx < count:
+                caps = _WAVEINCAPSW()
+                if int(winmm.waveInGetDevCapsW(idx, ctypes.byref(caps), ctypes.sizeof(caps))) == 0:
+                    return idx, str(caps.szPname).strip()
+            return idx, f"device[{idx}]"
         low = req.lower()
         for i in range(count):
             caps = _WAVEINCAPSW()
             if int(winmm.waveInGetDevCapsW(i, ctypes.byref(caps), ctypes.sizeof(caps))) == 0:
-                if low in str(caps.szPname).lower():
-                    return i
-        return WAVE_MAPPER
+                name = str(caps.szPname).strip()
+                if low in name.lower():
+                    return i, name
+        return WAVE_MAPPER, "default"
+
+    def _resolve_winmm_device_id(self) -> int:
+        return self._resolve_winmm_device()[0]
+
+    def reload_input_device(self) -> dict[str, Any]:
+        """Reopen the continuous capture stream if running so a new input device takes effect immediately."""
+        with self._lock:
+            self._active_input_pref = self._configured_input_pref()
+            dev_id, dev_name = self._resolve_winmm_device()
+            self._active_input_device_id = dev_id
+            self._active_input_device_name = dev_name
+            if self._running:
+                if self._stream_thread is not None and self._stream_thread.is_alive():
+                    self._stop_stream_locked()
+                self._sync_stream_lifecycle_locked()
+            return {
+                "input_device": self._active_input_pref or "default",
+                "active_input_device_id": self._active_input_device_id,
+                "active_input_device_name": self._active_input_device_name,
+                "stream_running": bool(self._stream_thread and self._stream_thread.is_alive()),
+            }
 
     def _winmm_stream_loop(self) -> None:
         winmm = self._winmm()
@@ -2330,7 +2396,10 @@ class VoiceDaemon:
             return
         sr = self.SAMPLE_RATE
         ch = self.CHANNELS
-        dev_id = self._resolve_winmm_device_id()
+        dev_id, dev_name = self._resolve_winmm_device()
+        with self._lock:
+            self._active_input_device_id = dev_id
+            self._active_input_device_name = dev_name
 
         fmt = _WAVEFORMATEX(
             wFormatTag=WAVE_FORMAT_PCM,

@@ -444,12 +444,60 @@ class TestVoiceAttentionAndVoiceprint(unittest.TestCase):
     def test_speak_mode_and_summon_when_open_config_defaults(self):
         self.assertEqual(DEFAULT_CONFIG["hotkey"]["summon_when_open"], "close")
         self.assertEqual(DEFAULT_CONFIG["voice"]["speak_mode"], "auto")
+        self.assertEqual(DEFAULT_CONFIG["voice"]["input_device"], "")
+        self.assertEqual(DEFAULT_CONFIG["asr"]["loopback_device"], "")
         self.assertEqual(validate_config(DEFAULT_CONFIG), [])
+        bad = copy.deepcopy(DEFAULT_CONFIG)
+        bad["tts"]["default_volume"] = 3.5
+        self.assertTrue(any("default_volume" in e for e in validate_config(bad)))
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "legacy.toml"
             p.write_text("[voice]\nspeak_reply = true\n", encoding="utf-8")
             loaded = load_config(p)
             self.assertEqual(loaded["voice"]["speak_mode"], "always")
+
+    def test_audio_io_routing_probe_and_voice_input_precedence(self):
+        from skyboard.direct_control import DIRECT_DESKTOP_TOOLS, LOCK_FREE_MEDIA_TOOLS
+        from skyboard.drivers.media import AudioInputDriver, generate_test_tone_wav, parse_and_scale_wav
+
+        self.assertIn("audio_config", DIRECT_DESKTOP_TOOLS)
+        self.assertIn("audio_config", LOCK_FREE_MEDIA_TOOLS)
+
+        # Test tone generator produces valid PCM WAV
+        tone = generate_test_tone_wav(duration_sec=0.4)
+        pcm, nch, sw, sr, dur = parse_and_scale_wav(tone, volume=0.8)
+        self.assertEqual(nch, 1)
+        self.assertEqual(sw, 2)
+        self.assertEqual(sr, 24000)
+        self.assertGreater(dur, 0.35)
+        self.assertGreater(len(pcm), 1000)
+
+        # Probe devices ranks active mic above silent mic
+        def _fake_rec(device="default", **_kw):
+            if "Blue" in device:
+                return {"ok": True, "device": "麦克风 (Blue Snowball)", "duration_sec": 0.6, "peak_rms": 0.14}
+            return {"ok": True, "device": device, "duration_sec": 0.6, "peak_rms": 0.001}
+
+        ain = AudioInputDriver(record_hook=_fake_rec)
+        pr = ain.probe_devices(devices=["Voicemeeter Out B1", "Blue Snowball"], duration_sec=0.6)
+        self.assertTrue(pr["ok"])
+        self.assertEqual(pr["best_device"], "麦克风 (Blue Snowball)")
+        self.assertEqual(pr["results"][0]["device"], "麦克风 (Blue Snowball)")
+
+        # VoiceDaemon prefers voice.input_device over asr.default_input_device
+        with tempfile.TemporaryDirectory() as td:
+            cfg = copy.deepcopy(DEFAULT_CONFIG)
+            cfg["asr"]["default_input_device"] = "Blue Snowball"
+            daemon = VoiceDaemon(Path(td), cfg, kws_backend=_MockKws())
+            self.assertEqual(daemon.status()["input_device"], "Blue Snowball")
+            cfg2 = copy.deepcopy(cfg)
+            cfg2["voice"]["input_device"] = "NVIDIA Broadcast"
+            daemon.apply_config(cfg2)
+            self.assertEqual(daemon.status()["input_device"], "NVIDIA Broadcast")
+            cfg3 = copy.deepcopy(cfg2)
+            cfg3["voice"]["input_device"] = "default"
+            daemon.apply_config(cfg3)
+            self.assertEqual(daemon.status()["input_device"], "default")
 
 
 if __name__ == "__main__":

@@ -29,7 +29,14 @@ from skyboard.providers import NullProvider
 from skyboard.config_ui import OnDemandConfigServer
 from skyboard.direct_control import DirectControlHub
 from skyboard.drivers.av_ring import AVRingWatcher, DeltaBundle
-from skyboard.drivers.media import AsrDriver, AudioInputDriver, AudioOutputDriver, CameraDriver, TtsDriver
+from skyboard.drivers.media import (
+    AsrDriver,
+    AudioInputDriver,
+    AudioOutputDriver,
+    CameraDriver,
+    TtsDriver,
+    generate_test_tone_wav,
+)
 from skyboard.drivers.voice_engine import AudioPassthroughRouter, VoiceDaemon, VoiceUtterance
 from skyboard.drivers.cua_bridge import (
     CuaBridge,
@@ -403,16 +410,67 @@ class _ToolRuntimeContext:
 
     def audio_devices(self) -> dict[str, Any]:
         devs = self.ctrl.audio_out.list_output_devices()
-        return {"ok": True, "count": len(devs), "devices": devs}
-
-    def audio_inputs(self) -> dict[str, Any]:
-        devs = self.ctrl.audio_in.list_input_devices()
+        tcfg = (self.cfg.get("tts") or {}) if isinstance(self.cfg, dict) else {}
         return {
             "ok": True,
             "count": len(devs),
+            "default_device": str(tcfg.get("default_device") or "") or "default",
+            "default_volume": float(tcfg.get("default_volume", 1.0)),
+            "devices": devs,
+        }
+
+    def audio_inputs(self) -> dict[str, Any]:
+        devs = self.ctrl.audio_in.list_input_devices()
+        acfg = (self.cfg.get("asr") or {}) if isinstance(self.cfg, dict) else {}
+        vcfg = (self.cfg.get("voice") or {}) if isinstance(self.cfg, dict) else {}
+        return {
+            "ok": True,
+            "count": len(devs),
+            "default_input_device": str(acfg.get("default_input_device") or "") or "default",
+            "voice_input_device": str(vcfg.get("input_device") or "") or "(inherit)",
             "devices": devs,
             "loopback_ready": bool(self.ctrl.av.audio_ok),
+            "loopback_device": str(acfg.get("loopback_device") or "") or "default",
+            "loopback_active_device": str(getattr(self.ctrl.av, "loopback_device_name", "") or ""),
+            "loopbacks": self.ctrl.av.list_wasapi_render_devices(),
         }
+
+    def audio_config(
+        self,
+        *,
+        action: str = "status",
+        output_device: str | None = None,
+        output_volume: float | None = None,
+        input_device: str | None = None,
+        voice_input_device: str | None = None,
+        loopback_device: str | None = None,
+        persist: bool = True,
+        devices: list[str] | None = None,
+        query: str = "",
+        duration_sec: float = 0.6,
+        max_devices: int = 8,
+        device: str = "",
+        volume: float | None = None,
+        text: str = "",
+        tone_only: bool = False,
+    ) -> dict[str, Any]:
+        return self.ctrl.manage_audio_config(
+            action=action,
+            output_device=output_device,
+            output_volume=output_volume,
+            input_device=input_device,
+            voice_input_device=voice_input_device,
+            loopback_device=loopback_device,
+            persist=persist,
+            devices=devices,
+            query=query,
+            duration_sec=duration_sec,
+            max_devices=max_devices,
+            device=device,
+            volume=volume,
+            text=text,
+            tone_only=tone_only,
+        )
 
     def listen(
         self,
@@ -519,21 +577,24 @@ class _ToolRuntimeContext:
         path: str = "",
         wav_b64: str = "",
         device: str = "",
-        volume: float = 1.0,
+        volume: float | None = None,
         wait: bool = False,
         stop: bool = False,
     ) -> dict[str, Any]:
         if stop:
             return self.ctrl.audio_out.stop()
+        tcfg = (self.cfg.get("tts") or {}) if isinstance(self.cfg, dict) else {}
+        eff_dev = device if device else str(tcfg.get("default_device") or "")
+        eff_vol = float(tcfg.get("default_volume", 1.0) if volume is None else volume)
         if wav_b64:
             import base64
             try:
                 raw = base64.b64decode(wav_b64)
             except Exception as e:
                 return {"ok": False, "error": f"Invalid wav_b64: {e}"}
-            return self.ctrl.audio_out.play_wav_bytes(raw, device=device, volume=volume, wait=wait)
+            return self.ctrl.audio_out.play_wav_bytes(raw, device=eff_dev, volume=eff_vol, wait=wait)
         if path:
-            return self.ctrl.audio_out.play_wav_file(path, device=device, volume=volume, wait=wait)
+            return self.ctrl.audio_out.play_wav_file(path, device=eff_dev, volume=eff_vol, wait=wait)
         return {"ok": False, "error": "Provide path, wav_b64, or stop=true"}
 
     def schedule_reboot_233(self, *, reason: str, resume: bool, pending_prompt: str = "") -> None:
@@ -1050,6 +1111,7 @@ class SkyboardController:
             ("/set ", "热改任意配置键：/set <键> <值>", False),
             ("/probe ", "开关 L1 静默主动探针：on / off", False),
             ("/wake ", "开关或查看语音唤醒词积木：on / off / status", False),
+            ("/audio ", "查看或热切换音频输入/输出/回环设备：out / in / loopback / vol / test", False),
             ("/voiceprint ", "iPad 同款声纹录入/测试/清空：enroll / test / status / clear", False),
             ("/provider ", "秒切模型服务商（无需重启）", False),
             ("/auto ", "开关收集流自动跟进：on / off", False),
@@ -1085,8 +1147,8 @@ class SkyboardController:
         cmd_head, rest = text.split(" ", 1)
         cmd_low = cmd_head.lower()
 
-        # Level 2: /probe, /auto, /wake, /voiceprint
-        if cmd_low in ("/probe", "/auto", "/wake", "/voiceprint"):
+        # Level 2: /probe, /auto, /wake, /audio, /voiceprint
+        if cmd_low in ("/probe", "/auto", "/wake", "/audio", "/voiceprint"):
             arg_q = rest.strip().lower()
             if cmd_low == "/probe":
                 opts = [("on", "开启 L1 静默主动探针"), ("off", "关闭 L1 静默主动探针")]
@@ -1094,6 +1156,16 @@ class SkyboardController:
                 opts = [("on", "开启收集流自动跟进"), ("off", "关闭自动跟进")]
             elif cmd_low == "/wake":
                 opts = [("on", "开启唤醒词积木"), ("off", "关闭唤醒词积木（0% CPU）"), ("status", "查看语音与唤醒积木状态")]
+            elif cmd_low == "/audio":
+                opts = [
+                    ("status", "查看当前音频输入/输出/回环路由与设备列表"),
+                    ("out ", "设置默认输出设备（扬声器/耳机/Voicemeeter 或 default）"),
+                    ("in ", "设置默认麦克风输入设备（或 default）"),
+                    ("voice_in ", "单独设置常驻语音/唤醒麦克风（或 default 继承）"),
+                    ("loopback ", "设置系统回环采集出口（或 default）"),
+                    ("vol ", "设置默认播放音量增益（0.0..2.0）"),
+                    ("test ", "向当前或指定输出设备播放测试提示音"),
+                ]
             else:
                 opts = [
                     ("enroll", "录入一遍声纹（像 iPad 念 3 遍唤醒词）"),
@@ -1102,9 +1174,14 @@ class SkyboardController:
                     ("clear", "清空已录声纹"),
                 ]
             return [
-                {"insert": f"{cmd_low} {o}", "label": f"{cmd_low} {o}", "desc": d, "submit": True}
+                {
+                    "insert": f"{cmd_low} {o}",
+                    "label": f"{cmd_low} {o.strip()}",
+                    "desc": d,
+                    "submit": not o.endswith(" "),
+                }
                 for o, d in opts
-                if not arg_q or o.startswith(arg_q)
+                if not arg_q or o.strip().startswith(arg_q)
             ]
 
         # Level 2: /bind & /sessions -> list live DSH sessions asynchronously (never blocks Qt main thread!)
@@ -1854,6 +1931,208 @@ class SkyboardController:
         st["persisted"] = bool(should_persist and (cfg_changed or base_mutated))
         return {"ok": True, **st}
 
+    def manage_audio_config(
+        self,
+        *,
+        action: str = "status",
+        output_device: str | None = None,
+        output_volume: float | None = None,
+        input_device: str | None = None,
+        voice_input_device: str | None = None,
+        loopback_device: str | None = None,
+        persist: bool = True,
+        devices: list[str] | None = None,
+        query: str = "",
+        duration_sec: float = 0.6,
+        max_devices: int = 8,
+        device: str = "",
+        volume: float | None = None,
+        text: str = "",
+        tone_only: bool = False,
+    ) -> dict[str, Any]:
+        act = (action or "status").strip().lower()
+        if act in ("list", "get", "info"):
+            act = "status"
+
+        def _norm_dev(val: str | None) -> str:
+            s = str(val or "").strip()
+            return "" if s.lower() == "default" else s
+
+        def _snapshot() -> dict[str, Any]:
+            tcfg = self.cfg.get("tts") or {}
+            acfg = self.cfg.get("asr") or {}
+            vcfg = self.cfg.get("voice") or {}
+            vst = self.voice.status()
+            outputs = self.audio_out.list_output_devices()
+            inputs = self.audio_in.list_input_devices()
+            loopbacks = self.av.list_wasapi_render_devices()
+            return {
+                "ok": True,
+                "active": {
+                    "output_device": str(tcfg.get("default_device") or "") or "default",
+                    "output_volume": float(tcfg.get("default_volume", 1.0)),
+                    "input_device": str(acfg.get("default_input_device") or "") or "default",
+                    "voice_input_device": str(vcfg.get("input_device") or "") or "(inherit)",
+                    "voice_active_device": str(vst.get("active_input_device_name") or vst.get("input_device") or "default"),
+                    "voice_stream_running": bool(vst.get("stream_running")),
+                    "loopback_device": str(acfg.get("loopback_device") or "") or "default",
+                    "loopback_active_device": str(getattr(self.av, "loopback_device_name", "") or ""),
+                    "loopback_ready": bool(self.av.audio_ok),
+                    "speak_mode": str(vcfg.get("speak_mode") or "auto"),
+                    "tts_backend": str(tcfg.get("backend") or ""),
+                    "asr_backend": str(acfg.get("backend") or ""),
+                },
+                "outputs": outputs,
+                "inputs": inputs,
+                "loopbacks": loopbacks,
+            }
+
+        if act == "status":
+            return _snapshot()
+
+        if act == "probe_inputs":
+            return self.audio_in.probe_devices(
+                devices=devices,
+                query=query,
+                duration_sec=duration_sec,
+                max_devices=max_devices,
+            )
+
+        if act == "test_output":
+            tcfg = self.cfg.get("tts") or {}
+            eff_dev = device.strip() if device else str(tcfg.get("default_device") or "")
+            eff_vol = float(tcfg.get("default_volume", 1.0) if volume is None else volume)
+            phrase = (text or "").strip() or "音频输出测试，如果你能听到这段声音说明通道正常。"
+            if not tone_only:
+                try:
+                    self.voice.set_tts_speaking(True)
+                    try:
+                        r = self.tts.speak(phrase, device=eff_dev, volume=eff_vol, wait=True, play=True)
+                    finally:
+                        self.voice.set_tts_speaking(False, cooldown_sec=0.6)
+                    if r.get("ok"):
+                        return {"ok": True, "mode": "tts", **r}
+                except Exception as e:
+                    fallback_err = str(e)
+                else:
+                    fallback_err = str(r.get("error") or "")
+            else:
+                fallback_err = ""
+            chime = generate_test_tone_wav(duration_sec=0.45)
+            self.voice.set_tts_speaking(True)
+            try:
+                pr = self.audio_out.play_wav_bytes(chime, device=eff_dev, volume=eff_vol, wait=True)
+            finally:
+                self.voice.set_tts_speaking(False, cooldown_sec=0.5)
+            out = {"ok": bool(pr.get("ok")), "mode": "tone", **pr}
+            if fallback_err:
+                out["tts_fallback_reason"] = fallback_err
+            return out
+
+        if act != "set":
+            return {"ok": False, "error": f"Unknown audio_config action '{action}' (use status/set/probe_inputs/test_output)"}
+
+        def _validate_match(req: str, catalog: list[dict[str, Any]], kind_label: str) -> tuple[bool, str, str]:
+            """Resolve req against live device catalog if non-empty; return (ok, canonical_or_req, error)."""
+            if not req or not catalog:
+                return True, req, ""
+            if req.isdigit():
+                idx = int(req)
+                for d in catalog:
+                    if int(d.get("id", -1)) == idx:
+                        return True, str(d.get("name") or req), ""
+                avail = ", ".join(f"[{d['id']}] {d['name']}" for d in catalog[:10])
+                return False, "", f"{kind_label} index {idx} not found. Available: {avail}"
+            low = req.lower()
+            for d in catalog:
+                name = str(d.get("name") or "")
+                if low in name.lower():
+                    return True, name, ""
+            avail = ", ".join(f"[{d['id']}] {d['name']}" for d in catalog[:10])
+            return False, "", f"{kind_label} '{req}' not found. Available: {avail}"
+
+        new_cfg = self.cfg
+        changed: dict[str, Any] = {}
+        mic_changed = False
+        lb_changed = False
+
+        if output_device is not None:
+            req = _norm_dev(output_device)
+            ok, resolved, err = _validate_match(req, self.audio_out.list_output_devices(), "Output device")
+            if not ok:
+                return {"ok": False, "error": err}
+            new_cfg = patch_config_key(new_cfg, "tts.default_device", resolved)
+            changed["output_device"] = resolved or "default"
+
+        if output_volume is not None:
+            vol = float(output_volume)
+            if vol < 0.0 or vol > 2.0:
+                return {"ok": False, "error": "output_volume must be between 0.0 and 2.0"}
+            new_cfg = patch_config_key(new_cfg, "tts.default_volume", round(vol, 3))
+            changed["output_volume"] = round(vol, 3)
+
+        if input_device is not None:
+            req = _norm_dev(input_device)
+            ok, resolved, err = _validate_match(req, self.audio_in.list_input_devices(), "Input device")
+            if not ok:
+                return {"ok": False, "error": err}
+            new_cfg = patch_config_key(new_cfg, "asr.default_input_device", resolved)
+            changed["input_device"] = resolved or "default"
+            mic_changed = True
+
+        if voice_input_device is not None:
+            req = _norm_dev(voice_input_device)
+            ok, resolved, err = _validate_match(req, self.audio_in.list_input_devices(), "Voice input device")
+            if not ok:
+                return {"ok": False, "error": err}
+            new_cfg = patch_config_key(new_cfg, "voice.input_device", resolved)
+            changed["voice_input_device"] = resolved or "(inherit)"
+            mic_changed = True
+
+        if loopback_device is not None:
+            req = _norm_dev(loopback_device)
+            ok, resolved, err = _validate_match(req, self.av.list_wasapi_render_devices(), "Loopback device")
+            if not ok:
+                return {"ok": False, "error": err}
+            new_cfg = patch_config_key(new_cfg, "asr.loopback_device", resolved)
+            changed["loopback_device"] = resolved or "default"
+            lb_changed = True
+
+        if not changed:
+            snap = _snapshot()
+            snap["changed"] = {}
+            snap["persisted"] = False
+            return snap
+
+        self.cfg = new_cfg
+        self.tool_ctx.cfg = new_cfg
+        self.agent.cfg = new_cfg
+        self.tts.apply_config(new_cfg)
+        self.asr.apply_config(new_cfg)
+        if mic_changed:
+            self.voice.apply_config(new_cfg)
+            self.voice.reload_input_device()
+        if lb_changed:
+            self.av.apply_config(new_cfg)
+
+        persisted = False
+        persist_err = ""
+        if persist:
+            try:
+                save_config(self.config_path, new_cfg)
+                if self.config_path.exists():
+                    self._cfg_mtime = self.config_path.stat().st_mtime
+                persisted = True
+            except Exception as e:
+                persist_err = str(e)
+
+        snap = _snapshot()
+        snap["changed"] = changed
+        snap["persisted"] = persisted
+        if persist_err:
+            snap["persist_error"] = persist_err
+        return snap
+
     def _on_voice_utterance_bg(self, utt: VoiceUtterance) -> None:
         import base64 as _b64
 
@@ -2294,6 +2573,64 @@ class SkyboardController:
                 self.overlay.show_transient_toast(f"✓ 已绑定 DSH 会话: {title_found or arg[:16]}", f"ID: {arg} · 现在可用 /dsh 实时通信")
             else:
                 self.overlay.show_transient_toast(f"绑定失败: {str(res.get('error') or '')[:60]}", "")
+            return
+        if low == "/audio" or low.startswith("/audio "):
+            arg = text[6:].strip()
+            parts = arg.split(None, 1) if arg else []
+            sub = parts[0].lower() if parts else "status"
+            val = parts[1].strip() if len(parts) > 1 else ""
+            if sub in ("status", "list"):
+                res = self.manage_audio_config(action="status")
+                act = res.get("active") or {}
+                out_lines = [f"  [{d['id']}] {d['name']}" for d in (res.get("outputs") or [])[:12]]
+                in_lines = [f"  [{d['id']}] {d['name']}" for d in (res.get("inputs") or [])[:12]]
+                detail = (
+                    f"输出: `{act.get('output_device')}` (音量 {act.get('output_volume')})\n"
+                    f"输入: `{act.get('input_device')}` · 语音监听: `{act.get('voice_active_device')}`\n"
+                    f"回环: `{act.get('loopback_device')}` (实际 `{act.get('loopback_active_device') or '未就绪'}`)\n"
+                    f"\n输出设备:\n" + ("\n".join(out_lines) or "  (无)") +
+                    f"\n\n输入设备:\n" + ("\n".join(in_lines) or "  (无)") +
+                    "\n\n用法: `/audio out <设备>` · `/audio in <设备>` · `/audio loopback <设备>` · `/audio vol 1.0` · `/audio test [设备]`"
+                )
+                self._last_banner_title = "🔊 音频输入/输出/回环路由"
+                self._last_banner_detail = detail
+                self.overlay.set_present([], self._last_banner_title, detail, transient=False)
+                return
+            if sub == "test":
+                self.overlay.set_busy(f"🔊 正在向 {val or '默认输出'} 播放测试音...")
+
+                def _bg_test():
+                    r = self.manage_audio_config(action="test_output", device=val, tone_only=True)
+                    if r.get("ok"):
+                        self.sig.transient_toast.emit(f"✓ 试音完成 ({r.get('device') or 'default'})", "")
+                    else:
+                        self.sig.transient_toast.emit(f"⚠ 试音失败: {str(r.get('error') or '')[:60]}", "")
+
+                threading.Thread(target=_bg_test, daemon=True).start()
+                return
+            kwargs: dict[str, Any] = {"action": "set", "persist": True}
+            if sub in ("out", "output"):
+                kwargs["output_device"] = val or "default"
+            elif sub in ("in", "input", "mic"):
+                kwargs["input_device"] = val or "default"
+            elif sub in ("voice_in", "voice"):
+                kwargs["voice_input_device"] = val or "default"
+            elif sub in ("loopback", "lb"):
+                kwargs["loopback_device"] = val or "default"
+            elif sub in ("vol", "volume"):
+                try:
+                    kwargs["output_volume"] = float(val)
+                except Exception:
+                    self.overlay.show_transient_toast("用法: /audio vol <0.0..2.0>", "")
+                    return
+            else:
+                self.overlay.show_transient_toast("用法: /audio [status|out|in|voice_in|loopback|vol|test] <值>", "")
+                return
+            res = self.manage_audio_config(**kwargs)
+            if res.get("ok"):
+                self.overlay.show_transient_toast("✓ 音频路由已热切换", str(res.get("changed")))
+            else:
+                self.overlay.show_transient_toast(f"⚠ 切换失败: {str(res.get('error') or '')[:64]}", "")
             return
         if low.startswith("/wake"):
             arg = text[5:].strip().lower()
