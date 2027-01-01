@@ -58,6 +58,9 @@ SYSTEM_PROMPT = """你是运行在用户 Windows 桌面上的轻量活副驾驶 
 - 收集流会自动把连贯变化打包成过程轨迹宫格（最多 2 版 5×5）与时间线；需要重点紧盯屏幕 1~4 处局部变化时，调 `watch_focus(foci=[{x, y, radius, weight, half_life_sec}])` 投入连续高斯注意力波；需要组合预测注意力积木（`attention_boost` 注视增敏 / `heartbeat` 定时唤醒 / `total_change` 总变动 / `change_rate` 变动速率 / `suppress_region(max_rate)` 预测速率带抑制 / `suppress_while_text` 文字条件抑制）或切换默认配方时，调 `watch_blocks(...)`；也可用 `watch_ambient` / `watch_mute` 抑噪。
 - 需要等待特定字样在指定位置出现或消失（如“锁附完成”出现、“加载中”消失）或等待页面变化/停稳时，调 `wait_screen(text="...", gone=false|true, region=[x1,y1,x2,y2] 或 near=[x,y], radius=120)` 或 `wait_screen(mode="change"|"settle"|"window")`，绝不死等；图片/监控大屏无 UIA 时可用 `find_text` 离线 OCR 拿精确坐标。
 - 需要看现实环境时按需调 `camera_snap`（拍完即释放摄像头，不长驻占用）；需要听麦克风或事后回听最近电脑系统声音（如会议发言）时调 `listen(source="mic"|"loopback")`（`audio_inputs` 可查设备）；需要通过扬声器或虚拟通道发声时调 `speak` / `play_audio`（可先用 `audio_devices` 选设备并控制 `volume`）。
+- **语音出声与音频注意力积木（`voice_blocks`）**：
+  - 当每轮观察里提示 `speak_mode=auto`（默认开启）时，允许你按场景**自主决定是否出声**：比如用户语音提问、重要提醒、简短口语答复时，可调 `speak(text="简短自然口语")` 开口说；遇到长表格/代码/静默浏览/不适合打扰时，可直接不出声只用 `draw_overlay`。当提示 `speak_mode=off` 时默认静默。
+  - 你可随时主动调用 `voice_blocks` 调整 `speak_mode` / `audio_passthrough`，并在默认底盘（`layer="base"`）之上动态叠加（`layer="overlay"`，带 `ttl_s` / `once` 自动退回）音频预测积木：如临时监听任务触发词或打断词（`action="wake"|"interrupt"|"stop"`）、调大/收紧话毕停顿容忍间隔（`audio_end_of_turn`）、提问后开启一次性免唤醒追问（`audio_attention_boost`）或临时静音抑制（`audio_suppress`）。
 
 【长期记忆与自我演化】
 - 遇到跨会话目标、重要约定或长任务进度，用 `memory_record` 记入意图树/记忆库。
@@ -238,6 +241,7 @@ class SkyboardAgent:
         storyboard_b64: str = "",
         storyboards: list[dict[str, str]] | None = None,
         user_audios: list[dict[str, str]] | None = None,
+        voice_hint: str = "",
     ) -> dict[str, Any]:
         ephemeral = event_type == "proactive_probe"
         saved_step_count = self.step_count
@@ -263,6 +267,8 @@ class SkyboardAgent:
             obs.append(f"[收集流累积变化时间线]\n{delta_timeline}")
         if av_summary:
             obs.append(f"[双流感知状态] {av_summary}")
+        if voice_hint:
+            obs.append(voice_hint)
         if uia_controls:
             obs.append("[前台窗口 UIA 控件精确坐标(0..1000)]\n" + "\n".join(f"  {x}" for x in uia_controls[:40]))
 

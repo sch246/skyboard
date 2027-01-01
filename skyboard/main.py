@@ -109,6 +109,7 @@ class _Signals(QObject):
     voice_state_changed = pyqtSignal(str, str)
     voice_result_ready = pyqtSignal(dict)
     voice_wake_rejected = pyqtSignal(str, str)
+    voice_interrupted = pyqtSignal(str, str)
 
 
 class _ToolRuntimeContext:
@@ -316,6 +317,35 @@ class _ToolRuntimeContext:
             return {"ok": True, **self.ctrl.av.get_attention_blocks_status()}
         return self.ctrl.av.configure_attention_blocks(preset=preset, add=add, remove=remove, clear=clear)
 
+    def voice_blocks(
+        self,
+        *,
+        preset: str = "",
+        layer: str = "overlay",
+        add: list[dict[str, Any]] | None = None,
+        remove: list[str] | None = None,
+        clear_overlays: bool = False,
+        speak_mode: str = "",
+        audio_passthrough: str = "",
+        silence_debounce_sec: float | None = None,
+        ttl_s: float | None = None,
+        persist: bool | None = None,
+        status: bool = False,
+    ) -> dict[str, Any]:
+        return self.ctrl.manage_voice_blocks(
+            preset=preset,
+            layer=layer,
+            add=add,
+            remove=remove,
+            clear_overlays=clear_overlays,
+            speak_mode=speak_mode,
+            audio_passthrough=audio_passthrough,
+            silence_debounce_sec=silence_debounce_sec,
+            ttl_s=ttl_s,
+            persist=persist,
+            status=status,
+        )
+
     def find_text(self, query: str = "", region: list[int] | None = None) -> dict[str, Any]:
         return self.ctrl.av.find_text_now(query=query, region=region, bgr=self.cur_bgr)
 
@@ -459,21 +489,29 @@ class _ToolRuntimeContext:
         save_path: str = "",
         play: bool = True,
     ) -> dict[str, Any]:
-        return self.ctrl.tts.speak(
-            text,
-            device=device,
-            volume=volume,
-            backend=backend,
-            voice=voice,
-            ref_audio_path=ref_audio_path,
-            prompt_text=prompt_text,
-            speed=speed,
-            text_lang=text_lang,
-            prompt_lang=prompt_lang,
-            wait=wait,
-            save_path=save_path,
-            play=play,
-        )
+        if play:
+            self.ctrl.voice.set_tts_speaking(True)
+        try:
+            res = self.ctrl.tts.speak(
+                text,
+                device=device,
+                volume=volume,
+                backend=backend,
+                voice=voice,
+                ref_audio_path=ref_audio_path,
+                prompt_text=prompt_text,
+                speed=speed,
+                text_lang=text_lang,
+                prompt_lang=prompt_lang,
+                wait=wait,
+                save_path=save_path,
+                play=play,
+            )
+        finally:
+            if play:
+                est_hold = 0.6 if wait else min(8.0, max(1.5, len(text or "") * 0.18 + 0.8))
+                self.ctrl.voice.set_tts_speaking(False, cooldown_sec=est_hold)
+        return res
 
     def play_audio(
         self,
@@ -559,6 +597,7 @@ class SkyboardController:
             on_utterance=self._on_voice_utterance_bg,
             on_state_changed=lambda st, d: self.sig.voice_state_changed.emit(st, d),
             on_wake_rejected=lambda kw, reason: self.sig.voice_wake_rejected.emit(kw, reason),
+            on_interrupt=lambda kw, blk_name: self.sig.voice_interrupted.emit(kw, blk_name),
         )
         self._voice_stop_on_release: bool = False
         self._pending_palette_audios: list[dict[str, str]] = []
@@ -721,6 +760,7 @@ class SkyboardController:
         self.sig.voice_state_changed.connect(self._on_voice_state_changed)
         self.sig.voice_result_ready.connect(self._on_voice_result_ready)
         self.sig.voice_wake_rejected.connect(self._on_voice_wake_rejected)
+        self.sig.voice_interrupted.connect(self._on_voice_interrupted)
 
     def _load_input_history(self) -> list[dict[str, Any]]:
         """Load append-only JSONL rich command/prompt history (auto-migrating legacy JSON if present)."""
@@ -1497,8 +1537,11 @@ class SkyboardController:
 
     def on_double_rctrl(self) -> None:
         if self.summon_open:
-            # 2nd Double-tap Right Ctrl submits immediately (even if user switched window to operate!)
-            self.palette.trigger_submit()
+            mode = str((self.cfg.get("hotkey") or {}).get("summon_when_open") or "close").strip().lower()
+            if mode == "submit":
+                self.palette.trigger_submit()
+            else:
+                self.cancel_summon()
         else:
             self.open_summon()
 
@@ -1715,6 +1758,102 @@ class SkyboardController:
     def _on_voice_wake_rejected(self, keyword: str, reason: str) -> None:
         print(f"[Voice] wake '{keyword}' rejected by voiceprint gate: {reason}", flush=True)
 
+    def _on_voice_interrupted(self, keyword: str, block_name: str) -> None:
+        print(f"[Voice] interrupt keyword '{keyword}' fired by block '{block_name}'", flush=True)
+        self.req_gen += 1
+        try:
+            self.audio_out.stop()
+        except Exception:
+            pass
+        self.voice.set_tts_speaking(False, cooldown_sec=0.1)
+        self.overlay.show_transient_toast(f"✋ 听到打断词「{keyword}」", "已停止当前播报/动作")
+
+    def manage_voice_blocks(
+        self,
+        *,
+        preset: str = "",
+        layer: str = "overlay",
+        add: list[dict[str, Any]] | None = None,
+        remove: list[str] | None = None,
+        clear_overlays: bool = False,
+        speak_mode: str = "",
+        audio_passthrough: str = "",
+        silence_debounce_sec: float | None = None,
+        ttl_s: float | None = None,
+        persist: bool | None = None,
+        status: bool = False,
+    ) -> dict[str, Any]:
+        vc = self.cfg.get("voice") or {}
+        if (
+            status
+            and not preset
+            and not add
+            and not remove
+            and not clear_overlays
+            and not speak_mode
+            and not audio_passthrough
+            and silence_debounce_sec is None
+        ):
+            st = self.voice.status()
+            st["speak_mode"] = str(vc.get("speak_mode") or "auto")
+            st["audio_passthrough"] = str(vc.get("audio_passthrough") or "auto")
+            return {"ok": True, **st}
+
+        add_list = list(add or [])
+        target_layer = "base" if str(layer or "overlay").strip().lower() == "base" else "overlay"
+        if silence_debounce_sec is not None:
+            eot_spec: dict[str, Any] = {
+                "kind": "audio_end_of_turn",
+                "name": "end_of_turn" if target_layer == "base" else "eot_override",
+                "enabled": True,
+                "silence_debounce_sec": float(silence_debounce_sec),
+            }
+            if target_layer == "overlay" and ttl_s is not None:
+                eot_spec["ttl_s"] = float(ttl_s)
+            add_list.append(eot_spec)
+
+        cfg_changed = False
+        new_cfg = self.cfg
+        if speak_mode:
+            sm = speak_mode.strip().lower()
+            if sm not in ("auto", "always", "off"):
+                return {"ok": False, "error": f"Invalid speak_mode '{speak_mode}' (use auto/always/off)"}
+            new_cfg = patch_config_key(new_cfg, "voice.speak_mode", sm)
+            cfg_changed = True
+        if audio_passthrough:
+            ap = audio_passthrough.strip().lower()
+            if ap not in ("auto", "always", "off"):
+                return {"ok": False, "error": f"Invalid audio_passthrough '{audio_passthrough}' (use auto/always/off)"}
+            new_cfg = patch_config_key(new_cfg, "voice.audio_passthrough", ap)
+            cfg_changed = True
+
+        st = self.voice.manage_blocks(
+            preset=preset,
+            add=add_list,
+            remove=remove,
+            clear_overlays=clear_overlays,
+            layer=target_layer,
+        )
+
+        base_mutated = bool(preset or (target_layer == "base" and (add_list or remove)))
+        should_persist = bool(persist) if persist is not None else (base_mutated or cfg_changed)
+        if base_mutated:
+            new_cfg = patch_config_key(new_cfg, "voice.attention_blocks", self.voice.export_block_specs())
+        if cfg_changed or base_mutated:
+            self.cfg = new_cfg
+            self.tool_ctx.cfg = new_cfg
+            self.agent.cfg = new_cfg
+            if should_persist:
+                try:
+                    save_config(self.config_path, new_cfg)
+                except Exception as e:
+                    st["persist_error"] = str(e)
+        vc_now = self.cfg.get("voice") or {}
+        st["speak_mode"] = str(vc_now.get("speak_mode") or "auto")
+        st["audio_passthrough"] = str(vc_now.get("audio_passthrough") or "auto")
+        st["persisted"] = bool(should_persist and (cfg_changed or base_mutated))
+        return {"ok": True, **st}
+
     def _on_voice_utterance_bg(self, utt: VoiceUtterance) -> None:
         import base64 as _b64
 
@@ -1768,6 +1907,12 @@ class SkyboardController:
                 self._pending_palette_audios.extend(audios)
             if text:
                 self.palette.append_voice_text(text)
+            elif audios:
+                tot_s = float(payload.get("duration_sec") or 0.0)
+                cnt = len(self._pending_palette_audios)
+                self.palette.status_label.setText(
+                    f"🎤 已附带原声 {tot_s:.1f}s (共{cnt}段) · 按 Enter 直接发给 {self.agent.provider_name}，或继续补文字/圈画"
+                )
             if bool(vc.get("auto_submit_palette", False)):
                 self.palette.trigger_submit()
             return
@@ -1844,6 +1989,7 @@ class SkyboardController:
         self.av.set_summon_open(False)
         if self.voice.is_capturing():
             self.voice.cancel_capture()
+        pending_audios = list(self._pending_palette_audios)
         self._pending_palette_audios = []
         self.catcher.deactivate_catcher()
         strokes = [list(s) for s in self.overlay.user_strokes]
@@ -2234,15 +2380,14 @@ class SkyboardController:
         # Implicit supervision: manual summon shortly after a DROP/HOLD -> FALSE_NEGATIVE + user sketch bbox as spatial attention GT!
         self.telemetry.record_manual_summon_feedback(stroke_boxes=stroke_boxes, user_text=text)
 
-        pending_audios = list(self._pending_palette_audios)
-        self._pending_palette_audios = []
         if not text and not strokes and not pending_audios:
             self._start_turn("manual_next", "", bgr, cur_hwnd, cur_title, [], delta_timeline=delta_tl, storyboards=sb_sheets)
         else:
             ev = "steer" if self.agent.step_count > 0 else "prompt"
+            eff_text = text or ("（用户通过原生语音提问，请直接听取附带音频并回应）" if pending_audios else "")
             self._start_turn(
                 ev,
-                text,
+                eff_text,
                 bgr,
                 cur_hwnd,
                 cur_title,
@@ -2494,6 +2639,16 @@ class SkyboardController:
                     nb64, _ = encode_model_frame(nb, active_rect=nr)
                     return nb64, nt, nr, nu
 
+                vc_now = self.cfg.get("voice") or {}
+                sm = str(vc_now.get("speak_mode") or "auto").strip().lower()
+                src_tag = "语音输入" if voice_origin else "文字/画面触发"
+                if sm == "off":
+                    v_hint = f"[语音策略] speak_mode=off（当前静音，除非用户明确要求朗读否则不要调用 speak；来源={src_tag}）"
+                elif sm == "always":
+                    v_hint = f"[语音策略] speak_mode=always（允许并鼓励简洁口语回应，可主动调用 speak；来源={src_tag}）"
+                else:
+                    v_hint = f"[语音策略] speak_mode=auto（允许出声：你可根据场景自主决定是否调用 speak 简短开口回应，不适合出声时直接静默文字回复；来源={src_tag}）"
+
                 with self._agent_lock:
                     res = self.agent.run_turn(
                         event_type=event_type,
@@ -2509,6 +2664,7 @@ class SkyboardController:
                         storyboard_b64=storyboard_b64,
                         storyboards=storyboards,
                         user_audios=user_audios,
+                        voice_hint=v_hint,
                         tool_ctx=self.tool_ctx,
                         on_status=None if silent_busy else (lambda s: self.sig.busy_changed.emit(gen, s)),
                         refresh_screen_cb=_refresh,
@@ -2571,13 +2727,17 @@ class SkyboardController:
             flush=True,
         )
         self.voice.note_reply_finished()
-        if res.get("_voice_origin") and bool((self.cfg.get("voice") or {}).get("speak_reply", False)) and ov.top_toast.strip():
+        sm_done = str((self.cfg.get("voice") or {}).get("speak_mode") or "auto").strip().lower()
+        already_spoke = "speak" in (res.get("tools_used") or [])
+        if res.get("_voice_origin") and sm_done == "always" and not already_spoke and ov.top_toast.strip():
             say_txt = ov.top_toast.strip()
-            threading.Thread(
-                target=lambda: self.tts.speak(say_txt, wait=False),
-                name="skyboard-voice-reply-tts",
-                daemon=True,
-            ).start()
+            def _bg_speak():
+                self.voice.set_tts_speaking(True)
+                try:
+                    self.tts.speak(say_txt, wait=True)
+                finally:
+                    self.voice.set_tts_speaking(False, cooldown_sec=0.6)
+            threading.Thread(target=_bg_speak, name="skyboard-voice-reply-tts", daemon=True).start()
         linger_sec = float((self.cfg.get("general") or {}).get("reply_linger_sec", 0) or 0)
         if linger_sec > 0:
             self.overlay.set_present(ov.annotations, banner, sub, transient=True, fade_sec=linger_sec)

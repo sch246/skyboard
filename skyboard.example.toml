@@ -19,6 +19,7 @@ default_arrow_color = "#FF453A"     # default hand-drawn marker ink color
 
 [hotkey]
 summon = "ctrl+space"               # Ctrl+Space opens Summon/Sketch mode (automatically yields Right Ctrl when voice uses rctrl+space)
+summon_when_open = "close"          # "close" = pressing Ctrl+Space again closes palette cleanly; "submit" = trigger submit
 voice = "rctrl+space"               # Right Ctrl+Space: hold to talk (release sends) OR quick-tap to toggle (VAD auto-stop)
 panic = "double_rshift"             # double-tap Right Shift clears overlay (never collides with DSH Esc or Win Ctrl+Esc!)
 double_tap_window_ms = 420
@@ -136,7 +137,7 @@ auto_submit_desktop = true     # direct desktop voice wake/hotkey submits immedi
 auto_submit_palette = false    # inside open palette, append to input box so you can sketch before Enter
 max_record_sec = 30.0
 utterance_merge_sec = 0.0      # optional extra async continuation merge window after EOT debounce
-speak_reply = false            # speak concise replies via [tts] for voice-initiated turns
+speak_mode = "auto"            # "auto" (default ON: model decides whether to speak or stay silent) | "always" (fallback TTS on voice turns) | "off" (muted)
 audio_passthrough = "auto"     # "off" | "auto" (scene/intent-aware) | "always" when provider supports_audio=true
 kws_model_dir = ""             # auto-discovers state/models/kws/ (sherpa-onnx zipformer KWS)
 voiceprint_model_path = ""     # auto-discovers state/models/speaker/*.onnx (3D-Speaker CPU embedding)

@@ -15,6 +15,7 @@ dependencies = [
     "numpy>=1.26",
     "pywin32>=306; sys_platform == 'win32'",
     "tomli-w>=1.0",
+    "urllib3>=2.0",
 ]
 
 [project.scripts]

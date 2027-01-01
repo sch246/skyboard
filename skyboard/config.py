@@ -34,6 +34,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "hotkey": {
         "summon": "ctrl+space",
+        "summon_when_open": "close",
         "voice": "rctrl+space",
         "panic": "double_rshift",
         "double_tap_window_ms": 420,
@@ -150,7 +151,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "auto_submit_palette": False,
         "max_record_sec": 30.0,
         "utterance_merge_sec": 0.0,
-        "speak_reply": False,
+        "speak_mode": "auto",
         "audio_passthrough": "auto",
         "kws_model_dir": "",
         "voiceprint_model_path": "",
@@ -224,6 +225,9 @@ def load_config(path: Path) -> dict[str, Any]:
         hk["double_tap_window_ms"] = hk["double_rctrl_window_ms"]
     if "auto_watch" in (raw.get("general") or {}) and "auto_watch" not in (raw.get("perception") or {}):
         merged.setdefault("perception", {})["auto_watch"] = bool(raw["general"]["auto_watch"])
+    raw_vc = raw.get("voice") or {}
+    if "speak_reply" in raw_vc and "speak_mode" not in raw_vc:
+        merged.setdefault("voice", {})["speak_mode"] = "always" if bool(raw_vc.get("speak_reply")) else "auto"
     return merged
 
 
@@ -276,11 +280,20 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
         if isinstance(poll, bool) or not isinstance(poll, (int, float)) or poll < 0 or poll > 600:
             errs.append("dsh_bridge.mailbox_poll_sec must be between 0 and 600")
 
+    hk = cfg.get("hotkey")
+    if isinstance(hk, dict):
+        swo = str(hk.get("summon_when_open") or "close").strip().lower()
+        if swo not in ("close", "submit"):
+            errs.append("hotkey.summon_when_open must be 'close' or 'submit'")
+
     vc = cfg.get("voice")
     if isinstance(vc, dict):
         hm = str(vc.get("hotkey_mode") or "hybrid").strip().lower()
         if hm not in ("hybrid", "hold", "toggle"):
             errs.append("voice.hotkey_mode must be 'hybrid', 'hold', or 'toggle'")
+        sm = str(vc.get("speak_mode") or "auto").strip().lower()
+        if sm not in ("auto", "always", "off"):
+            errs.append("voice.speak_mode must be 'auto', 'always', or 'off'")
         ap = str(vc.get("audio_passthrough") or "auto").strip().lower()
         if ap not in ("off", "auto", "always"):
             errs.append("voice.audio_passthrough must be 'off', 'auto', or 'always'")

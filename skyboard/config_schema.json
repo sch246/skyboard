@@ -15,8 +15,8 @@
       "key": "hotkey.summon",
       "group": "hotkey",
       "type": "hotkey",
-      "label": "召唤 / 双向画笔 / 二次提交",
-      "description": "空态触发打开召唤栏并进入画笔态；召唤态下再次触发直接提交。若语音键占用了右 Ctrl+Space，Ctrl+Space 自动只响应左 Ctrl。",
+      "label": "召唤 / 双向画笔开关",
+      "description": "空态触发打开召唤栏并进入画笔态；默认打开态再次按下直接关闭（不误提交）。若语音键占用了右 Ctrl+Space，Ctrl+Space 自动只响应左 Ctrl。",
       "default": "ctrl+space",
       "presets": [
         { "value": "ctrl+space", "label": "Ctrl + Space" },
@@ -25,6 +25,18 @@
         { "value": "double_rctrl", "label": "双击右 Ctrl" },
         { "value": "double_ralt", "label": "双击右 Alt" },
         { "value": "f8", "label": "F8" }
+      ]
+    },
+    {
+      "key": "hotkey.summon_when_open",
+      "group": "hotkey",
+      "type": "enum",
+      "label": "召唤栏打开时再按召唤键的行为",
+      "description": "默认 close：再按一次 Ctrl+Space 直接收起关闭，不意外触发空提交；若习惯旧版双击提交可改为 submit。",
+      "default": "close",
+      "options": [
+        { "value": "close", "label": "close（直接关闭，不触发提交）" },
+        { "value": "submit", "label": "submit（立刻提交当前内容）" }
       ]
     },
     {
@@ -143,12 +155,17 @@
       ]
     },
     {
-      "key": "voice.speak_reply",
+      "key": "voice.speak_mode",
       "group": "voice",
-      "type": "bool",
-      "label": "语音提问后自动 TTS 播报简短回复",
-      "description": "开启后，通过语音发起的轮次会自动调用 [tts] 后端朗读回复摘要。",
-      "default": false
+      "type": "enum",
+      "label": "语音出声策略 (Agent 也可主动调整)",
+      "description": "默认 auto（开启）：提示模型当前允许调用 speak 简短开口回应，模型也可视场景静默只出文字；always 会在语音轮次兜底自动朗读；off 为静音模式。",
+      "default": "auto",
+      "options": [
+        { "value": "auto", "label": "auto（默认开，模型自主决定是否出声）" },
+        { "value": "always", "label": "always（语音轮次未调用 speak 时自动兜底朗读）" },
+        { "value": "off", "label": "off（静音，仅用户明确要求时才出声）" }
+      ]
     },
     {
       "key": "voice.utterance_merge_sec",

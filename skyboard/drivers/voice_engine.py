@@ -264,7 +264,7 @@ class AudioAttentionBlock:
 
 
 class AudioWakeWordBlock(AudioAttentionBlock):
-    """Keyword-spotting reinforcer block (e.g. phrases=['哈基米'] or any user phrases)."""
+    """Keyword-spotting block supporting wake, barge-in interrupt, and early stop-listening actions."""
 
     kind = "audio_wake_word"
     polarity = "reinforce"
@@ -273,10 +273,12 @@ class AudioWakeWordBlock(AudioAttentionBlock):
         self,
         phrases: list[str] | None = None,
         *,
+        action: str = "wake",  # "wake" | "interrupt" | "stop"
         enabled: bool = True,
         cooldown_s: float = 1.8,
         boost_score: float = 1.5,
         threshold: float = 0.25,
+        require_voiceprint: bool | None = None,
         ttl_s: float | None = None,
         once: bool = False,
         name: str = "wake_word",
@@ -284,9 +286,12 @@ class AudioWakeWordBlock(AudioAttentionBlock):
         super().__init__(name=name, enabled=enabled, ttl_s=ttl_s, once=once)
         clean = [str(p).strip() for p in (phrases if phrases is not None else ["哈基米"]) if str(p).strip()]
         self.phrases: list[str] = clean
+        act = str(action or "wake").strip().lower()
+        self.action: str = act if act in ("wake", "interrupt", "stop") else "wake"
         self.cooldown_s = max(0.2, float(cooldown_s))
         self.boost_score = float(boost_score)
         self.threshold = max(0.05, min(0.99, float(threshold)))
+        self.require_voiceprint: bool | None = None if require_voiceprint is None else bool(require_voiceprint)
         self._last_fire: float = 0.0
 
     def can_fire(self, now: float) -> bool:
@@ -297,7 +302,7 @@ class AudioWakeWordBlock(AudioAttentionBlock):
         self.fired_count += 1
         if self.once:
             self.active = False
-        detail = {"keyword": keyword, "phrases": list(self.phrases)}
+        detail = {"keyword": keyword, "action": self.action, "phrases": list(self.phrases)}
         if extra:
             detail.update(extra)
         return AudioBlockTrigger(ts=now, block=self.name, kind=self.kind, detail=detail)
@@ -307,11 +312,14 @@ class AudioWakeWordBlock(AudioAttentionBlock):
         d.update(
             {
                 "phrases": list(self.phrases),
+                "action": self.action,
                 "cooldown_s": self.cooldown_s,
                 "boost_score": self.boost_score,
                 "threshold": self.threshold,
             }
         )
+        if self.require_voiceprint is not None:
+            d["require_voiceprint"] = self.require_voiceprint
         return d
 
 
@@ -388,7 +396,7 @@ class AudioVoiceprintGateBlock(AudioAttentionBlock):
 
 
 class AudioEndOfTurnBlock(AudioAttentionBlock):
-    """Modulator block controlling utterance silence debounce & pluggable EOT prediction."""
+    """Modulator block controlling utterance silence debounce, continuation tolerance & EOT prediction."""
 
     kind = "audio_end_of_turn"
     polarity = "modulate"
@@ -401,13 +409,23 @@ class AudioEndOfTurnBlock(AudioAttentionBlock):
         min_speech_sec: float = 0.25,
         vad_threshold: float = 0.012,
         adaptive: bool = True,
+        max_record_sec: float | None = None,
+        no_speech_timeout_sec: float | None = None,
+        continue_on_rising_energy: bool = True,
+        ttl_s: float | None = None,
+        once: bool = False,
         name: str = "end_of_turn",
     ):
-        super().__init__(name=name, enabled=enabled)
-        self.silence_debounce_sec = max(0.25, min(4.0, float(silence_debounce_sec)))
+        super().__init__(name=name, enabled=enabled, ttl_s=ttl_s, once=once)
+        self.silence_debounce_sec = max(0.25, min(5.0, float(silence_debounce_sec)))
         self.min_speech_sec = max(0.08, min(3.0, float(min_speech_sec)))
         self.vad_threshold = max(0.001, min(0.5, float(vad_threshold)))
         self.adaptive = bool(adaptive)
+        self.max_record_sec = None if max_record_sec is None else max(2.0, min(120.0, float(max_record_sec)))
+        self.no_speech_timeout_sec = (
+            None if no_speech_timeout_sec is None else max(1.5, min(30.0, float(no_speech_timeout_sec)))
+        )
+        self.continue_on_rising_energy = bool(continue_on_rising_energy)
 
     def to_spec(self) -> dict[str, Any]:
         d = super().to_spec()
@@ -417,8 +435,39 @@ class AudioEndOfTurnBlock(AudioAttentionBlock):
                 "min_speech_sec": self.min_speech_sec,
                 "vad_threshold": self.vad_threshold,
                 "adaptive": self.adaptive,
+                "continue_on_rising_energy": self.continue_on_rising_energy,
             }
         )
+        if self.max_record_sec is not None:
+            d["max_record_sec"] = self.max_record_sec
+        if self.no_speech_timeout_sec is not None:
+            d["no_speech_timeout_sec"] = self.no_speech_timeout_sec
+        return d
+
+
+class AudioSuppressBlock(AudioAttentionBlock):
+    """Inhibitory block that temporarily suppresses passive wake/followup/energy triggers."""
+
+    kind = "audio_suppress"
+    polarity = "suppress"
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = True,
+        allow_interrupt: bool = True,
+        reason: str = "",
+        ttl_s: float | None = None,
+        once: bool = False,
+        name: str = "audio_suppress",
+    ):
+        super().__init__(name=name, enabled=enabled, ttl_s=ttl_s, once=once)
+        self.allow_interrupt = bool(allow_interrupt)
+        self.reason = str(reason or "").strip()
+
+    def to_spec(self) -> dict[str, Any]:
+        d = super().to_spec()
+        d.update({"allow_interrupt": self.allow_interrupt, "reason": self.reason})
         return d
 
 
@@ -435,9 +484,11 @@ class AudioAttentionBoostBlock(AudioAttentionBlock):
         gain: float = 1.6,
         half_life_s: float = 12.0,
         allow_followup_without_wake: bool = False,
+        ttl_s: float | None = None,
+        once: bool = False,
         name: str = "audio_attention_boost",
     ):
-        super().__init__(name=name, enabled=enabled)
+        super().__init__(name=name, enabled=enabled, ttl_s=ttl_s, once=once)
         self.gain = max(1.0, float(gain))
         self.half_life_s = max(0.5, float(half_life_s))
         self.allow_followup_without_wake = bool(allow_followup_without_wake)
@@ -527,19 +578,28 @@ def build_audio_attention_block(spec: dict[str, Any]) -> AudioAttentionBlock:
     ttl_s = float(spec["ttl_s"]) if spec.get("ttl_s") is not None else None
     once = bool(spec.get("once", False))
 
-    if kind in ("audio_wake_word", "wake_word"):
+    if kind in ("audio_wake_word", "wake_word", "audio_barge_in", "barge_in", "interrupt_word", "stop_word"):
         phrases = spec.get("phrases")
         if isinstance(phrases, str):
             phrases = [x.strip() for x in re.split(r"[,，;\n]+", phrases) if x.strip()]
+        default_action = (
+            "interrupt"
+            if kind in ("audio_barge_in", "barge_in", "interrupt_word")
+            else ("stop" if kind == "stop_word" else "wake")
+        )
+        action = str(spec.get("action") or default_action).strip().lower()
+        req_vp = spec.get("require_voiceprint")
         return AudioWakeWordBlock(
-            phrases=list(phrases) if isinstance(phrases, list) else ["哈基米"],
+            phrases=list(phrases) if isinstance(phrases, list) else (["停", "等等"] if action == "interrupt" else ["哈基米"]),
+            action=action,
             enabled=enabled,
-            cooldown_s=float(spec.get("cooldown_s", 1.8)),
+            cooldown_s=float(spec.get("cooldown_s", 1.2 if action in ("interrupt", "stop") else 1.8)),
             boost_score=float(spec.get("boost_score", 1.5)),
             threshold=float(spec.get("threshold", 0.25)),
+            require_voiceprint=None if req_vp is None else bool(req_vp),
             ttl_s=ttl_s,
             once=once,
-            name=name or "wake_word",
+            name=name or (f"wake_{action}" if action != "wake" else "wake_word"),
         )
     if kind in ("audio_voiceprint_gate", "voiceprint_gate"):
         return AudioVoiceprintGateBlock(
@@ -555,6 +615,13 @@ def build_audio_attention_block(spec: dict[str, Any]) -> AudioAttentionBlock:
             min_speech_sec=float(spec.get("min_speech_sec", 0.25)),
             vad_threshold=float(spec.get("vad_threshold", 0.012)),
             adaptive=bool(spec.get("adaptive", True)),
+            max_record_sec=float(spec["max_record_sec"]) if spec.get("max_record_sec") is not None else None,
+            no_speech_timeout_sec=(
+                float(spec["no_speech_timeout_sec"]) if spec.get("no_speech_timeout_sec") is not None else None
+            ),
+            continue_on_rising_energy=bool(spec.get("continue_on_rising_energy", True)),
+            ttl_s=ttl_s,
+            once=once,
             name=name or "end_of_turn",
         )
     if kind in ("audio_attention_boost",):
@@ -563,6 +630,8 @@ def build_audio_attention_block(spec: dict[str, Any]) -> AudioAttentionBlock:
             gain=float(spec.get("gain", 1.6)),
             half_life_s=float(spec.get("half_life_s", spec.get("half_life_sec", 12.0))),
             allow_followup_without_wake=bool(spec.get("allow_followup_without_wake", False)),
+            ttl_s=ttl_s,
+            once=once,
             name=name or "audio_attention_boost",
         )
     if kind in ("audio_energy_spike", "energy_spike"):
@@ -574,6 +643,15 @@ def build_audio_attention_block(spec: dict[str, Any]) -> AudioAttentionBlock:
             ttl_s=ttl_s,
             once=once,
             name=name or "audio_energy_spike",
+        )
+    if kind in ("audio_suppress", "suppress_audio"):
+        return AudioSuppressBlock(
+            enabled=enabled,
+            allow_interrupt=bool(spec.get("allow_interrupt", True)),
+            reason=str(spec.get("reason") or ""),
+            ttl_s=ttl_s,
+            once=once,
+            name=name or "audio_suppress",
         )
     raise ValueError(f"unknown audio attention block kind {kind!r}")
 
@@ -592,7 +670,21 @@ def make_audio_attention_preset(name: str = "wake_default") -> list[AudioAttenti
             AudioWakeWordBlock(phrases=["哈基米"], enabled=True, name="wake_word"),
             AudioVoiceprintGateBlock(enabled=False, threshold=0.58, name="voiceprint_gate"),
             AudioEndOfTurnBlock(enabled=True, silence_debounce_sec=0.8, min_speech_sec=0.25, vad_threshold=0.012),
-            AudioAttentionBoostBlock(enabled=True, gain=1.6, half_life_s=10.0, allow_followup_without_wake=True),
+            AudioAttentionBoostBlock(enabled=True, gain=1.6, half_life_s=12.0, allow_followup_without_wake=True),
+        ]
+    if key == "dictation_relaxed":
+        return [
+            AudioWakeWordBlock(phrases=["哈基米"], enabled=True, name="wake_word"),
+            AudioVoiceprintGateBlock(enabled=False, threshold=0.58, name="voiceprint_gate"),
+            AudioEndOfTurnBlock(
+                enabled=True,
+                silence_debounce_sec=1.8,
+                min_speech_sec=0.25,
+                vad_threshold=0.011,
+                max_record_sec=60.0,
+                no_speech_timeout_sec=8.0,
+            ),
+            AudioAttentionBoostBlock(enabled=True, gain=1.5, half_life_s=18.0, allow_followup_without_wake=True),
         ]
     if key == "manual_only":
         return [
@@ -600,7 +692,9 @@ def make_audio_attention_preset(name: str = "wake_default") -> list[AudioAttenti
             AudioVoiceprintGateBlock(enabled=False, threshold=0.58, name="voiceprint_gate"),
             AudioEndOfTurnBlock(enabled=True, silence_debounce_sec=0.8, min_speech_sec=0.25, vad_threshold=0.012),
         ]
-    raise ValueError(f"unknown audio attention preset {name!r} (expected wake_default/wake_with_followup/manual_only)")
+    raise ValueError(
+        f"unknown audio attention preset {name!r} (expected wake_default/wake_with_followup/dictation_relaxed/manual_only)"
+    )
 
 
 def default_audio_attention_specs() -> list[dict[str, Any]]:
@@ -686,8 +780,11 @@ class StatisticalEotPredictor:
             if speech_sec < 0.9:
                 eff = max(0.35, base * 0.88)
             elif speech_sec > 3.5:
-                eff = min(3.0, base * 1.15)
-            eff = min(3.5, eff + self._barge_in_bias_sec)
+                eff = min(4.5, base * 1.15)
+            eff = min(5.0, eff + self._barge_in_bias_sec)
+        if block.continue_on_rising_energy and slope > (block.vad_threshold * 0.25):
+            # User energy is trending back up (mid-thought breath / restarting clause) -> hold slightly longer
+            eff = min(5.5, eff + 0.25)
 
         feats = {
             "speech_sec": round(speech_sec, 3),
@@ -697,11 +794,16 @@ class StatisticalEotPredictor:
             "barge_in_bias_sec": round(self._barge_in_bias_sec, 3),
         }
 
-        if total_sec >= max_record_sec:
+        eff_max_rec = block.max_record_sec if block.max_record_sec is not None else max_record_sec
+        eff_no_speech = (
+            block.no_speech_timeout_sec if block.no_speech_timeout_sec is not None else max(3.5, eff * 4.0)
+        )
+
+        if total_sec >= eff_max_rec:
             return EotDecision(True, eff, trailing_silence_sec, speech_sec, "max_duration", feats)
         if speech_sec >= block.min_speech_sec and trailing_silence_sec >= eff:
             return EotDecision(True, eff, trailing_silence_sec, speech_sec, "silence_debounce", feats)
-        if speech_sec <= 0.0 and total_sec >= max(3.5, eff * 4.0):
+        if speech_sec <= 0.0 and total_sec >= eff_no_speech:
             return EotDecision(True, eff, trailing_silence_sec, speech_sec, "no_speech_timeout", feats)
         return EotDecision(False, eff, trailing_silence_sec, speech_sec, "listening", feats)
 
@@ -1024,12 +1126,24 @@ class SherpaKwsBackend:
         self._keywords_file = root / "state" / "kws_keywords.txt"
 
     def configure(self, phrases: list[str], *, boost_score: float = 1.5, threshold: float = 0.25) -> None:
+        self.configure_specs([(p, boost_score, threshold) for p in phrases])
+
+    def configure_specs(self, items: list[tuple[str, float, float]]) -> None:
         tokens_path = self.model_dir / "tokens.txt"
-        lines = [
-            phrase_to_kws_line(p, boost_score=boost_score, threshold=threshold, tokens_path=tokens_path)
-            for p in phrases
-        ]
-        lines = [ln for ln in lines if ln]
+        lines: list[str] = []
+        seen: set[str] = set()
+        default_boost = 1.5
+        default_thresh = 0.25
+        for p, b_sc, th in items:
+            ps = str(p).strip()
+            if not ps or ps in seen:
+                continue
+            seen.add(ps)
+            default_boost = float(b_sc)
+            default_thresh = float(th)
+            ln = phrase_to_kws_line(ps, boost_score=float(b_sc), threshold=float(th), tokens_path=tokens_path)
+            if ln:
+                lines.append(ln)
         key = "\n".join(lines)
         if key == self._keywords_key and self._kws is not None:
             return
@@ -1050,8 +1164,8 @@ class SherpaKwsBackend:
             joiner=str(_pick_onnx(self.model_dir, "joiner")),
             num_threads=2,
             keywords_file=str(self._keywords_file),
-            keywords_score=float(boost_score),
-            keywords_threshold=float(threshold),
+            keywords_score=default_boost,
+            keywords_threshold=default_thresh,
             provider="cpu",
         )
         self._stream = self._kws.create_stream()
@@ -1153,6 +1267,7 @@ class VoiceDaemon:
         on_utterance: Callable[[VoiceUtterance], None] | None = None,
         on_state_changed: Callable[[str, str], None] | None = None,
         on_wake_rejected: Callable[[str, str], None] | None = None,
+        on_interrupt: Callable[[str, str], None] | None = None,
         kws_backend: Any = None,
         speaker_backend: Any = None,
         winmm_override: Any = None,
@@ -1162,18 +1277,22 @@ class VoiceDaemon:
         self.on_utterance = on_utterance
         self.on_state_changed = on_state_changed
         self.on_wake_rejected = on_wake_rejected
+        self.on_interrupt = on_interrupt
         self._kws_override = kws_backend
         self._speaker_override = speaker_backend
         self._winmm_override = winmm_override
 
         self._lock = threading.RLock()
-        self._blocks: list[AudioAttentionBlock] = []
+        self._base_blocks: list[AudioAttentionBlock] = []
+        self._overlay_blocks: list[AudioAttentionBlock] = []
         self._kws: Any = None
         self._kws_error: str = ""
         self._speaker: Any = None
         self._speaker_error: str = ""
         self._voiceprint: VoiceprintStore = VoiceprintStore(root / "state" / "voiceprint.json")
         self._eot = StatisticalEotPredictor(root / "state" / "voice_eot_stats.jsonl", log_enabled=True)
+        self._tts_speaking: bool = False
+        self._tts_mute_until: float = 0.0
 
         # Continuous/on-demand winmm thread management
         self._running = False
@@ -1242,29 +1361,80 @@ class VoiceDaemon:
                             built.append(build_audio_attention_block(spec))
                         except Exception:
                             continue
-                self._blocks = built or make_audio_attention_preset("wake_default")
+                self._base_blocks = built or make_audio_attention_preset("wake_default")
             else:
-                self._blocks = make_audio_attention_preset("wake_default")
+                self._base_blocks = make_audio_attention_preset("wake_default")
 
             self._sync_backends_locked()
             if self._running:
                 self._sync_stream_lifecycle_locked()
 
+    def _effective_blocks_locked(self) -> list[AudioAttentionBlock]:
+        """Return active base + dynamic overlay blocks (overlay entries come after base)."""
+        return [*self._base_blocks, *self._overlay_blocks]
+
+    def _prune_expired_locked(self, now: float) -> bool:
+        """Drop expired or consumed overlay/base blocks; returns True if KWS phrase set may have changed."""
+        changed = False
+        kept_base: list[AudioAttentionBlock] = []
+        for b in self._base_blocks:
+            if b.expired(now) or (b.once and not b.active):
+                changed = True
+            else:
+                kept_base.append(b)
+        self._base_blocks = kept_base
+
+        kept_ov: list[AudioAttentionBlock] = []
+        for b in self._overlay_blocks:
+            if b.expired(now) or (b.once and not b.active):
+                changed = True
+            else:
+                kept_ov.append(b)
+        self._overlay_blocks = kept_ov
+        if changed:
+            self._sync_backends_locked()
+            if self._running:
+                self._sync_stream_lifecycle_locked()
+        return changed
+
+    def _collect_kws_entries_locked(self) -> list[tuple[str, float, float, AudioWakeWordBlock]]:
+        """Merge active wake/interrupt/stop keyword blocks across base + dynamic overlays."""
+        # Priority on duplicate phrase: overlay > base, and interrupt > stop > wake
+        act_prio = {"wake": 0, "stop": 1, "interrupt": 2}
+        chosen: dict[str, tuple[int, int, str, float, float, AudioWakeWordBlock]] = {}
+        for layer_idx, blks in ((0, self._base_blocks), (1, self._overlay_blocks)):
+            for b in blks:
+                if not isinstance(b, AudioWakeWordBlock) or not b.enabled or not b.active:
+                    continue
+                for p in b.phrases:
+                    ps = p.strip()
+                    if not ps:
+                        continue
+                    key = (act_prio.get(b.action, 0), layer_idx)
+                    prev = chosen.get(ps)
+                    if prev is None or key >= (prev[0], prev[1]):
+                        chosen[ps] = (key[0], key[1], ps, b.boost_score, b.threshold, b)
+        return [(v[2], v[3], v[4], v[5]) for v in chosen.values()]
+
     def _sync_backends_locked(self) -> None:
         vc = self._voice_cfg()
-        wake_blk = self._get_wake_block_locked()
+        kws_entries = self._collect_kws_entries_locked()
         vp_blk = self._get_voiceprint_block_locked()
 
-        # Sync KWS backend
-        if wake_blk is not None and wake_blk.enabled and wake_blk.phrases:
+        # Sync KWS backend across ALL active wake/interrupt/stop blocks
+        if kws_entries:
+            specs = [(p, b_sc, th) for p, b_sc, th, _blk in kws_entries]
+            phrases = [p for p, _, _, _ in kws_entries]
             if self._kws_override is not None:
                 self._kws = self._kws_override
                 self._kws_error = ""
-                if hasattr(self._kws, "configure"):
+                if hasattr(self._kws, "configure_specs"):
+                    self._kws.configure_specs(specs)
+                elif hasattr(self._kws, "configure"):
                     self._kws.configure(
-                        wake_blk.phrases,
-                        boost_score=wake_blk.boost_score,
-                        threshold=wake_blk.threshold,
+                        phrases,
+                        boost_score=specs[0][1],
+                        threshold=specs[0][2],
                     )
             else:
                 mdir = _discover_kws_model_dir(self.root, str(vc.get("kws_model_dir") or ""))
@@ -1275,11 +1445,7 @@ class VoiceDaemon:
                     try:
                         if not isinstance(self._kws, SherpaKwsBackend) or self._kws.model_dir != mdir:
                             self._kws = SherpaKwsBackend(self.root, mdir, sample_rate=self.SAMPLE_RATE)
-                        self._kws.configure(
-                            wake_blk.phrases,
-                            boost_score=wake_blk.boost_score,
-                            threshold=wake_blk.threshold,
-                        )
+                        self._kws.configure_specs(specs)
                         self._kws_error = ""
                     except Exception as e:
                         self._kws = None
@@ -1316,40 +1482,72 @@ class VoiceDaemon:
             return None
 
     def _get_wake_block_locked(self) -> AudioWakeWordBlock | None:
-        for b in self._blocks:
-            if isinstance(b, AudioWakeWordBlock):
+        for b in self._base_blocks:
+            if isinstance(b, AudioWakeWordBlock) and b.action == "wake":
+                return b
+        for b in self._overlay_blocks:
+            if isinstance(b, AudioWakeWordBlock) and b.action == "wake" and b.enabled and b.active:
                 return b
         return None
 
     def _get_voiceprint_block_locked(self) -> AudioVoiceprintGateBlock | None:
-        for b in self._blocks:
+        # Latest active overlay voiceprint gate overrides base if present
+        for b in reversed(self._overlay_blocks):
+            if isinstance(b, AudioVoiceprintGateBlock) and b.active:
+                return b
+        for b in self._base_blocks:
             if isinstance(b, AudioVoiceprintGateBlock):
                 return b
         return None
 
     def _get_eot_block_locked(self) -> AudioEndOfTurnBlock:
-        for b in self._blocks:
-            if isinstance(b, AudioEndOfTurnBlock) and b.enabled:
+        # Latest enabled overlay EOT overrides base EOT dynamically
+        for b in reversed(self._overlay_blocks):
+            if isinstance(b, AudioEndOfTurnBlock) and b.enabled and b.active:
+                return b
+        for b in self._base_blocks:
+            if isinstance(b, AudioEndOfTurnBlock) and b.enabled and b.active:
                 return b
         return AudioEndOfTurnBlock()
 
     def _get_boost_block_locked(self) -> AudioAttentionBoostBlock | None:
-        for b in self._blocks:
-            if isinstance(b, AudioAttentionBoostBlock) and b.enabled:
+        # Prefer active overlay boost (e.g. one-shot followup after asking a question), else base
+        for b in reversed(self._overlay_blocks):
+            if isinstance(b, AudioAttentionBoostBlock) and b.enabled and b.active:
+                return b
+        for b in self._base_blocks:
+            if isinstance(b, AudioAttentionBoostBlock) and b.enabled and b.active:
                 return b
         return None
+
+    def _get_active_suppress_locked(self, now: float) -> tuple[bool, bool, str]:
+        """Return (suppressed, allow_interrupt, reason) across suppress blocks and TTS echo guard."""
+        if self._tts_speaking or now < self._tts_mute_until:
+            return True, True, "tts_echo_guard"
+        suppressed = False
+        allow_interrupt = True
+        reasons: list[str] = []
+        for b in self._effective_blocks_locked():
+            if isinstance(b, AudioSuppressBlock) and b.enabled and b.active:
+                suppressed = True
+                if not b.allow_interrupt:
+                    allow_interrupt = False
+                reasons.append(b.reason or b.name)
+        return suppressed, allow_interrupt, ",".join(reasons)
 
     def _needs_continuous_stream_locked(self) -> bool:
         if not bool(self._voice_cfg().get("enabled", True)):
             return False
         if self._capturing or self._enrolling:
             return True
-        for b in self._blocks:
+        for b in self._effective_blocks_locked():
             if not b.enabled or not b.active:
                 continue
             if isinstance(b, AudioWakeWordBlock) and b.phrases and self._kws is not None:
                 return True
             if isinstance(b, AudioEnergySpikeBlock):
+                return True
+            if isinstance(b, AudioAttentionBoostBlock) and b.allow_followup_without_wake:
                 return True
         return False
 
@@ -1500,38 +1698,112 @@ class VoiceDaemon:
         with self._lock:
             self._last_attention_ts = time.monotonic()
 
+    def set_tts_speaking(self, speaking: bool, *, cooldown_sec: float = 0.6) -> None:
+        """Inform VoiceDaemon when Skyboard itself is speaking via TTS to prevent self-echo triggers."""
+        now = time.monotonic()
+        with self._lock:
+            self._tts_speaking = bool(speaking)
+            if not speaking:
+                self._tts_mute_until = max(self._tts_mute_until, now + max(0.0, float(cooldown_sec)))
+
     def set_wake_enabled(self, enabled: bool) -> list[dict[str, Any]]:
         with self._lock:
-            blk = self._get_wake_block_locked()
+            blk = None
+            for b in self._base_blocks:
+                if isinstance(b, AudioWakeWordBlock) and b.action == "wake":
+                    blk = b
+                    break
             if blk is None:
                 blk = AudioWakeWordBlock(phrases=["哈基米"], enabled=enabled)
-                self._blocks.insert(0, blk)
+                self._base_blocks.insert(0, blk)
             else:
                 blk.enabled = bool(enabled)
             self._sync_backends_locked()
             if self._running:
                 self._sync_stream_lifecycle_locked()
-            return [b.to_spec() for b in self._blocks]
+            return [b.to_spec() for b in self._base_blocks]
 
     def set_attention_blocks(self, specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         built = [build_audio_attention_block(s) for s in specs if isinstance(s, dict)]
         with self._lock:
-            self._blocks = built
+            self._base_blocks = built
             self._sync_backends_locked()
             if self._running:
                 self._sync_stream_lifecycle_locked()
-            return [b.to_spec() for b in self._blocks]
+            return [b.to_spec() for b in self._base_blocks]
+
+    def manage_blocks(
+        self,
+        *,
+        preset: str = "",
+        add: list[dict[str, Any]] | None = None,
+        remove: list[str] | None = None,
+        clear_overlays: bool = False,
+        clear_base: bool = False,
+        layer: str = "overlay",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Manage Base (default) and Dynamic Overlay audio attention blocks cleanly at runtime."""
+        ts = time.monotonic() if now is None else float(now)
+        target_layer = "base" if str(layer or "overlay").strip().lower() == "base" else "overlay"
+        with self._lock:
+            self._prune_expired_locked(ts)
+            if preset:
+                self._base_blocks = make_audio_attention_preset(preset)
+            if clear_base:
+                self._base_blocks = []
+            if clear_overlays:
+                self._overlay_blocks = []
+            if remove:
+                rm_set = {str(x).strip() for x in remove if str(x).strip()}
+                if target_layer == "base":
+                    self._base_blocks = [b for b in self._base_blocks if b.name not in rm_set]
+                else:
+                    self._overlay_blocks = [b for b in self._overlay_blocks if b.name not in rm_set]
+            added_names: list[str] = []
+            if add:
+                target_list = self._base_blocks if target_layer == "base" else self._overlay_blocks
+                for spec in add:
+                    if not isinstance(spec, dict):
+                        continue
+                    blk = build_audio_attention_block(spec)
+                    if blk.ttl_s is not None:
+                        blk._armed_at = ts
+                    # Replace same-name block within the same layer so repeated agent updates stay clean
+                    target_list[:] = [b for b in target_list if b.name != blk.name]
+                    target_list.append(blk)
+                    added_names.append(blk.name)
+            self._sync_backends_locked()
+            if self._running:
+                self._sync_stream_lifecycle_locked()
+            st = self.status(now=ts)
+            st["added"] = added_names
+            st["layer"] = target_layer
+            return st
 
     def export_block_specs(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [b.to_spec() for b in self._blocks]
+            return [b.to_spec() for b in self._base_blocks]
 
-    def status(self) -> dict[str, Any]:
+    def export_overlay_specs(self) -> list[dict[str, Any]]:
         now = time.monotonic()
         with self._lock:
+            self._prune_expired_locked(now)
+            return [b.describe(now) for b in self._overlay_blocks]
+
+    def status(self, *, now: float | None = None) -> dict[str, Any]:
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            self._prune_expired_locked(ts)
             wake_blk = self._get_wake_block_locked()
             vp_blk = self._get_voiceprint_block_locked()
             eot_blk = self._get_eot_block_locked()
+            boost_blk = self._get_boost_block_locked()
+            kws_entries = self._collect_kws_entries_locked()
+            suppressed, allow_int, sup_reason = self._get_active_suppress_locked(ts)
+            wake_phrases = [p for p, _, _, b in kws_entries if b.action == "wake"]
+            interrupt_phrases = [p for p, _, _, b in kws_entries if b.action == "interrupt"]
+            stop_phrases = [p for p, _, _, b in kws_entries if b.action == "stop"]
             return {
                 "enabled": bool(self._voice_cfg().get("enabled", True)),
                 "stream_running": bool(self._stream_thread and self._stream_thread.is_alive()),
@@ -1539,8 +1811,14 @@ class VoiceDaemon:
                 "capture_mode": self._capture_mode if self._capturing else "",
                 "kws_ready": self._kws is not None,
                 "kws_error": self._kws_error,
-                "wake_enabled": bool(wake_blk and wake_blk.enabled and wake_blk.phrases),
-                "wake_phrases": list(wake_blk.phrases) if wake_blk else [],
+                "wake_enabled": bool(wake_phrases and self._kws is not None),
+                "wake_phrases": wake_phrases,
+                "interrupt_phrases": interrupt_phrases,
+                "stop_phrases": stop_phrases,
+                "suppressed": suppressed,
+                "suppress_allow_interrupt": allow_int,
+                "suppress_reason": sup_reason,
+                "followup_enabled": bool(boost_blk and boost_blk.allow_followup_without_wake),
                 "speaker_ready": self._speaker is not None or (
                     _discover_speaker_model_path(self.root, str(self._voice_cfg().get("voiceprint_model_path") or "")) is not None
                 ),
@@ -1549,8 +1827,10 @@ class VoiceDaemon:
                 "voiceprint_threshold": vp_blk.threshold if vp_blk else 0.58,
                 "voiceprint": self._voiceprint.status(),
                 "silence_debounce_sec": eot_blk.silence_debounce_sec,
+                "eot_block": eot_blk.describe(ts),
                 "eot_stats": self._eot.summary(),
-                "blocks": [b.describe(now) for b in self._blocks],
+                "blocks": [b.describe(ts) for b in self._base_blocks],
+                "overlay_blocks": [b.describe(ts) for b in self._overlay_blocks],
             }
 
     # --- iPad-style Voiceprint Enrollment & Live Verification ---
@@ -1659,7 +1939,7 @@ class VoiceDaemon:
             vp_blk = self._get_voiceprint_block_locked()
             if vp_blk is not None:
                 vp_blk.enabled = False
-            blocks = [b.to_spec() for b in self._blocks]
+            blocks = [b.to_spec() for b in self._base_blocks]
         return {"ok": True, "voiceprint": self._voiceprint.status(), "blocks": blocks}
 
     # --- Core chunk processor (pure Python -> 100% unit-testable on Linux!) ---
@@ -1681,6 +1961,7 @@ class VoiceDaemon:
 
         utterance_to_emit: VoiceUtterance | None = None
         rejected_notice: tuple[str, str] | None = None
+        interrupt_notice: tuple[str, str] | None = None
         state_event: tuple[str, str] | None = None
         result_tag = "idle"
 
@@ -1702,6 +1983,9 @@ class VoiceDaemon:
                             self._enroll_event.set()
                 return {"state": "enrolling", "rms": rms}
 
+            # Prune expired dynamic overlays before evaluating audio attention blocks
+            self._prune_expired_locked(ts)
+
             # Maintain pre-roll ring
             self._preroll.append(pcm16)
             if len(self._preroll) > self._preroll_max_chunks:
@@ -1712,6 +1996,39 @@ class VoiceDaemon:
             boost_blk = self._get_boost_block_locked()
             if boost_blk is not None:
                 sensitivity = boost_blk.multiplier(ts, self._last_attention_ts)
+
+            # Helper to match KWS keyword back to its owning AudioWakeWordBlock
+            kws_entries = self._collect_kws_entries_locked()
+            phrase_to_block: dict[str, AudioWakeWordBlock] = {p: blk for p, _, _, blk in kws_entries}
+            has_interrupt_or_stop = any(blk.action in ("interrupt", "stop") for _, _, _, blk in kws_entries)
+
+            def _check_vp_for_block(target_blk: AudioWakeWordBlock) -> tuple[bool, float | None, str]:
+                vp_blk = self._get_voiceprint_block_locked()
+                if target_blk.require_voiceprint is False:
+                    return True, None, "vp_skipped_by_block"
+                if vp_blk is None or not vp_blk.enabled:
+                    if target_blk.require_voiceprint is True and self._voiceprint.is_enrolled:
+                        pass
+                    else:
+                        return True, None, "gate_disabled"
+                wake_pcm = b"".join(self._preroll[-14:])
+                vp_score_local: float | None = None
+                sp = self._ensure_speaker_backend_locked()
+                if sp is not None and self._voiceprint.is_enrolled:
+                    try:
+                        emb = sp.extract(wake_pcm)
+                        if emb is not None:
+                            vp_score_local = self._voiceprint.score(emb)
+                    except Exception:
+                        vp_score_local = None
+                if vp_blk is not None and vp_blk.enabled:
+                    ok_vp, reason_vp = vp_blk.evaluate_score(
+                        vp_score_local,
+                        has_enrolled=self._voiceprint.is_enrolled,
+                        sensitivity=sensitivity,
+                    )
+                    return ok_vp, vp_score_local, reason_vp
+                return True, vp_score_local, "gate_disabled"
 
             # 2. Active utterance capture mode
             if self._capturing:
@@ -1727,83 +2044,117 @@ class VoiceDaemon:
                 elif self._capture_speech_sec > 0.0:
                     self._capture_trailing_silence_sec += dur
 
-                max_rec = float(self._voice_cfg().get("max_record_sec", 30.0) or 30.0)
-                if self._capture_mode == "hold":
-                    # Hold mode NEVER stops on silence; only caps at max_record_sec
-                    if self._capture_total_sec >= max_rec:
-                        utterance_to_emit = self._finalize_capture_locked(reason="max_duration", decision=None)
+                # Check dynamic interrupt/stop keywords even while capturing!
+                kws_hit_cap = ""
+                if has_interrupt_or_stop and self._kws is not None:
+                    try:
+                        kws_hit_cap = str(self._kws.feed(pcm16) or "").strip()
+                    except Exception:
+                        kws_hit_cap = ""
+                hit_blk_cap = phrase_to_block.get(kws_hit_cap) if kws_hit_cap else None
+                if hit_blk_cap is not None and hit_blk_cap.can_fire(ts):
+                    if hit_blk_cap.action == "interrupt":
+                        ok_vp, vp_sc, vp_rsn = _check_vp_for_block(hit_blk_cap)
+                        if ok_vp:
+                            hit_blk_cap.record_fire(ts, kws_hit_cap, {"voiceprint_score": vp_sc, "vp_reason": vp_rsn})
+                            self._capturing = False
+                            self._capture_chunks = []
+                            self._capture_cancel_now = True
+                            if self._kws is not None and hasattr(self._kws, "reset"):
+                                self._kws.reset()
+                            interrupt_notice = (kws_hit_cap, hit_blk_cap.name)
+                            state_event = ("idle", f"interrupted:{kws_hit_cap}")
+                            result_tag = "interrupted"
+                            self._prune_expired_locked(ts)
+                        else:
+                            rejected_notice = (kws_hit_cap, vp_rsn)
+                    elif hit_blk_cap.action == "stop" and self._capture_speech_sec >= eot_blk.min_speech_sec:
+                        hit_blk_cap.record_fire(ts, kws_hit_cap)
+                        if eot_blk.once:
+                            eot_blk.active = False
+                        utterance_to_emit = self._finalize_capture_locked(reason=f"stop_phrase:{kws_hit_cap}", decision=None)
                         result_tag = "committed"
+                        self._prune_expired_locked(ts)
+
+                if result_tag == "idle":
+                    max_rec = float(self._voice_cfg().get("max_record_sec", 30.0) or 30.0)
+                    eff_max_rec = eot_blk.max_record_sec if eot_blk.max_record_sec is not None else max_rec
+                    if self._capture_mode == "hold":
+                        if self._capture_total_sec >= eff_max_rec:
+                            if eot_blk.once:
+                                eot_blk.active = False
+                            utterance_to_emit = self._finalize_capture_locked(reason="max_duration", decision=None)
+                            result_tag = "committed"
+                        else:
+                            result_tag = "capturing_hold"
                     else:
-                        result_tag = "capturing_hold"
-                else:
-                    dec = self._eot.evaluate(
-                        speech_sec=self._capture_speech_sec,
-                        trailing_silence_sec=self._capture_trailing_silence_sec,
-                        total_sec=self._capture_total_sec,
-                        recent_rms=self._capture_recent_rms,
-                        block=eot_blk,
-                        max_record_sec=max_rec,
-                    )
-                    if dec.should_commit:
-                        utterance_to_emit = self._finalize_capture_locked(reason=dec.reason, decision=dec)
-                        result_tag = "committed"
-                    else:
-                        result_tag = "capturing_vad"
+                        dec = self._eot.evaluate(
+                            speech_sec=self._capture_speech_sec,
+                            trailing_silence_sec=self._capture_trailing_silence_sec,
+                            total_sec=self._capture_total_sec,
+                            recent_rms=self._capture_recent_rms,
+                            block=eot_blk,
+                            max_record_sec=eff_max_rec,
+                        )
+                        if dec.should_commit:
+                            if eot_blk.once:
+                                eot_blk.active = False
+                            utterance_to_emit = self._finalize_capture_locked(reason=dec.reason, decision=dec)
+                            result_tag = "committed"
+                            self._prune_expired_locked(ts)
+                        else:
+                            result_tag = "capturing_vad"
 
             else:
-                # 3. Idle continuous monitoring: run audio attention blocks (WakeWord / EnergySpike / FollowUp)
-                self._blocks = [b for b in self._blocks if not b.expired(ts)]
-                wake_blk = self._get_wake_block_locked()
-                vp_blk = self._get_voiceprint_block_locked()
+                # 3. Idle continuous monitoring: run audio attention blocks (WakeWord / Interrupt / EnergySpike / FollowUp)
+                suppressed, allow_interrupt, _sup_reason = self._get_active_suppress_locked(ts)
                 kws_hit = ""
-                if wake_blk is not None and wake_blk.can_fire(ts) and self._kws is not None:
+                if kws_entries and self._kws is not None and (not suppressed or allow_interrupt):
                     try:
                         kws_hit = str(self._kws.feed(pcm16) or "").strip()
                     except Exception:
                         kws_hit = ""
 
-                if kws_hit and wake_blk is not None:
-                    # Run iPad-style voiceprint gate on the ~1.4s wake-word audio segment
-                    vp_score: float | None = None
-                    passed = True
-                    vp_reason = "gate_disabled"
-                    if vp_blk is not None and vp_blk.enabled:
-                        wake_pcm = b"".join(self._preroll[-14:])
-                        sp = self._ensure_speaker_backend_locked()
-                        if sp is not None and self._voiceprint.is_enrolled:
-                            try:
-                                emb = sp.extract(wake_pcm)
-                                if emb is not None:
-                                    vp_score = self._voiceprint.score(emb)
-                            except Exception:
-                                vp_score = None
-                        passed, vp_reason = vp_blk.evaluate_score(
-                            vp_score,
-                            has_enrolled=self._voiceprint.is_enrolled,
-                            sensitivity=sensitivity,
-                        )
+                hit_blk = phrase_to_block.get(kws_hit) if kws_hit else None
+                if hit_blk is not None and hit_blk.can_fire(ts):
+                    if hit_blk.action == "interrupt" and (not suppressed or allow_interrupt):
+                        ok_vp, vp_sc, vp_rsn = _check_vp_for_block(hit_blk)
+                        if ok_vp:
+                            hit_blk.record_fire(ts, kws_hit, {"voiceprint_score": vp_sc, "vp_reason": vp_rsn})
+                            interrupt_notice = (kws_hit, hit_blk.name)
+                            result_tag = "interrupted"
+                            self._prune_expired_locked(ts)
+                        else:
+                            rejected_notice = (kws_hit, vp_rsn)
+                            result_tag = "wake_rejected"
+                    elif hit_blk.action == "wake" and not suppressed:
+                        ok_vp, vp_sc, vp_rsn = _check_vp_for_block(hit_blk)
+                        if ok_vp:
+                            hit_blk.record_fire(ts, kws_hit, {"voiceprint_score": vp_sc, "vp_reason": vp_rsn})
+                            self._capturing = True
+                            self._capture_source = "wake_word"
+                            self._capture_mode = "wake"
+                            self._capture_chunks = []
+                            self._capture_recent_rms = []
+                            self._capture_speech_sec = 0.0
+                            self._capture_trailing_silence_sec = 0.0
+                            self._capture_total_sec = 0.0
+                            self._capture_wake_keyword = kws_hit
+                            self._capture_vp_score = vp_sc
+                            state_event = ("listening_wake", kws_hit)
+                            result_tag = "wake_triggered"
+                            self._prune_expired_locked(ts)
+                        else:
+                            rejected_notice = (kws_hit, vp_rsn)
+                            result_tag = "wake_rejected"
+                    elif suppressed:
+                        result_tag = "suppressed"
 
-                    if passed:
-                        wake_blk.record_fire(ts, kws_hit, {"voiceprint_score": vp_score, "vp_reason": vp_reason})
-                        self._capturing = True
-                        self._capture_source = "wake_word"
-                        self._capture_mode = "wake"
-                        self._capture_chunks = []
-                        self._capture_recent_rms = []
-                        self._capture_speech_sec = 0.0
-                        self._capture_trailing_silence_sec = 0.0
-                        self._capture_total_sec = 0.0
-                        self._capture_wake_keyword = kws_hit
-                        self._capture_vp_score = vp_score
-                        state_event = ("listening_wake", kws_hit)
-                        result_tag = "wake_triggered"
-                    else:
-                        rejected_notice = (kws_hit, vp_reason)
-                        result_tag = "wake_rejected"
-
-                elif boost_blk is not None and boost_blk.in_followup_window(ts, self._last_attention_ts):
+                elif not suppressed and boost_blk is not None and boost_blk.in_followup_window(ts, self._last_attention_ts):
                     eot_blk = self._get_eot_block_locked()
                     if rms >= eot_blk.vad_threshold * 1.4:
+                        if boost_blk.once:
+                            boost_blk.active = False
                         self._capturing = True
                         self._capture_source = "followup"
                         self._capture_mode = "wake"
@@ -1816,9 +2167,10 @@ class VoiceDaemon:
                         self._capture_vp_score = None
                         state_event = ("listening_followup", "followup_boost")
                         result_tag = "followup_triggered"
+                        self._prune_expired_locked(ts)
 
-                else:
-                    for b in self._blocks:
+                elif not suppressed:
+                    for b in self._effective_blocks_locked():
                         if isinstance(b, AudioEnergySpikeBlock):
                             trig = b.check(chunk, sensitivity=sensitivity)
                             if trig is not None:
@@ -1834,10 +2186,16 @@ class VoiceDaemon:
                                 self._capture_vp_score = None
                                 state_event = ("listening_wake", b.name)
                                 result_tag = "energy_triggered"
+                                self._prune_expired_locked(ts)
                                 break
 
         if state_event is not None:
             self._emit_state(state_event[0], state_event[1])
+        if interrupt_notice is not None and self.on_interrupt is not None:
+            try:
+                self.on_interrupt(interrupt_notice[0], interrupt_notice[1])
+            except Exception:
+                pass
         if rejected_notice is not None and self.on_wake_rejected is not None:
             try:
                 self.on_wake_rejected(rejected_notice[0], rejected_notice[1])

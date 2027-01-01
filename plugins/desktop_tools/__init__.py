@@ -466,6 +466,81 @@ def register(host) -> None:
     )
 
     host.register_tool(
+        name="voice_blocks",
+        description=(
+            "组合式音频注意力积木与语音策略管理（与 watch_blocks 对称，支持 Base 默认设置 + Dynamic Overlay 动态叠加层）：\n"
+            "- 可热叠加(layer='overlay', 支持 ttl_s 自动过期与 once 一次性)或修改默认(layer='base', persist=true 写回 skyboard.toml)：\n"
+            "  * audio_wake_word: 支持 action='wake'(唤醒词, 如['哈基米','下一步']) / action='interrupt'(打断词, 如['停','等等','别点']) / action='stop'(收尾结束聆听词, 如['好了','发送'])；\n"
+            "  * audio_end_of_turn: 动态调大/调小停顿防抖 silence_debounce_sec(0.25..5s)、max_record_sec、no_speech_timeout_sec、continue_on_rising_energy；\n"
+            "  * audio_attention_boost: 提问后动态开启免唤醒词追问窗口(allow_followup_without_wake=true, half_life_s=15, once=true)；\n"
+            "  * audio_suppress: 临时抑制被动唤醒/能量触发(ttl_s=600, allow_interrupt=true)；\n"
+            "  * audio_voiceprint_gate: 声纹门控阈值与开关；\n"
+            "- 同时支持 Agent 主动调整 speak_mode('auto'|'always'|'off') 与 audio_passthrough('auto'|'always'|'off')。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "preset": {
+                    "type": "string",
+                    "enum": ["wake_default", "wake_with_followup", "dictation_relaxed", "manual_only"],
+                    "description": "切换 Base 默认音频注意力积木配方",
+                },
+                "layer": {
+                    "type": "string",
+                    "enum": ["overlay", "base"],
+                    "description": "overlay=动态叠加层(默认，支持 ttl_s/once，不弄脏默认配置)；base=修改默认底盘",
+                },
+                "add": {
+                    "type": "array",
+                    "description": "添加或替换同名积木列表（每项含 kind 及参数，如 {kind:'audio_wake_word', name:'barge_in', action:'interrupt', phrases:['停','等等'], ttl_s:120}）",
+                    "items": {"type": "object"},
+                },
+                "remove": {"type": "array", "items": {"type": "string"}, "description": "按 name 移除指定积木"},
+                "clear_overlays": {"type": "boolean", "description": "清空全部动态叠加积木，恢复默认底盘"},
+                "speak_mode": {
+                    "type": "string",
+                    "enum": ["auto", "always", "off"],
+                    "description": "调整语音出声策略：auto=默认开(模型自主决定是否调用 speak)；always=语音轮次兜底朗读；off=静音",
+                },
+                "audio_passthrough": {
+                    "type": "string",
+                    "enum": ["auto", "always", "off"],
+                    "description": "调整原生音频直传策略（当模型 supports_audio=true 时生效）",
+                },
+                "silence_debounce_sec": {
+                    "type": "number",
+                    "description": "快捷设置话毕静音防抖秒数 (0.25..5.0)；layer='overlay' 时作为动态覆盖，layer='base' 时改默认",
+                },
+                "ttl_s": {
+                    "type": "number",
+                    "description": "配合 silence_debounce_sec 快捷覆盖使用的 TTL 秒数（仅 overlay 生效）",
+                },
+                "persist": {
+                    "type": "boolean",
+                    "description": "是否把 base 积木与 speak_mode/audio_passthrough 改动写回 skyboard.toml（默认仅当改动配置项或 layer='base' 时持久化，传 false 仅内存生效）",
+                },
+                "status": {"type": "boolean", "description": "仅查看当前 Base/Overlay 音频积木与语音策略状态"},
+            },
+        },
+        handler=lambda args, ctx: ctx.voice_blocks(
+            preset=str(args.get("preset") or ""),
+            layer=str(args.get("layer") or "overlay"),
+            add=list(args.get("add") or []),
+            remove=list(args.get("remove") or []),
+            clear_overlays=bool(args.get("clear_overlays", False)),
+            speak_mode=str(args.get("speak_mode") or ""),
+            audio_passthrough=str(args.get("audio_passthrough") or ""),
+            silence_debounce_sec=(
+                float(args["silence_debounce_sec"]) if args.get("silence_debounce_sec") is not None else None
+            ),
+            ttl_s=float(args["ttl_s"]) if args.get("ttl_s") is not None else None,
+            persist=args.get("persist"),
+            status=bool(args.get("status", False)),
+        ),
+        plugin_id="desktop_tools",
+    )
+
+    host.register_tool(
         name="find_text",
         description="使用本机 Windows 离线中英文 OCR 识别屏幕上或局部区域的文字及 0..1000 坐标（图片/监控大屏/游戏无 UIA 时特别好用）。",
         parameters={

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import math
 import struct
@@ -320,6 +321,135 @@ class TestVoiceAttentionAndVoiceprint(unittest.TestCase):
             op.generate("sys", [{"role": "user", "text": "听听", "audios": [{"b64": "UklGRg==", "format": "wav"}]}], [])
             oai_parts = seen_oai["body"]["messages"][1]["content"]
             self.assertTrue(any(p.get("type") == "input_audio" and p["input_audio"]["data"] == "UklGRg==" for p in oai_parts))
+
+    def test_dynamic_overlay_keywords_interrupt_stop_and_ttl_revert(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = copy.deepcopy(DEFAULT_CONFIG)
+            kws = _MockKws()
+            interrupts: list[tuple[str, str]] = []
+            captured: list[Any] = []
+            done_evt = threading.Event()
+            daemon = VoiceDaemon(
+                Path(td),
+                cfg,
+                on_utterance=lambda u: (captured.append(u), done_evt.set()),
+                on_interrupt=lambda kw, blk: interrupts.append((kw, blk)),
+                kws_backend=kws,
+            )
+            # Base has 哈基米; overlay adds interrupt=['停', '等等'] and stop=['好了'] with TTL
+            st = daemon.manage_blocks(
+                layer="overlay",
+                add=[
+                    {"kind": "audio_wake_word", "name": "barge_in", "action": "interrupt", "phrases": ["停", "等等"], "ttl_s": 20.0},
+                    {"kind": "audio_wake_word", "name": "done_word", "action": "stop", "phrases": ["好了"], "ttl_s": 20.0},
+                ],
+                now=100.0,
+            )
+            self.assertIn("哈基米", st["wake_phrases"])
+            self.assertIn("停", st["interrupt_phrases"])
+            self.assertIn("好了", st["stop_phrases"])
+            # Base defaults remain untouched!
+            self.assertEqual(len(daemon.export_block_specs()), len(DEFAULT_CONFIG["voice"]["attention_blocks"]))
+
+            # 1) Interrupt fires even while idle
+            kws.next_hit = "停"
+            r = daemon.process_pcm_chunk(_tone_pcm16(0.10, amp=0.2), now=101.0)
+            self.assertEqual(r["state"], "interrupted")
+            self.assertEqual(interrupts, [("停", "barge_in")])
+
+            # 2) Early stop phrase commits capture without waiting for silence debounce
+            daemon.start_capture(source="hotkey", mode="toggle")
+            for i in range(4):
+                daemon.process_pcm_chunk(_tone_pcm16(0.10, amp=0.2), now=102.0 + i * 0.1)
+            kws.next_hit = "好了"
+            r2 = daemon.process_pcm_chunk(_tone_pcm16(0.10, amp=0.2), now=102.5)
+            self.assertEqual(r2["state"], "committed")
+            self.assertTrue(done_evt.wait(timeout=2.0))
+            self.assertEqual(captured[0].stop_reason, "stop_phrase:好了")
+
+            # 3) After TTL expires (t=125 > 100+20), overlays vanish and KWS reverts to Base
+            daemon.process_pcm_chunk(_silence_pcm16(0.10), now=125.0)
+            st_after = daemon.status(now=125.0)
+            self.assertEqual(st_after["interrupt_phrases"], [])
+            self.assertEqual(st_after["stop_phrases"], [])
+            self.assertEqual(st_after["wake_phrases"], ["哈基米"])
+
+    def test_dynamic_eot_overlay_and_suppress_and_tts_echo_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = copy.deepcopy(DEFAULT_CONFIG)
+            kws = _MockKws()
+            interrupts: list[tuple[str, str]] = []
+            daemon = VoiceDaemon(
+                Path(td),
+                cfg,
+                on_interrupt=lambda kw, blk: interrupts.append((kw, blk)),
+                kws_backend=kws,
+            )
+            # Dynamic overlay widens silence debounce to 2.0s for a single utterance (once=True)
+            st = daemon.manage_blocks(
+                layer="overlay",
+                add=[
+                    {"kind": "audio_end_of_turn", "name": "slow_dictation", "silence_debounce_sec": 2.0, "adaptive": False, "once": True},
+                    {"kind": "audio_suppress", "name": "meeting_mute", "allow_interrupt": True, "reason": "meeting", "ttl_s": 10.0},
+                    {"kind": "audio_wake_word", "name": "barge", "action": "interrupt", "phrases": ["别点"], "ttl_s": 10.0},
+                ],
+                now=50.0,
+            )
+            self.assertAlmostEqual(st["silence_debounce_sec"], 2.0, places=2)
+            self.assertTrue(st["suppressed"])
+
+            # Passive wake is suppressed while audio_suppress is active
+            kws.next_hit = "哈基米"
+            r = daemon.process_pcm_chunk(_tone_pcm16(0.10, amp=0.2), now=51.0)
+            self.assertEqual(r["state"], "suppressed")
+            self.assertFalse(daemon.is_capturing())
+
+            # Interrupt word still punches through when allow_interrupt=True
+            kws.next_hit = "别点"
+            r2 = daemon.process_pcm_chunk(_tone_pcm16(0.10, amp=0.2), now=52.0)
+            self.assertEqual(r2["state"], "interrupted")
+            self.assertEqual(len(interrupts), 1)
+
+            # Manual capture still works during suppress and respects widened 2.0s debounce
+            daemon.start_capture(source="hotkey", mode="toggle")
+            t = 53.0
+            for _ in range(4):
+                daemon.process_pcm_chunk(_tone_pcm16(0.10, amp=0.2), now=t)
+                t += 0.1
+            # 1.2s silence (< 2.0s overlay debounce) -> still listening!
+            for _ in range(12):
+                r3 = daemon.process_pcm_chunk(_silence_pcm16(0.10), now=t)
+                self.assertEqual(r3["state"], "capturing_vad")
+                t += 0.1
+            # Another 0.9s silence -> reaches 2.0s -> commits and consumes once=True overlay
+            committed = False
+            for _ in range(10):
+                r4 = daemon.process_pcm_chunk(_silence_pcm16(0.10), now=t)
+                t += 0.1
+                if r4["state"] == "committed":
+                    committed = True
+                    break
+            self.assertTrue(committed)
+            # Reverted back to Base 0.8s debounce!
+            self.assertAlmostEqual(daemon.status(now=t)["silence_debounce_sec"], 0.8, places=2)
+
+            # TTS echo guard suppresses passive wake while speaking
+            daemon.manage_blocks(clear_overlays=True, now=t)
+            daemon.set_tts_speaking(True)
+            kws.next_hit = "哈基米"
+            r_tts = daemon.process_pcm_chunk(_tone_pcm16(0.10, amp=0.2), now=t + 0.1)
+            self.assertEqual(r_tts["state"], "suppressed")
+            daemon.set_tts_speaking(False, cooldown_sec=0.0)
+
+    def test_speak_mode_and_summon_when_open_config_defaults(self):
+        self.assertEqual(DEFAULT_CONFIG["hotkey"]["summon_when_open"], "close")
+        self.assertEqual(DEFAULT_CONFIG["voice"]["speak_mode"], "auto")
+        self.assertEqual(validate_config(DEFAULT_CONFIG), [])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "legacy.toml"
+            p.write_text("[voice]\nspeak_reply = true\n", encoding="utf-8")
+            loaded = load_config(p)
+            self.assertEqual(loaded["voice"]["speak_mode"], "always")
 
 
 if __name__ == "__main__":

@@ -65,7 +65,7 @@ class _HttpPool:
         opener = (
             urllib.request.build_opener(urllib.request.ProxyHandler({"http": self.proxy, "https": self.proxy}))
             if self.proxy
-            else urllib.request.build_opener()
+            else urllib.request.build_opener(urllib.request.ProxyHandler({}))
         )
         req = urllib.request.Request(url, data=raw, headers=hdrs, method="POST")
         try:
