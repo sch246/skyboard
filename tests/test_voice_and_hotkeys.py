@@ -499,6 +499,16 @@ class TestVoiceAttentionAndVoiceprint(unittest.TestCase):
             daemon.apply_config(cfg3)
             self.assertEqual(daemon.status()["input_device"], "default")
 
+        # AsrDriver.transcribe_wav_bytes exists and never throws on unreachable backend
+        from skyboard.drivers.media import AsrDriver
+        bad_cfg = copy.deepcopy(DEFAULT_CONFIG)
+        bad_cfg["asr"]["hachimic_url"] = "http://127.0.0.1:1"
+        bad_cfg["asr"]["timeout_sec"] = 0.5
+        asr = AsrDriver(Path("/tmp"), bad_cfg)
+        res_err = asr.transcribe_wav_bytes(tone)
+        self.assertFalse(res_err["ok"])
+        self.assertTrue(bool(res_err.get("error")))
+
 
 if __name__ == "__main__":
     unittest.main()

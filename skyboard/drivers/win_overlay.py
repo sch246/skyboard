@@ -769,17 +769,32 @@ class ColorKeyOverlay(QWidget):
         self._fade_deadline = time.monotonic() + self.default_fade_sec
         self.update()
 
-    def show_corner_toast(self, text: str, *, duration_ms: int | None = None) -> None:
-        """Show a sleek auto-fading corner notification (<= 2.0s) without touching the top HUD main banner."""
+    def show_corner_toast(
+        self,
+        text: str,
+        *,
+        duration_ms: int | None = None,
+        persistent: bool = False,
+    ) -> None:
+        """Show a sleek corner status pill (auto-fading by default, or persistent until cleared/replaced)."""
         msg = " ".join((text or "").split()).strip()
         if not msg:
             return
-        dur = (float(duration_ms) / 1000.0) if duration_ms is not None else min(self.default_fade_sec, 2.0)
-        dur = max(0.5, min(2.0, dur))
         self._corner_toast_text = msg
-        self._corner_toast_deadline = time.monotonic() + dur
+        if persistent:
+            self._corner_toast_deadline = 0.0
+        else:
+            dur = (float(duration_ms) / 1000.0) if duration_ms is not None else min(self.default_fade_sec, 2.5)
+            dur = max(0.5, min(6.0, dur))
+            self._corner_toast_deadline = time.monotonic() + dur
         self._set_layer_alpha(255)
         self.update()
+
+    def clear_corner_toast(self) -> None:
+        if self._corner_toast_text or self._corner_toast_deadline > 0.0:
+            self._corner_toast_text = ""
+            self._corner_toast_deadline = 0.0
+            self.update()
 
     def _get_sub_doc(self, sub_line: str, text_w: int, font: QFont) -> QTextDocument:
         key = (sub_line, int(text_w))
@@ -1193,14 +1208,14 @@ class ColorKeyOverlay(QWidget):
                 p.drawText(footer_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, hint)
             p.restore()
 
-        # 4. Non-intrusive top-right corner toast (e.g. incoming mail alert; solid rect -> zero colorkey fringing)
+        # 4. Non-intrusive top-right corner toast (e.g. incoming mail alert / live voice status; solid rect -> zero colorkey fringing)
         if self._corner_toast_text:
-            cf = QFont("Microsoft YaHei UI", 9)
+            cf = QFont("Microsoft YaHei UI", 9, QFont.Weight.DemiBold)
             cfm = QFontMetrics(cf)
-            max_cw = max(180, min(360, self.width() // 3))
+            max_cw = max(220, min(460, self.width() // 2))
             elided = cfm.elidedText(self._corner_toast_text, Qt.TextElideMode.ElideRight, max_cw - 24)
             cw = min(max_cw, cfm.horizontalAdvance(elided) + 24)
-            ch = 30.0
+            ch = 32.0
             cx = float(self.width()) - float(cw) - 16.0
             cy = 12.0
             if layout is not None:
@@ -1208,13 +1223,15 @@ class ColorKeyOverlay(QWidget):
                 if cx < b_rect.right() + 12.0:
                     cy = b_rect.bottom() + 6.0
             c_rect = QRectF(cx, cy, float(cw), ch)
-            p.setPen(QPen(QColor("#38BDF8"), 1))
+            is_rec = self._corner_toast_text.startswith(("🔴", "🎤"))
+            border_col = QColor("#EF4444") if is_rec else QColor("#38BDF8")
+            p.setPen(QPen(border_col, 1.5 if is_rec else 1))
             p.setBrush(QBrush(QColor(15, 23, 42)))
             p.drawRect(c_rect)
             p.save()
             p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
             p.setFont(cf)
-            p.setPen(QColor(226, 232, 240))
+            p.setPen(QColor(248, 250, 252))
             p.drawText(QRectF(cx + 10.0, cy, float(cw) - 20.0, ch), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
             p.restore()
         p.end()
@@ -1871,6 +1888,27 @@ class CommandPalette(QWidget):
 
     def set_voice_state(self, state: str, detail: str = "") -> None:
         self.btn_mic.set_voice_state(state, detail)
+        if not self.isVisible():
+            return
+        if state == "listening_hold":
+            self.status_label.setText("🔴 录音中（按住说话，松开结束）...")
+        elif state == "listening_toggle":
+            self.status_label.setText("🔴 录音中（说完停顿自动停，或再点麦克风结束）...")
+        elif state == "listening_wake":
+            self.status_label.setText(f"🔴 已唤醒「{detail}」· 正在聆听...")
+        elif state == "listening_followup":
+            self.status_label.setText("🔴 连续对话聆听中...")
+        elif state == "debouncing":
+            self.status_label.setText("🎤 停顿确认中...")
+        elif state == "transcribing":
+            self.status_label.setText("⏳ 正在识别语音...")
+        elif state == "idle":
+            if detail == "empty":
+                self.status_label.setText("⚠ 未检测到清晰人声 · 可输入 /audio 切换麦克风")
+            elif detail == "cancelled":
+                self.status_label.setText(self._base_status_text)
+            elif not self.status_label.text().startswith("🎤 已附带原声"):
+                self.status_label.setText(self._base_status_text)
 
     def append_voice_text(self, text: str) -> None:
         clean = (text or "").strip()

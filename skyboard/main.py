@@ -1818,19 +1818,27 @@ class SkyboardController:
     def _on_voice_state_changed(self, state: str, detail: str) -> None:
         self.palette.set_voice_state(state, detail)
         if self.summon_open:
+            if state == "idle":
+                self.overlay.clear_corner_toast()
             return
         if state == "listening_hold":
-            self.overlay.show_corner_toast("🎤 按住说话中（松开发送）...")
+            self.overlay.show_corner_toast("🔴 录音中（按住说话，松开发送）...", persistent=True)
         elif state == "listening_toggle":
-            self.overlay.show_corner_toast(f"🎤 聆听中（说完自动停 / {self.overlay.voice_label} 结束）")
+            self.overlay.show_corner_toast(f"🔴 聆听中（说完自动停 / {self.overlay.voice_label} 结束）", persistent=True)
         elif state == "listening_wake":
-            self.overlay.show_corner_toast(f"🎤 唤醒「{detail}」· 请说...")
+            self.overlay.show_corner_toast(f"🔴 已唤醒「{detail}」· 请说...", persistent=True)
         elif state == "listening_followup":
-            self.overlay.show_corner_toast("🎤 连续对话聆听中...")
+            self.overlay.show_corner_toast("🔴 连续对话聆听中...", persistent=True)
         elif state == "debouncing":
-            self.overlay.show_corner_toast("🎤 停顿确认中...")
+            self.overlay.show_corner_toast("🎤 停顿确认中...", persistent=True)
         elif state == "transcribing":
-            self.overlay.show_corner_toast("⏳ 语音识别中...")
+            self.overlay.show_corner_toast("⏳ 正在识别语音...", persistent=True)
+        elif state == "idle":
+            if detail == "empty":
+                mic_name = str(self.voice.status().get("active_input_device_name") or "default")
+                self.overlay.show_corner_toast(f"⚠ 未检测到清晰人声（麦: {mic_name} · /audio 可切换）", duration_ms=3200)
+            else:
+                self.overlay.clear_corner_toast()
 
     def _on_voice_wake_rejected(self, keyword: str, reason: str) -> None:
         print(f"[Voice] wake '{keyword}' rejected by voiceprint gate: {reason}", flush=True)
@@ -2136,7 +2144,10 @@ class SkyboardController:
     def _on_voice_utterance_bg(self, utt: VoiceUtterance) -> None:
         import base64 as _b64
 
-        asr_res = self.asr.transcribe_wav_bytes(utt.wav_bytes)
+        try:
+            asr_res = self.asr.transcribe_wav_bytes(utt.wav_bytes)
+        except Exception as e:
+            asr_res = {"ok": False, "text": "", "error": str(e)}
         text = str(asr_res.get("text") or "").strip() if asr_res.get("ok") else ""
         vc = self.cfg.get("voice") or {}
         attach_audio, reason = AudioPassthroughRouter.should_attach_audio(
@@ -2168,6 +2179,7 @@ class SkyboardController:
         })
 
     def _on_voice_result_ready(self, payload: dict[str, Any]) -> None:
+        self.overlay.clear_corner_toast()
         source = str(payload.get("source") or "hotkey")
         text = str(payload.get("text") or "").strip()
         audios = list(payload.get("audios") or [])
@@ -2176,9 +2188,13 @@ class SkyboardController:
         if not text and not audios:
             err = str(payload.get("asr_error") or "")
             if err:
+                if self.summon_open:
+                    self.palette.status_label.setText(f"⚠ 语音识别失败: {err[:64]}")
                 self.overlay.show_transient_toast("⚠ 语音识别失败", err[:72])
             else:
-                self.overlay.show_corner_toast("🎤 未识别到有效语音")
+                if self.summon_open:
+                    self.palette.status_label.setText("🎤 未识别到有效语音 · 请靠近麦克风或 /audio 切换麦")
+                self.overlay.show_corner_toast("🎤 未识别到有效语音", duration_ms=2600)
             return
 
         if source == "palette" or self.summon_open:
@@ -2186,6 +2202,7 @@ class SkyboardController:
                 self._pending_palette_audios.extend(audios)
             if text:
                 self.palette.append_voice_text(text)
+                self.palette.status_label.setText(f"🎤 已识别语音（{float(payload.get('duration_sec') or 0):.1f}s）· Enter 发送")
             elif audios:
                 tot_s = float(payload.get("duration_sec") or 0.0)
                 cnt = len(self._pending_palette_audios)
@@ -2206,6 +2223,8 @@ class SkyboardController:
             return
 
         # Default: direct auto-submit!
+        preview = (text[:30] + "…") if len(text) > 30 else (text or "原生语音")
+        self.overlay.set_busy(f"🎤 「{preview}」· 思考中...")
         self._record_input_history(text or "[原生语音输入]", had_strokes=False)
         cur_hwnd = win32gui.GetForegroundWindow() if hasattr(ctypes, "windll") else self.prev_hwnd
         cur_title = win32gui.GetWindowText(cur_hwnd) if cur_hwnd else self.prev_title

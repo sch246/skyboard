@@ -1584,3 +1584,17 @@ class AsrDriver:
             raise ValueError(f"Unknown ASR backend: '{chosen}' (use hachimic or openai_compat)")
         dt_ms = int((time.monotonic() - t0) * 1000)
         return {"ok": True, "text": text, "backend": chosen, "asr_ms": dt_ms, "bytes": len(wav_bytes)}
+
+    def transcribe_wav_bytes(
+        self,
+        wav_bytes: bytes,
+        *,
+        backend: str = "",
+        language: str = "",
+        model: str = "",
+    ) -> dict[str, Any]:
+        """Non-throwing convenience wrapper around `transcribe_wav` for background voice callbacks."""
+        try:
+            return self.transcribe_wav(wav_bytes, backend=backend, language=language, model=model)
+        except Exception as e:
+            return {"ok": False, "text": "", "error": str(e)}
