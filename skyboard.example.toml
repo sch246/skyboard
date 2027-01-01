@@ -102,7 +102,7 @@ camera_width = 1280
 camera_height = 720
 
 [tts]
-backend = "gpt_sovits_v2"      # "gpt_sovits_v2" | "openai_compat" | "sapi" | "auto"
+backend = "gpt_sovits_v2"      # "gpt_sovits_v2" | "hachimic" | "openai_compat" | "sapi" | "auto"
 server_url = "http://127.0.0.1:19881"
 ref_audio_path = ""            # local reference WAV for GPT-SoVITS v2 (sibling .txt auto-loaded if prompt_text is blank)
 prompt_text = ""
@@ -115,6 +115,19 @@ timeout_sec = 90.0
 fallback_sapi = true           # fall back to Windows built-in SAPI if primary local TTS server is unreachable
 default_device = ""            # "" = Windows default speaker; or substring match e.g. "扬声器1" / "Voicemeeter Input"
 default_volume = 1.0           # software PCM gain (0.0..2.0)
+hachimic_url = "http://127.0.0.1:8794"
+hachimic_voice = "kimi"        # HachiMic voice id (bundled preset: "kimi")
+hachimic_bundled = true
+
+[asr]
+backend = "hachimic"           # "hachimic" (SenseVoice) | "openai_compat" (Whisper/FunASR) | "auto"
+hachimic_url = "http://127.0.0.1:8794"
+openai_base_url = ""           # e.g. "http://127.0.0.1:8000" for local Whisper server
+openai_api_key_env = ""
+openai_model = "whisper-1"
+language = "zh"
+default_input_device = ""      # "" = Windows default mic; or substring match e.g. "Blue Snowball" / "Voicemeeter Out"
+timeout_sec = 45.0
 
 [plugins]
 enabled = ["memory_intent", "desktop_tools", "self_ops"]

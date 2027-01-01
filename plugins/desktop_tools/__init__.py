@@ -595,7 +595,7 @@ def register(host) -> None:
                 "text": {"type": "string", "description": "要朗读的文字"},
                 "device": {"type": "string", "description": "音频输出设备名关键字或编号（如 '扬声器1' / 'Voicemeeter Input'；留空走默认）"},
                 "volume": {"type": "number", "description": "软件音量增益 0.0..2.0（默认 1.0）"},
-                "backend": {"type": "string", "enum": ["gpt_sovits_v2", "openai_compat", "sapi", "auto"], "description": "可选覆盖 TTS 后端"},
+                "backend": {"type": "string", "enum": ["gpt_sovits_v2", "hachimic", "openai_compat", "sapi", "auto"], "description": "可选覆盖 TTS 后端"},
                 "voice": {"type": "string", "description": "可选音色名（openai_compat / sapi）"},
                 "ref_audio_path": {"type": "string", "description": "可选覆盖 GPT-SoVITS 参考音频路径"},
                 "prompt_text": {"type": "string", "description": "可选覆盖 GPT-SoVITS 参考文本"},
@@ -646,6 +646,54 @@ def register(host) -> None:
             device=str(args.get("device") or ""),
             volume=float(args["volume"]) if args.get("volume") is not None else 1.0,
             wait=bool(args.get("wait", False)),
+            stop=bool(args.get("stop", False)),
+        ),
+        plugin_id="desktop_tools",
+    )
+
+    host.register_tool(
+        name="audio_inputs",
+        description="列出本机 Windows 麦克风/音频输入设备（及系统声音回环缓冲是否就绪），供 listen 选用。",
+        parameters={"type": "object", "properties": {}},
+        handler=lambda _args, ctx: ctx.audio_inputs(),
+        plugin_id="desktop_tools",
+    )
+
+    host.register_tool(
+        name="listen",
+        description=(
+            "录制麦克风（支持 VAD 说完停顿自动收麦，不长驻占用）或事后截取最近 N 秒电脑系统声音回环（如腾讯会议里别人刚说的话），"
+            "并可选调用配置的 ASR（HachiMic SenseVoice / OpenAI-compat Whisper）直接转写为文字。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "source": {"type": "string", "enum": ["mic", "loopback"], "description": "mic=麦克风录音；loopback=事后截取最近 N 秒系统播放声音"},
+                "device": {"type": "string", "description": "仅 mic 有效：麦克风设备名关键字或编号（如 'Blue Snowball' / 'Voicemeeter Out'；留空走默认）"},
+                "seconds": {"type": "number", "description": "mic 为最长录音秒数（默认 6）；loopback 为回溯秒数（0.5..30，默认 6）"},
+                "vad_silence_sec": {"type": "number", "description": "仅 mic 有效：说完后静音多少秒自动停录（0=禁用 VAD，默认 1.2）"},
+                "vad_threshold": {"type": "number", "description": "仅 mic 有效：人声触发 RMS 阈值（默认 0.012）"},
+                "sample_rate": {"type": "integer", "description": "目标采样率（默认 16000）"},
+                "transcribe": {"type": "boolean", "description": "是否调用 ASR 转写文字（默认 true）"},
+                "asr_backend": {"type": "string", "enum": ["hachimic", "openai_compat", "auto"], "description": "可选覆盖 ASR 后端"},
+                "language": {"type": "string", "description": "可选提示语种（默认 zh）"},
+                "return_wav_b64": {"type": "boolean", "description": "是否在结果中附带 base64 WAV（默认 false）"},
+                "save_path": {"type": "string", "description": "可选保存录制的 WAV 路径（仅 direct_tools='all' 允许）"},
+                "stop": {"type": "boolean", "description": "true 时立即中止当前正在进行的麦克风录音"},
+            },
+        },
+        handler=lambda args, ctx: ctx.listen(
+            source=str(args.get("source") or "mic"),
+            device=str(args.get("device") or ""),
+            seconds=float(args["seconds"]) if args.get("seconds") is not None else 6.0,
+            vad_silence_sec=float(args["vad_silence_sec"]) if args.get("vad_silence_sec") is not None else 1.2,
+            vad_threshold=float(args["vad_threshold"]) if args.get("vad_threshold") is not None else 0.012,
+            sample_rate=int(args["sample_rate"]) if args.get("sample_rate") is not None else 16000,
+            transcribe=bool(args.get("transcribe", True)),
+            asr_backend=str(args.get("asr_backend") or ""),
+            language=str(args.get("language") or ""),
+            return_wav_b64=bool(args.get("return_wav_b64", False)),
+            save_path=str(args.get("save_path") or ""),
             stop=bool(args.get("stop", False)),
         ),
         plugin_id="desktop_tools",

@@ -4,8 +4,12 @@ On-Demand Media Drivers for Skyboard:
   - CameraDriver: zero-resident USB/UVC camera capture via OpenCV (open -> grab -> release).
   - AudioOutputDriver: zero-dependency Windows multi-device WAV playback via winmm.dll
     (supports selecting real speakers, headphones, or Voicemeeter virtual mic inputs + PCM volume).
-  - TtsDriver: multi-backend TTS synthesis (GPT-SoVITS v2 HTTP API, OpenAI-compatible audio/speech,
-    and built-in Windows SAPI fallback).
+  - AudioInputDriver: zero-dependency Windows multi-device microphone WAV capture via winmm.dll
+    waveIn* (with RMS VAD trailing-silence auto-stop and clean on-demand release).
+  - TtsDriver: multi-backend TTS synthesis (GPT-SoVITS v2 HTTP API, HachiMic Qwen3-TTS local API,
+    OpenAI-compatible audio/speech, and built-in Windows SAPI fallback).
+  - AsrDriver: multi-backend speech-to-text (HachiMic SenseVoice local API, OpenAI-compatible
+    multipart audio/transcriptions).
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 import wave
 from pathlib import Path
 from typing import Any, Callable
@@ -74,6 +79,114 @@ class _WAVEOUTCAPSW(ctypes.Structure):
     ]
 
 
+class _WAVEINCAPSW(ctypes.Structure):
+    _fields_ = [
+        ("wMid", ctypes.c_uint16),
+        ("wPid", ctypes.c_uint16),
+        ("vDriverVersion", ctypes.c_uint32),
+        ("szPname", ctypes.c_wchar * 32),
+        ("dwFormats", ctypes.c_uint32),
+        ("wChannels", ctypes.c_uint16),
+        ("wReserved1", ctypes.c_uint16),
+    ]
+
+
+def _loopback_opener() -> urllib.request.OpenerDirector:
+    """HTTP opener that bypasses environment proxies (critical for local loopback APIs)."""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def encode_pcm16_wav(pcm: bytes, sample_rate: int = 16000, channels: int = 1) -> bytes:
+    """Wrap raw 16-bit little-endian PCM bytes in a standard WAV container."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(max(1, int(channels)))
+        wf.setsampwidth(2)
+        wf.setframerate(max(8000, int(sample_rate)))
+        wf.writeframes(pcm)
+    return buf.getvalue()
+
+
+def pcm16_rms(pcm: bytes) -> float:
+    """Compute normalized RMS amplitude in [0.0, 1.0] for 16-bit signed PCM bytes."""
+    n = len(pcm) // 2
+    if n <= 0:
+        return 0.0
+    arr = np.frombuffer(pcm[: n * 2], dtype="<i2").astype(np.float32) / 32768.0
+    return float(np.sqrt(np.mean(arr * arr)))
+
+
+class VadChunkCollector:
+    """
+    Incremental RMS Voice Activity Detector over fixed-duration PCM16 chunks.
+    When `vad_silence_sec > 0`, stops cleanly once speech has occurred for at least
+    `min_speech_sec` and is followed by `vad_silence_sec` of trailing silence.
+    """
+
+    def __init__(
+        self,
+        *,
+        sample_rate: int = 16000,
+        channels: int = 1,
+        max_sec: float = 8.0,
+        vad_silence_sec: float = 0.0,
+        vad_threshold: float = 0.012,
+        min_speech_sec: float = 0.30,
+    ):
+        self.sample_rate = max(8000, int(sample_rate))
+        self.channels = max(1, int(channels))
+        self.max_sec = max(0.4, min(60.0, float(max_sec)))
+        self.vad_silence_sec = max(0.0, float(vad_silence_sec))
+        self.vad_threshold = max(0.0005, float(vad_threshold))
+        self.min_speech_sec = max(0.05, float(min_speech_sec))
+
+        self.chunks: list[bytes] = []
+        self.total_samples: int = 0
+        self.total_sec: float = 0.0
+        self.speech_sec: float = 0.0
+        self.trailing_silence_sec: float = 0.0
+        self.peak_rms: float = 0.0
+        self.speech_detected: bool = False
+        self.stop_reason: str = ""
+
+    def feed(self, pcm_chunk: bytes) -> bool:
+        """Feed one PCM16 chunk. Returns True when capture should stop."""
+        if not pcm_chunk:
+            return False
+        n_frames = len(pcm_chunk) // (2 * self.channels)
+        if n_frames <= 0:
+            return False
+        trimmed = pcm_chunk[: n_frames * 2 * self.channels]
+        chunk_sec = n_frames / float(self.sample_rate)
+        rms = pcm16_rms(trimmed)
+
+        self.chunks.append(trimmed)
+        self.total_samples += n_frames * self.channels
+        self.total_sec += chunk_sec
+        if rms > self.peak_rms:
+            self.peak_rms = rms
+
+        if rms >= self.vad_threshold:
+            self.speech_sec += chunk_sec
+            self.trailing_silence_sec = 0.0
+            if self.speech_sec >= self.min_speech_sec:
+                self.speech_detected = True
+        else:
+            if self.speech_detected:
+                self.trailing_silence_sec += chunk_sec
+
+        if self.vad_silence_sec > 0.0 and self.speech_detected and self.trailing_silence_sec >= self.vad_silence_sec:
+            self.stop_reason = "vad_silence"
+            return True
+        if self.total_sec >= self.max_sec:
+            self.stop_reason = "max_sec"
+            return True
+        return False
+
+    def finalize_wav(self) -> bytes:
+        return encode_pcm16_wav(b"".join(self.chunks), sample_rate=self.sample_rate, channels=self.channels)
+
+
 _WINMM_LOCK = threading.Lock()
 _WINMM_CACHE: Any = None
 
@@ -118,6 +231,43 @@ def _get_winmm():
 
         winmm.waveOutClose.argtypes = [ctypes.c_void_p]
         winmm.waveOutClose.restype = ctypes.c_uint32
+
+        winmm.waveInGetNumDevs.argtypes = []
+        winmm.waveInGetNumDevs.restype = ctypes.c_uint32
+
+        winmm.waveInGetDevCapsW.argtypes = [ctypes.c_size_t, ctypes.POINTER(_WAVEINCAPSW), ctypes.c_uint32]
+        winmm.waveInGetDevCapsW.restype = ctypes.c_uint32
+
+        winmm.waveInOpen.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_uint32,
+            ctypes.POINTER(_WAVEFORMATEX),
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+        ]
+        winmm.waveInOpen.restype = ctypes.c_uint32
+
+        winmm.waveInPrepareHeader.argtypes = [ctypes.c_void_p, ctypes.POINTER(_WAVEHDR), ctypes.c_uint32]
+        winmm.waveInPrepareHeader.restype = ctypes.c_uint32
+
+        winmm.waveInAddBuffer.argtypes = [ctypes.c_void_p, ctypes.POINTER(_WAVEHDR), ctypes.c_uint32]
+        winmm.waveInAddBuffer.restype = ctypes.c_uint32
+
+        winmm.waveInStart.argtypes = [ctypes.c_void_p]
+        winmm.waveInStart.restype = ctypes.c_uint32
+
+        winmm.waveInStop.argtypes = [ctypes.c_void_p]
+        winmm.waveInStop.restype = ctypes.c_uint32
+
+        winmm.waveInReset.argtypes = [ctypes.c_void_p]
+        winmm.waveInReset.restype = ctypes.c_uint32
+
+        winmm.waveInUnprepareHeader.argtypes = [ctypes.c_void_p, ctypes.POINTER(_WAVEHDR), ctypes.c_uint32]
+        winmm.waveInUnprepareHeader.restype = ctypes.c_uint32
+
+        winmm.waveInClose.argtypes = [ctypes.c_void_p]
+        winmm.waveInClose.restype = ctypes.c_uint32
         _WINMM_CACHE = winmm
         return _WINMM_CACHE
 
@@ -558,6 +708,302 @@ class AudioOutputDriver:
         return self.play_wav_bytes(p.read_bytes(), device=device, volume=volume, wait=wait)
 
 
+class AudioInputDriver:
+    """Zero-dependency Windows multi-device microphone WAV capture via winmm.dll waveIn*."""
+
+    def __init__(
+        self,
+        *,
+        record_hook: Callable[..., dict[str, Any]] | None = None,
+        winmm_override: Any = None,
+    ):
+        self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._active_cancel: threading.Event | None = None
+        self._leaked_refs: list[Any] = []
+        self._record_hook = record_hook
+        self._winmm_override = winmm_override
+
+    def _winmm(self) -> Any:
+        if self._winmm_override is not None:
+            return self._winmm_override
+        return _get_winmm()
+
+    def list_input_devices(self) -> list[dict[str, Any]]:
+        winmm = self._winmm()
+        if winmm is None:
+            return []
+        count = int(winmm.waveInGetNumDevs())
+        devices: list[dict[str, Any]] = []
+        for i in range(count):
+            caps = _WAVEINCAPSW()
+            rc = int(winmm.waveInGetDevCapsW(i, ctypes.byref(caps), ctypes.sizeof(caps)))
+            if rc == 0:
+                devices.append(
+                    {
+                        "id": i,
+                        "name": str(caps.szPname).strip(),
+                        "channels": int(caps.wChannels),
+                    }
+                )
+        return devices
+
+    def _resolve_device_id(self, device: str) -> tuple[int, str]:
+        req = (device or "").strip()
+        if not req or req.lower() == "default":
+            return WAVE_MAPPER, "default"
+        devices = self.list_input_devices()
+        if req.isdigit():
+            idx = int(req)
+            for d in devices:
+                if d["id"] == idx:
+                    return idx, d["name"]
+            raise ValueError(f"Audio input device index {idx} not found (available: {len(devices)})")
+        low = req.lower()
+        for d in devices:
+            if low in d["name"].lower():
+                return int(d["id"]), d["name"]
+        avail = ", ".join(f"[{d['id']}] {d['name']}" for d in devices[:12])
+        raise ValueError(f"Audio input device '{req}' not found. Available: {avail or '(none)'}")
+
+    def stop(self) -> dict[str, Any]:
+        with self._state_lock:
+            ev = self._active_cancel
+        if ev is not None:
+            ev.set()
+        return {"ok": True, "stopped": ev is not None}
+
+    def record_wav(
+        self,
+        *,
+        device: str = "",
+        max_sec: float = 8.0,
+        sample_rate: int = 16000,
+        channels: int = 1,
+        vad_silence_sec: float = 1.2,
+        vad_threshold: float = 0.012,
+        min_speech_sec: float = 0.30,
+    ) -> dict[str, Any]:
+        if self._record_hook is not None:
+            return self._record_hook(
+                device=device or "default",
+                max_sec=max_sec,
+                sample_rate=sample_rate,
+                channels=channels,
+                vad_silence_sec=vad_silence_sec,
+                vad_threshold=vad_threshold,
+                min_speech_sec=min_speech_sec,
+            )
+
+        winmm = self._winmm()
+        if self._winmm_override is None and os.name != "nt":
+            return {"ok": False, "error": "Microphone capture via winmm is supported on Windows hosts"}
+        if winmm is None:
+            return {"ok": False, "error": "winmm unavailable"}
+
+        sr = max(8000, min(48000, int(sample_rate)))
+        ch = 1 if int(channels) <= 1 else 2
+        dur_cap = max(0.5, min(60.0, float(max_sec)))
+        dev_id, dev_name = self._resolve_device_id(device)
+
+        if not self._lock.acquire(blocking=False):
+            return {"ok": False, "busy": True, "error": "Microphone capture already in progress"}
+
+        cancel_evt = threading.Event()
+        with self._state_lock:
+            self._active_cancel = cancel_evt
+
+        try:
+            fmt = _WAVEFORMATEX(
+                wFormatTag=WAVE_FORMAT_PCM,
+                nChannels=ch,
+                nSamplesPerSec=sr,
+                nAvgBytesPerSec=sr * ch * 2,
+                nBlockAlign=ch * 2,
+                wBitsPerSample=16,
+                cbSize=0,
+            )
+            h_in = ctypes.c_void_p()
+            rc = int(winmm.waveInOpen(ctypes.byref(h_in), ctypes.c_uint32(dev_id), ctypes.byref(fmt), 0, 0, 0))
+            if rc != 0:
+                return {"ok": False, "error": f"waveInOpen failed with code {rc} (device={dev_name})"}
+
+            chunk_frames = max(160, int(sr * 0.20))
+            chunk_bytes = chunk_frames * ch * 2
+            n_bufs = 4
+            bufs: list[Any] = []
+            hdrs: list[_WAVEHDR] = []
+            prepared: list[bool] = [False] * n_bufs
+            queued: list[bool] = [False] * n_bufs
+            collector = VadChunkCollector(
+                sample_rate=sr,
+                channels=ch,
+                max_sec=dur_cap,
+                vad_silence_sec=vad_silence_sec,
+                vad_threshold=vad_threshold,
+                min_speech_sec=min_speech_sec,
+            )
+            started = False
+            capture_err = ""
+            cleanup_warnings: list[str] = []
+            try:
+                bufs = [ctypes.create_string_buffer(chunk_bytes) for _ in range(n_bufs)]
+                hdrs = [
+                    _WAVEHDR(
+                        lpData=ctypes.cast(b, ctypes.c_void_p),
+                        dwBufferLength=chunk_bytes,
+                        dwBytesRecorded=0,
+                        dwUser=0,
+                        dwFlags=0,
+                        dwLoops=0,
+                        lpNext=None,
+                        reserved=0,
+                    )
+                    for b in bufs
+                ]
+                for i in range(n_bufs):
+                    rc = int(winmm.waveInPrepareHeader(h_in, ctypes.byref(hdrs[i]), ctypes.sizeof(hdrs[i])))
+                    if rc != 0:
+                        capture_err = f"waveInPrepareHeader[{i}] failed with code {rc}"
+                        break
+                    prepared[i] = True
+                    rc = int(winmm.waveInAddBuffer(h_in, ctypes.byref(hdrs[i]), ctypes.sizeof(hdrs[i])))
+                    if rc != 0:
+                        capture_err = f"waveInAddBuffer[{i}] failed with code {rc}"
+                        break
+                    queued[i] = True
+
+                if not capture_err:
+                    rc = int(winmm.waveInStart(h_in))
+                    if rc != 0:
+                        capture_err = f"waveInStart failed with code {rc}"
+                    else:
+                        started = True
+
+                if started:
+                    deadline = time.monotonic() + dur_cap + 2.0
+                    next_idx = 0
+                    should_stop = False
+                    while not should_stop:
+                        if cancel_evt.is_set():
+                            collector.stop_reason = "cancelled"
+                            break
+                        if time.monotonic() >= deadline:
+                            collector.stop_reason = "capture_timeout"
+                            break
+                        hdr = hdrs[next_idx]
+                        if hdr.dwFlags & WHDR_DONE:
+                            queued[next_idx] = False
+                            n_rec = int(hdr.dwBytesRecorded)
+                            if n_rec > 0:
+                                chunk = ctypes.string_at(hdr.lpData, min(n_rec, chunk_bytes))
+                                should_stop = collector.feed(chunk)
+                            if not should_stop and not cancel_evt.is_set():
+                                hdr.dwBytesRecorded = 0
+                                hdr.dwFlags &= ~WHDR_DONE
+                                rc = int(winmm.waveInAddBuffer(h_in, ctypes.byref(hdr), ctypes.sizeof(hdr)))
+                                if rc != 0:
+                                    capture_err = f"waveInAddBuffer requeue failed with code {rc}"
+                                    collector.stop_reason = "requeue_error"
+                                    break
+                                queued[next_idx] = True
+                            next_idx = (next_idx + 1) % n_bufs
+                        else:
+                            time.sleep(0.015)
+            finally:
+                # Always reset if ANY buffer was queued or device started, so driver returns buffers before Unprepare/Close.
+                if started or any(queued):
+                    rc_rst = int(winmm.waveInReset(h_in))
+                    if rc_rst != 0:
+                        cleanup_warnings.append(f"waveInReset={rc_rst}")
+                    t_end = time.monotonic() + 0.50
+                    while time.monotonic() < t_end:
+                        for i in range(len(hdrs)):
+                            if queued[i] and bool(hdrs[i].dwFlags & WHDR_DONE):
+                                queued[i] = False
+                        if not any(queued):
+                            break
+                        time.sleep(0.01)
+
+                still_in_driver = False
+                for i in range(len(hdrs)):
+                    if not prepared[i]:
+                        continue
+                    if queued[i] and not bool(hdrs[i].dwFlags & WHDR_DONE):
+                        # Driver did not return this buffer; pin memory to avoid UAF.
+                        still_in_driver = True
+                        cleanup_warnings.append(f"buffer[{i}]_still_queued")
+                        if len(self._leaked_refs) < 32:
+                            self._leaked_refs.append((h_in, hdrs[i], bufs[i]))
+                        continue
+                    rc_unp = int(winmm.waveInUnprepareHeader(h_in, ctypes.byref(hdrs[i]), ctypes.sizeof(hdrs[i])))
+                    if rc_unp != 0:
+                        still_in_driver = True
+                        cleanup_warnings.append(f"waveInUnprepareHeader[{i}]={rc_unp}")
+                        if len(self._leaked_refs) < 32:
+                            self._leaked_refs.append((h_in, hdrs[i], bufs[i]))
+                    else:
+                        prepared[i] = False
+
+                if not still_in_driver:
+                    rc_cls = int(winmm.waveInClose(h_in))
+                    if rc_cls != 0:
+                        cleanup_warnings.append(f"waveInClose={rc_cls}")
+                        if len(self._leaked_refs) < 32:
+                            self._leaked_refs.append((h_in, hdrs, bufs))
+
+            if capture_err and collector.total_samples <= 0:
+                out_err: dict[str, Any] = {
+                    "ok": False,
+                    "error": capture_err,
+                    "stop_reason": collector.stop_reason or "capture_error",
+                    "device": dev_name,
+                }
+                if cleanup_warnings:
+                    out_err["cleanup_warnings"] = cleanup_warnings
+                return out_err
+
+            if collector.total_samples <= 0:
+                reason = collector.stop_reason or "no_audio"
+                out_empty: dict[str, Any] = {
+                    "ok": False,
+                    "error": f"No audio samples captured (stop_reason={reason}, device={dev_name})",
+                    "stop_reason": reason,
+                    "device": dev_name,
+                }
+                if cleanup_warnings:
+                    out_empty["cleanup_warnings"] = cleanup_warnings
+                return out_empty
+
+            wav_bytes = collector.finalize_wav()
+            stop_reason = collector.stop_reason or "completed"
+            partial = bool(capture_err) or stop_reason in ("requeue_error", "capture_timeout")
+            res: dict[str, Any] = {
+                "ok": True,
+                "wav_bytes": wav_bytes,
+                "device": dev_name,
+                "sample_rate": sr,
+                "channels": ch,
+                "duration_sec": round(collector.total_sec, 3),
+                "speech_detected": collector.speech_detected,
+                "peak_rms": round(collector.peak_rms, 4),
+                "stop_reason": stop_reason,
+                "bytes": len(wav_bytes),
+            }
+            if partial:
+                res["partial"] = True
+            if capture_err:
+                res["warning"] = capture_err
+            if cleanup_warnings:
+                res["cleanup_warnings"] = cleanup_warnings
+            return res
+        finally:
+            with self._state_lock:
+                if self._active_cancel is cancel_evt:
+                    self._active_cancel = None
+            self._lock.release()
+
+
 class TtsDriver:
     """
     Multi-backend TTS synthesis & speaker playback driver.
@@ -672,6 +1118,85 @@ class TtsDriver:
             body = e.read().decode("utf-8", errors="replace")[:300]
             raise RuntimeError(f"openai_compat TTS HTTP {e.code}: {body}") from e
 
+    def _synth_hachimic(
+        self,
+        text: str,
+        *,
+        tcfg: dict[str, Any],
+        voice: str = "",
+        speed: float | None = None,
+    ) -> bytes:
+        base = str(tcfg.get("hachimic_url") or "http://127.0.0.1:8794").rstrip("/")
+        eff_voice = (voice or str(tcfg.get("hachimic_voice") or "kimi")).strip() or "kimi"
+        bundled = bool(tcfg.get("hachimic_bundled", eff_voice == "kimi"))
+        timeout = float(tcfg.get("timeout_sec", 90.0))
+        opener = _loopback_opener()
+        headers = {"X-Voice-Studio": "1", "Content-Type": "application/json"}
+
+        payload: dict[str, Any] = {"text": text, "voice": eff_voice, "temporary": True}
+        eff_speed = tcfg.get("speed_factor") if speed is None else speed
+        if eff_speed is not None and abs(float(eff_speed) - 1.0) > 1e-3:
+            payload["speed"] = float(eff_speed)
+
+        route = "/api/render-bundled" if bundled else "/api/render"
+        req = urllib.request.Request(
+            f"{base}{route}",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with opener.open(req, timeout=min(timeout, 20.0)) as resp:
+                job = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="replace")[:300]
+            raise RuntimeError(f"hachimic render HTTP {e.code}: {body}") from e
+
+        job_id = str(job.get("id") or "")
+        if not job_id:
+            raise RuntimeError(f"hachimic render returned no job id: {job}")
+
+        deadline = time.monotonic() + timeout
+        audio_id = ""
+        while time.monotonic() < deadline:
+            jreq = urllib.request.Request(
+                f"{base}/api/job",
+                data=json.dumps({"id": job_id}).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            with opener.open(jreq, timeout=15.0) as jresp:
+                state = json.loads(jresp.read().decode("utf-8", errors="replace"))
+            st = str(state.get("state") or "")
+            if st == "done":
+                res = state.get("result") or {}
+                audio_id = str(res.get("id") or "")
+                break
+            if st in ("failed", "cancelled"):
+                raise RuntimeError(f"hachimic render {st}: {state.get('error') or 'unknown'}")
+            time.sleep(0.16)
+
+        if not audio_id:
+            try:
+                creq = urllib.request.Request(
+                    f"{base}/api/cancel",
+                    data=json.dumps({"id": job_id}).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                opener.open(creq, timeout=3.0).close()
+            except Exception:
+                pass
+            raise TimeoutError(f"hachimic render timed out after {timeout:.0f}s")
+
+        areq = urllib.request.Request(
+            f"{base}/api/audio/{audio_id}",
+            headers={"X-Voice-Studio": "1"},
+            method="GET",
+        )
+        with opener.open(areq, timeout=20.0) as aresp:
+            return aresp.read()
+
     def _synth_sapi(self, text: str, *, voice: str = "", speed: float | None = None) -> bytes:
         if os.name != "nt":
             raise RuntimeError("Windows SAPI TTS is only available on Windows")
@@ -734,7 +1259,12 @@ class TtsDriver:
         tcfg = self._tts_cfg()
         chosen = (backend or str(tcfg.get("backend") or "gpt_sovits_v2")).strip().lower()
         if chosen == "auto":
-            chosen = "gpt_sovits_v2" if tcfg.get("ref_audio_path") or ref_audio_path else "sapi"
+            if tcfg.get("ref_audio_path") or ref_audio_path:
+                chosen = "gpt_sovits_v2"
+            elif tcfg.get("hachimic_url"):
+                chosen = "hachimic"
+            else:
+                chosen = "sapi"
         fallback_sapi = bool(tcfg.get("fallback_sapi", True)) and (backend == "")
 
         def _run_one(name: str) -> bytes:
@@ -748,11 +1278,13 @@ class TtsDriver:
                     text_lang=text_lang,
                     prompt_lang=prompt_lang,
                 )
+            if name == "hachimic":
+                return self._synth_hachimic(clean, tcfg=tcfg, voice=voice, speed=speed)
             if name == "openai_compat":
                 return self._synth_openai_compat(clean, tcfg=tcfg, voice=voice, speed=speed)
             if name == "sapi":
                 return self._synth_sapi(clean, voice=voice, speed=speed)
-            raise ValueError(f"Unknown TTS backend: '{name}' (use gpt_sovits_v2, openai_compat, or sapi)")
+            raise ValueError(f"Unknown TTS backend: '{name}' (use gpt_sovits_v2, hachimic, openai_compat, or sapi)")
 
         t0 = time.monotonic()
         fallback_used = False
@@ -833,3 +1365,125 @@ class TtsDriver:
             **meta,
             "wav_path": saved,
         }
+
+
+def _encode_multipart_wav(wav_bytes: bytes, fields: dict[str, str], filename: str = "audio.wav") -> tuple[bytes, str]:
+    boundary = f"----SkyboardAsr{uuid.uuid4().hex}"
+    parts: list[bytes] = []
+    for k, v in fields.items():
+        if not v:
+            continue
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode("utf-8")
+        )
+    parts.append(
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n"
+        f"Content-Type: audio/wav\r\n\r\n".encode("utf-8")
+    )
+    parts.append(wav_bytes)
+    parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+class AsrDriver:
+    """
+    Multi-backend speech-to-text driver:
+      - `hachimic`: POST {hachimic_url}/api/transcribe (SenseVoice local server, JSON base64 WAV)
+      - `openai_compat`: POST {base}/v1/audio/transcriptions (Whisper / FunASR multipart WAV)
+    """
+
+    def __init__(self, root: Path, cfg: dict[str, Any]):
+        self.root = root
+        self.cfg = cfg
+
+    def apply_config(self, cfg: dict[str, Any]) -> None:
+        self.cfg = cfg
+
+    def _asr_cfg(self) -> dict[str, Any]:
+        return dict((self.cfg.get("asr") or {}) if isinstance(self.cfg, dict) else {})
+
+    def _transcribe_hachimic(self, wav_bytes: bytes, *, acfg: dict[str, Any]) -> str:
+        base = str(acfg.get("hachimic_url") or "http://127.0.0.1:8794").rstrip("/")
+        timeout = float(acfg.get("timeout_sec", 45.0))
+        opener = _loopback_opener()
+        payload = {"wav": base64.b64encode(wav_bytes).decode("ascii")}
+        req = urllib.request.Request(
+            f"{base}/api/transcribe",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"X-Voice-Studio": "1", "Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="replace")[:300]
+            raise RuntimeError(f"hachimic transcribe HTTP {e.code}: {body}") from e
+        return str(data.get("text") or "").strip()
+
+    def _transcribe_openai_compat(
+        self,
+        wav_bytes: bytes,
+        *,
+        acfg: dict[str, Any],
+        language: str = "",
+        model: str = "",
+    ) -> str:
+        base = str(acfg.get("openai_base_url") or "").rstrip("/")
+        if not base:
+            raise ValueError("openai_compat ASR requires asr.openai_base_url")
+        if base.endswith("/audio/transcriptions"):
+            endpoint = base
+        elif base.endswith("/v1"):
+            endpoint = f"{base}/audio/transcriptions"
+        else:
+            endpoint = f"{base}/v1/audio/transcriptions"
+
+        key_env = str(acfg.get("openai_api_key_env") or "").strip()
+        api_key = resolve_env_secret(key_env, self.root) if key_env else ""
+        fields = {
+            "model": model or str(acfg.get("openai_model") or "whisper-1"),
+            "language": language or str(acfg.get("language") or ""),
+            "response_format": "json",
+        }
+        body, ctype = _encode_multipart_wav(wav_bytes, fields)
+        headers = {"Content-Type": ctype}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        timeout = float(acfg.get("timeout_sec", 45.0))
+        req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="replace")[:300]
+            raise RuntimeError(f"openai_compat ASR HTTP {e.code}: {err_body}") from e
+        try:
+            data = json.loads(raw)
+            return str(data.get("text") or "").strip()
+        except Exception:
+            return raw.strip()
+
+    def transcribe_wav(
+        self,
+        wav_bytes: bytes,
+        *,
+        backend: str = "",
+        language: str = "",
+        model: str = "",
+    ) -> dict[str, Any]:
+        if not wav_bytes:
+            return {"ok": False, "error": "Empty WAV bytes"}
+        acfg = self._asr_cfg()
+        chosen = (backend or str(acfg.get("backend") or "hachimic")).strip().lower()
+        if chosen == "auto":
+            chosen = "openai_compat" if (acfg.get("openai_base_url") and not acfg.get("hachimic_url")) else "hachimic"
+        t0 = time.monotonic()
+        if chosen == "hachimic":
+            text = self._transcribe_hachimic(wav_bytes, acfg=acfg)
+        elif chosen == "openai_compat":
+            text = self._transcribe_openai_compat(wav_bytes, acfg=acfg, language=language, model=model)
+        else:
+            raise ValueError(f"Unknown ASR backend: '{chosen}' (use hachimic or openai_compat)")
+        dt_ms = int((time.monotonic() - t0) * 1000)
+        return {"ok": True, "text": text, "backend": chosen, "asr_ms": dt_ms, "bytes": len(wav_bytes)}

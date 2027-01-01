@@ -29,7 +29,7 @@ from skyboard.providers import NullProvider
 from skyboard.config_ui import OnDemandConfigServer
 from skyboard.direct_control import DirectControlHub
 from skyboard.drivers.av_ring import AVRingWatcher, DeltaBundle
-from skyboard.drivers.media import AudioOutputDriver, CameraDriver, TtsDriver
+from skyboard.drivers.media import AsrDriver, AudioInputDriver, AudioOutputDriver, CameraDriver, TtsDriver
 from skyboard.drivers.cua_bridge import (
     CuaBridge,
     send_key_combo,
@@ -371,6 +371,73 @@ class _ToolRuntimeContext:
         devs = self.ctrl.audio_out.list_output_devices()
         return {"ok": True, "count": len(devs), "devices": devs}
 
+    def audio_inputs(self) -> dict[str, Any]:
+        devs = self.ctrl.audio_in.list_input_devices()
+        return {
+            "ok": True,
+            "count": len(devs),
+            "devices": devs,
+            "loopback_ready": bool(self.ctrl.av.audio_ok),
+        }
+
+    def listen(
+        self,
+        *,
+        source: str = "mic",
+        device: str = "",
+        seconds: float = 6.0,
+        vad_silence_sec: float = 1.2,
+        vad_threshold: float = 0.012,
+        sample_rate: int = 16000,
+        transcribe: bool = True,
+        asr_backend: str = "",
+        language: str = "",
+        return_wav_b64: bool = False,
+        save_path: str = "",
+        stop: bool = False,
+    ) -> dict[str, Any]:
+        if stop:
+            return self.ctrl.audio_in.stop()
+        src = (source or "mic").strip().lower()
+        if src == "loopback":
+            cap = self.ctrl.av.get_recent_loopback_wav(seconds=seconds, target_sr=sample_rate)
+        elif src == "mic":
+            asr_cfg = (self.cfg.get("asr") or {}) if isinstance(self.cfg, dict) else {}
+            eff_dev = device if device else str(asr_cfg.get("default_input_device") or "")
+            cap = self.ctrl.audio_in.record_wav(
+                device=eff_dev,
+                max_sec=seconds,
+                sample_rate=sample_rate,
+                vad_silence_sec=vad_silence_sec,
+                vad_threshold=vad_threshold,
+            )
+        else:
+            return {"ok": False, "error": f"Unknown listen source '{src}' (use 'mic' or 'loopback')"}
+
+        if not cap.get("ok"):
+            return cap
+
+        wav_bytes = bytes(cap.pop("wav_bytes", b""))
+        out: dict[str, Any] = {"ok": True, "source": src, **cap}
+        if save_path:
+            p = Path(os.path.expandvars(save_path)).expanduser()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(wav_bytes)
+            out["wav_path"] = str(p)
+        if return_wav_b64:
+            import base64
+            out["wav_b64"] = base64.b64encode(wav_bytes).decode("ascii")
+        if transcribe:
+            try:
+                tr = self.ctrl.asr.transcribe_wav(wav_bytes, backend=asr_backend, language=language)
+                out["text"] = str(tr.get("text") or "")
+                out["asr_backend"] = str(tr.get("backend") or "")
+                out["asr_ms"] = int(tr.get("asr_ms") or 0)
+            except Exception as e:
+                out["text"] = ""
+                out["asr_error"] = str(e)
+        return out
+
     def speak(
         self,
         *,
@@ -479,7 +546,9 @@ class SkyboardController:
         self.av = AVRingWatcher(self.cfg, telemetry=self.telemetry)
         self.camera = CameraDriver(self.cfg)
         self.audio_out = AudioOutputDriver()
+        self.audio_in = AudioInputDriver()
         self.tts = TtsDriver(root, self.cfg, self.audio_out)
+        self.asr = AsrDriver(root, self.cfg)
         self.script_rt = ScriptRuntime()
         self.overlay = ColorKeyOverlay(
             summon_key=str(hk.get("summon") or "double_rctrl"),
@@ -562,6 +631,7 @@ class SkyboardController:
             get_events=self._peer_get_events,
             get_camera=self._peer_get_camera,
             handle_speak=self._peer_handle_speak,
+            handle_listen=self._peer_handle_listen,
         )
 
         # Lightweight TOML mtime watcher for Ctrl+S hot-reload
@@ -1280,6 +1350,7 @@ class SkyboardController:
         self.av.apply_config(new_cfg)
         self.camera.apply_config(new_cfg)
         self.tts.apply_config(new_cfg)
+        self.asr.apply_config(new_cfg)
         if self.host.memory is not None and hasattr(self.host.memory, "apply_config"):
             self.host.memory.apply_config(new_cfg)
         self.mailbox.apply_config(new_cfg)
@@ -2036,6 +2107,9 @@ class SkyboardController:
     def _peer_handle_speak(self, body: dict[str, Any]) -> dict[str, Any]:
         return self.direct.call_tool("speak", dict(body or {}), {"refresh_frame": False})
 
+    def _peer_handle_listen(self, body: dict[str, Any]) -> dict[str, Any]:
+        return self.direct.call_tool("listen", dict(body or {}), {"refresh_frame": False})
+
     def on_auto_advance(self) -> None:
         if self.direct.event_routing_mode() == "direct" or isinstance(self.agent.provider, NullProvider):
             return
@@ -2568,6 +2642,7 @@ class SkyboardController:
         self.peer_link.stop()
         self.config_ui.stop()
         self.audio_out.stop()
+        self.audio_in.stop()
         self.av.stop()
         self.telemetry.close()
         self.cua.close()

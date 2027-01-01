@@ -14,7 +14,11 @@ Guards:
 
 from __future__ import annotations
 
+import base64
 import copy
+import ctypes
+import email.parser
+import email.policy
 import io
 import json
 import socket
@@ -34,8 +38,16 @@ from skyboard.agent import OverlayDirective
 from skyboard.config import DEFAULT_CONFIG, validate_config
 from skyboard.direct_client import SkyboardClient, SkyboardDirectError
 from skyboard.direct_control import DirectControlHub
-from skyboard.drivers.av_ring import DeltaBundle, DeltaEvent
-from skyboard.drivers.media import AudioOutputDriver, TtsDriver, parse_and_scale_wav
+from skyboard.drivers.av_ring import AVRingWatcher, DeltaBundle, DeltaEvent
+from skyboard.drivers.media import (
+    AsrDriver,
+    AudioInputDriver,
+    AudioOutputDriver,
+    TtsDriver,
+    VadChunkCollector,
+    encode_pcm16_wav,
+    parse_and_scale_wav,
+)
 from skyboard.peer_link import PeerLinkServer
 from skyboard.plugins import PluginHost
 from skyboard.providers import NullProvider, build_provider
@@ -99,6 +111,14 @@ class _StubRuntimeCtx:
             self.speak_unblock.set()
             return {"ok": True, "stopped": True}
         return {"ok": True, "volume": volume}
+
+    def audio_inputs(self) -> dict[str, Any]:
+        return {"ok": True, "count": 1, "devices": [{"id": 0, "name": "Blue Snowball"}], "loopback_ready": True}
+
+    def listen(self, *, source: str = "mic", seconds: float = 6.0, stop: bool = False, **_kw: Any) -> dict[str, Any]:
+        if stop:
+            return {"ok": True, "stopped": True}
+        return {"ok": True, "source": source, "seconds": seconds, "text": "测试听写"}
 
 
 class TestDirectControlAndMedia(unittest.TestCase):
@@ -168,6 +188,7 @@ class TestDirectControlAndMedia(unittest.TestCase):
                 drain=dr, limit=lim, include_images=img, wait_sec=w, after_seq=seq
             ),
             handle_speak=lambda body: hub.call_tool("speak", dict(body or {}), {"refresh_frame": False}),
+            handle_listen=lambda body: hub.call_tool("listen", dict(body or {}), {"refresh_frame": False}),
         )
         self.assertTrue(srv.start(cfg))
         try:
@@ -193,6 +214,17 @@ class TestDirectControlAndMedia(unittest.TestCase):
             with self.assertRaises(SkyboardDirectError) as cm_save:
                 cli.speak("nope", save_path="/tmp/should_not_write.wav")
             self.assertEqual(cm_save.exception.status, 403)
+
+            with self.assertRaises(SkyboardDirectError) as cm_lsave:
+                cli.listen(source="loopback", save_path="/tmp/should_not_write.wav")
+            self.assertEqual(cm_lsave.exception.status, 403)
+
+            r_in = cli.audio_inputs()
+            self.assertTrue(r_in["ok"])
+            self.assertEqual(r_in["result"]["devices"][0]["name"], "Blue Snowball")
+            r_listen = cli.listen(source="loopback", seconds=4.0)
+            self.assertTrue(r_listen["ok"])
+            self.assertEqual(r_listen["result"]["text"], "测试听写")
 
             # 3. Click, draw, zoom, and play_audio(volume=None) all work cleanly
             r_click = cli.click(320, 640)
@@ -356,6 +388,291 @@ class TestDirectControlAndMedia(unittest.TestCase):
         finally:
             tts_srv.shutdown()
             tts_srv.server_close()
+
+    def test_loopback_ring_vad_and_hachimic_tts_asr(self) -> None:
+        # 1. AVRingWatcher 30s loopback ring: distinct-amplitude FIFO eviction, wall-clock gaps, staleness, & sr cap
+        av = AVRingWatcher(copy.deepcopy(DEFAULT_CONFIG))
+        sr = 48000
+        for i in range(35):  # push 35 x 1s chunks with distinct constant amplitudes (i+1)*200
+            val = (i + 1) * 200
+            chunk = np.full(sr, val, dtype="<i2").tobytes()
+            av.push_loopback_pcm(chunk, sample_rate=sr, now=100.0 + i)
+
+        # At t=134.0 (immediately after chunk #34), last 3s MUST be chunks 32, 33, 34 (values 6600, 6800, 7000)
+        cap = av.get_recent_loopback_wav(seconds=3.0, target_sr=16000, now=134.0)
+        self.assertTrue(cap["ok"])
+        self.assertEqual(cap["sample_rate"], 16000)
+        self.assertAlmostEqual(cap["duration_sec"], 3.0, delta=0.05)
+        pcm, nch, sw, out_sr, dur = parse_and_scale_wav(cap["wav_bytes"], volume=1.0)
+        self.assertEqual((nch, sw, out_sr), (1, 2, 16000))
+        self.assertAlmostEqual(dur, 3.0, delta=0.05)
+        arr = np.frombuffer(pcm, dtype="<i2")
+        self.assertAlmostEqual(float(arr[4000:12000].mean()), 6600.0, delta=50.0)
+        self.assertAlmostEqual(float(arr[20000:28000].mean()), 6800.0, delta=50.0)
+        self.assertAlmostEqual(float(arr[36000:44000].mean()), 7000.0, delta=50.0)
+
+        # Natural wall-clock gap: 2s after last packet, requesting 3s yields ~1s audio + ~2s trailing silence
+        cap_gap = av.get_recent_loopback_wav(seconds=3.0, target_sr=16000, now=136.0)
+        self.assertTrue(cap_gap["ok"])
+        self.assertAlmostEqual(cap_gap["stale_sec"], 2.0, delta=0.05)
+        pcm_gap, *_ = parse_and_scale_wav(cap_gap["wav_bytes"], volume=1.0)
+        arr_gap = np.frombuffer(pcm_gap, dtype="<i2")
+        self.assertAlmostEqual(float(arr_gap[2000:12000].mean()), 7000.0, delta=80.0)
+        self.assertEqual(int(np.max(np.abs(arr_gap[-24000:]))), 0)
+
+        # Stale rejection: 60s after last packet, requesting 3s MUST NOT return stale meeting audio
+        cap_stale = av.get_recent_loopback_wav(seconds=3.0, target_sr=16000, now=194.0)
+        self.assertFalse(cap_stale["ok"])
+        self.assertGreaterEqual(cap_stale["stale_sec"], 60.0)
+
+        # Sample rate budget clamp: absurd target_sr must be bounded to <= 48000 Hz
+        cap_hi = av.get_recent_loopback_wav(seconds=1.0, target_sr=50_000_000, now=134.0)
+        self.assertTrue(cap_hi["ok"])
+        self.assertEqual(cap_hi["sample_rate"], 48000)
+        self.assertLessEqual(cap_hi["bytes"], 48000 * 2 + 128)
+
+        # 2. VadChunkCollector stops on trailing silence after speech onset
+        vad = VadChunkCollector(sample_rate=16000, max_sec=10.0, vad_silence_sec=0.6, vad_threshold=0.05, min_speech_sec=0.4)
+        quiet = bytes(int(16000 * 0.2) * 2)
+        loud = np.full(int(16000 * 0.2), 6000, dtype="<i2").tobytes()
+        self.assertFalse(vad.feed(quiet))
+        self.assertFalse(vad.feed(loud))
+        self.assertFalse(vad.feed(loud))  # 0.4s speech -> speech_detected
+        self.assertTrue(vad.speech_detected)
+        self.assertFalse(vad.feed(quiet))  # 0.2s silence
+        self.assertFalse(vad.feed(quiet))  # 0.4s silence
+        self.assertTrue(vad.feed(quiet))   # 0.6s silence -> stop!
+        self.assertEqual(vad.stop_reason, "vad_silence")
+        self.assertGreater(vad.total_samples, 0)
+        vad_wav = vad.finalize_wav()
+        self.assertGreater(len(vad_wav), 44)
+
+        # 3. Strict HachiMic + OpenAI-compat ASR HTTP contract (headers + decoded payloads + multipart parsing)
+        sample_wav = encode_pcm16_wav(loud, sample_rate=16000, channels=1)
+        seen_routes: list[tuple[str, str]] = []
+        seen_render: list[dict[str, Any]] = []
+        seen_jobs: list[dict[str, Any]] = []
+        seen_transcribe: list[dict[str, Any]] = []
+        seen_multipart: list[tuple[str, bytes]] = []
+        poll_count = [0]
+
+        class _StudioHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_args):
+                return
+
+            def _require_studio_header(self) -> bool:
+                hdr = self.headers.get("X-Voice-Studio") or ""
+                seen_routes.append((self.path, hdr))
+                if hdr != "1":
+                    self.send_response(403)
+                    self.end_headers()
+                    return False
+                return True
+
+            def do_GET(self):
+                if not self._require_studio_header():
+                    return
+                if self.path == "/api/audio/aud-1":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/wav")
+                    self.send_header("Content-Length", str(len(sample_wav)))
+                    self.end_headers()
+                    self.wfile.write(sample_wav)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(n)
+                if self.path == "/api/render-bundled":
+                    if not self._require_studio_header():
+                        return
+                    seen_render.append(json.loads(raw.decode("utf-8")))
+                    self._json({"id": "job-1"})
+                    return
+                if self.path == "/api/job":
+                    if not self._require_studio_header():
+                        return
+                    seen_jobs.append(json.loads(raw.decode("utf-8")))
+                    poll_count[0] += 1
+                    if poll_count[0] < 2:
+                        self._json({"state": "running"})
+                    else:
+                        self._json({"state": "done", "result": {"id": "aud-1"}})
+                    return
+                if self.path == "/api/transcribe":
+                    if not self._require_studio_header():
+                        return
+                    seen_transcribe.append(json.loads(raw.decode("utf-8")))
+                    self._json({"text": "哈基麦听写成功"})
+                    return
+                if self.path == "/v1/audio/transcriptions":
+                    seen_multipart.append((self.headers.get("Content-Type") or "", raw))
+                    self._json({"text": "whisper ok"})
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def _json(self, obj: dict[str, Any]):
+                b = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+        port = _free_port()
+        srv = HTTPServer(("127.0.0.1", port), _StudioHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            cfg = copy.deepcopy(DEFAULT_CONFIG)
+            cfg["tts"].update({"backend": "hachimic", "hachimic_url": f"http://127.0.0.1:{port}", "fallback_sapi": False})
+            cfg["asr"].update(
+                {
+                    "backend": "hachimic",
+                    "hachimic_url": f"http://127.0.0.1:{port}",
+                    "openai_base_url": f"http://127.0.0.1:{port}",
+                    "openai_model": "whisper-1",
+                    "language": "zh",
+                }
+            )
+            tts = TtsDriver(Path("/tmp"), cfg, AudioOutputDriver())
+            r_tts = tts.speak("你好哈基麦", voice="kimi", speed=1.15, play=False)
+            self.assertTrue(r_tts["ok"])
+            self.assertEqual(r_tts["backend"], "hachimic")
+            self.assertEqual(poll_count[0], 2)
+            self.assertEqual(seen_render[0]["text"], "你好哈基麦")
+            self.assertEqual(seen_render[0]["voice"], "kimi")
+            self.assertAlmostEqual(seen_render[0]["speed"], 1.15, delta=1e-3)
+            self.assertEqual(seen_jobs, [{"id": "job-1"}, {"id": "job-1"}])
+
+            asr = AsrDriver(Path("/tmp"), cfg)
+            r_hm = asr.transcribe_wav(sample_wav, backend="hachimic")
+            self.assertEqual(r_hm["text"], "哈基麦听写成功")
+            self.assertEqual(len(seen_transcribe), 1)
+            self.assertEqual(base64.b64decode(seen_transcribe[0]["wav"]), sample_wav)
+
+            r_oai = asr.transcribe_wav(sample_wav, backend="openai_compat")
+            self.assertEqual(r_oai["text"], "whisper ok")
+            self.assertEqual(len(seen_multipart), 1)
+            ctype, raw_mp = seen_multipart[0]
+            msg = email.parser.BytesParser(policy=email.policy.default).parsebytes(
+                f"Content-Type: {ctype}\r\nMIME-Version: 1.0\r\n\r\n".encode("ascii") + raw_mp
+            )
+            parts = {p.get_param("name", header="content-disposition"): p for p in msg.iter_parts()}
+            self.assertEqual(parts["file"].get_payload(decode=True), sample_wav)
+            self.assertEqual(parts["model"].get_content().strip(), "whisper-1")
+            self.assertEqual(parts["language"].get_content().strip(), "zh")
+            self.assertEqual(
+                [p for p, _ in seen_routes],
+                ["/api/render-bundled", "/api/job", "/api/job", "/api/audio/aud-1", "/api/transcribe"],
+            )
+            self.assertTrue(all(h == "1" for _, h in seen_routes))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_wavein_partial_failure_cleanup_busy_and_zero_sample_rejection(self) -> None:
+        from skyboard.drivers.media import WHDR_DONE
+
+        class _FakeWinmm:
+            def __init__(self, *, fail_add_at: int = -1, never_done: bool = False):
+                self.fail_add_at = fail_add_at
+                self.never_done = never_done
+                self.add_calls = 0
+                self.calls: list[str] = []
+                self.queued_hdrs: list[Any] = []
+                self.prepared_ptrs: set[int] = set()
+                self.unprepared_while_queued = False
+
+            def _hdr(self, ref):
+                return ref._obj
+
+            def waveInOpen(self, h_ref, _dev, _fmt, _cb, _inst, _flags):
+                h_ref._obj.value = 0x1234
+                self.calls.append("open")
+                return 0
+
+            def waveInPrepareHeader(self, _h, hdr_ref, _sz):
+                hdr = self._hdr(hdr_ref)
+                self.prepared_ptrs.add(ctypes.addressof(hdr))
+                self.calls.append("prepare")
+                return 0
+
+            def waveInAddBuffer(self, _h, hdr_ref, _sz):
+                idx = self.add_calls
+                self.add_calls += 1
+                self.calls.append(f"add:{idx}")
+                if idx == self.fail_add_at:
+                    return 7  # MMSYSERR_NOMEM
+                hdr = self._hdr(hdr_ref)
+                self.queued_hdrs.append(hdr)
+                return 0
+
+            def waveInStart(self, _h):
+                self.calls.append("start")
+                return 0
+
+            def waveInReset(self, _h):
+                self.calls.append("reset")
+                for hdr in self.queued_hdrs:
+                    hdr.dwFlags |= WHDR_DONE
+                self.queued_hdrs.clear()
+                return 0
+
+            def waveInUnprepareHeader(self, _h, hdr_ref, _sz):
+                hdr = self._hdr(hdr_ref)
+                if hdr in self.queued_hdrs:
+                    self.unprepared_while_queued = True
+                    return 33  # WAVERR_STILLPLAYING
+                self.prepared_ptrs.discard(ctypes.addressof(hdr))
+                self.calls.append("unprepare")
+                return 0
+
+            def waveInClose(self, _h):
+                self.calls.append("close")
+                return 0
+
+        # Case 1: waveInAddBuffer fails on buffer #2 BEFORE waveInStart -> MUST Reset before Unprepare & Close!
+        fake1 = _FakeWinmm(fail_add_at=2)
+        drv1 = AudioInputDriver(winmm_override=fake1)
+        r1 = drv1.record_wav(max_sec=1.0)
+        self.assertFalse(r1["ok"])
+        self.assertIn("waveInAddBuffer[2]", r1["error"])
+        self.assertFalse(fake1.unprepared_while_queued)
+        self.assertIn("reset", fake1.calls)
+        self.assertNotIn("start", fake1.calls)
+        rst_i = fake1.calls.index("reset")
+        unp_i = fake1.calls.index("unprepare")
+        cls_i = fake1.calls.index("close")
+        self.assertLess(rst_i, unp_i)
+        self.assertLess(unp_i, cls_i)
+        self.assertEqual(fake1.calls.count("unprepare"), 3)  # buffers 0, 1, 2 were prepared
+
+        # Case 2: Concurrent call while recording returns busy immediately (does not queue behind stop)
+        fake2 = _FakeWinmm(never_done=True)
+        drv2 = AudioInputDriver(winmm_override=fake2)
+        res_holder: dict[str, Any] = {}
+
+        def _bg_rec():
+            res_holder["first"] = drv2.record_wav(max_sec=5.0)
+
+        th = threading.Thread(target=_bg_rec, daemon=True)
+        th.start()
+        t_wait = time.monotonic() + 1.0
+        while "start" not in fake2.calls and time.monotonic() < t_wait:
+            time.sleep(0.01)
+        r_busy = drv2.record_wav(max_sec=1.0)
+        self.assertFalse(r_busy["ok"])
+        self.assertTrue(r_busy.get("busy"))
+        st = drv2.stop()
+        self.assertTrue(st["stopped"])
+        th.join(timeout=2.0)
+        # Cancelled with 0 samples must return ok=False (never empty WAV as success!)
+        self.assertFalse(res_holder["first"]["ok"])
+        self.assertEqual(res_holder["first"]["stop_reason"], "cancelled")
+        self.assertIn("close", fake2.calls)
 
 
 if __name__ == "__main__":

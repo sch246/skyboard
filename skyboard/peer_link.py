@@ -13,6 +13,7 @@ Enables true event-driven bidirectional communication between a remote/local DSH
   - POST /api/tool              : invoke a Skyboard tool directly (bypasses fast-brain LLM!)
   - GET  /api/events            : poll/drain AV-ring & watch_blocks/wait_screen events (supports wait_sec long-poll)
   - POST /api/speak             : synthesize TTS & play to speaker / virtual audio device directly
+  - POST /api/listen            : record microphone (with VAD) or slice 30s system loopback ring + optional ASR
   - POST /api/message           : chat/instruct/notify/mail Skyboard directly (sync reply, async callback, or non-intrusive mailbox)
   - POST /api/mailbox/push      : receive real-time DSH mailbox push envelopes (persisted without interrupting desktop)
   - GET  /api/mailbox           : inspect local mailbox unread/recent messages
@@ -65,6 +66,7 @@ class PeerLinkServer:
         get_events: Callable[[bool, int, bool, float, int], dict[str, Any]] | None = None,
         get_camera: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         handle_speak: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        handle_listen: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ):
         self.root = root
         self.cfg = cfg
@@ -82,6 +84,7 @@ class PeerLinkServer:
         self.get_events = get_events
         self.get_camera = get_camera
         self.handle_speak = handle_speak
+        self.handle_listen = handle_listen
 
         self._lock = threading.Lock()
         self._server: _ReusableThreadingHTTPServer | None = None
@@ -314,6 +317,14 @@ class PeerLinkServer:
                             self._send(501, {"ok": False, "error": "speak handler not enabled"})
                             return
                         res = outer.handle_speak(body)
+                        code = int(res.pop("_http_status", 200 if res.get("ok", True) else 400))
+                        self._send(code, res)
+                        return
+                    if path == "/api/listen":
+                        if outer.handle_listen is None:
+                            self._send(501, {"ok": False, "error": "listen handler not enabled"})
+                            return
+                        res = outer.handle_listen(body)
                         code = int(res.pop("_http_status", 200 if res.get("ok", True) else 400))
                         self._send(code, res)
                         return

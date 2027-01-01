@@ -27,9 +27,11 @@ from __future__ import annotations
 import base64
 import collections
 import ctypes
+import io
 import math
 import threading
 import time
+import wave
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -219,6 +221,24 @@ class _WAVEFORMATEX(ctypes.Structure):
         ("wBitsPerSample", ctypes.c_uint16),
         ("cbSize", ctypes.c_uint16),
     ]
+
+
+class _WAVEFORMATEXTENSIBLE(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("Format", _WAVEFORMATEX),
+        ("wValidBitsPerSample", ctypes.c_uint16),
+        ("dwChannelMask", ctypes.c_uint32),
+        ("SubFormat", _GUID),
+    ]
+
+
+_KSDATAFORMAT_SUBTYPE_PCM = _GUID.from_str("{00000001-0000-0010-8000-00AA00389B71}")
+_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = _GUID.from_str("{00000003-0000-0010-8000-00AA00389B71}")
+
+
+def _guid_eq(a: _GUID, b: _GUID) -> bool:
+    return a.Data1 == b.Data1 and a.Data2 == b.Data2 and a.Data3 == b.Data3 and bytes(a.Data4) == bytes(b.Data4)
 
 
 def _vt(ptr: int, idx: int, restype, argtypes, *args):
@@ -628,6 +648,12 @@ class AVRingWatcher:
         self.audio_rms_recent = 0.0
         self.audio_active_ts = 0.0
         self.audio_ok = False
+        self._audio_ring_lock = threading.Lock()
+        self._audio_pcm_ring: collections.deque[tuple[float, bytes]] = collections.deque()
+        self._audio_ring_samples: int = 0
+        self._audio_ring_sr: int = 48000
+        self._audio_ring_last_ts: float = 0.0
+        self._audio_ring_max_sec: float = 30.0
         self.dynamic_cells = 0
 
         # Collector / Gate state
@@ -1426,6 +1452,8 @@ class AVRingWatcher:
             time.sleep(max(0.05, 0.38 - (time.monotonic() - t0)))
 
     def _audio_loop(self) -> None:
+        ole32 = None
+        p_fmt = ctypes.c_void_p()
         try:
             ole32 = ctypes.windll.ole32
             ole32.CoInitializeEx(None, 0)
@@ -1442,36 +1470,203 @@ class AVRingWatcher:
             p_ac = ctypes.c_void_p()
             if _vt(p_dev.value, 3, ctypes.c_long, [ctypes.POINTER(_GUID), ctypes.c_uint, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(iid_ac), 23, None, ctypes.byref(p_ac)) != 0:
                 return
-            p_fmt = ctypes.c_void_p()
             if _vt(p_ac.value, 8, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(p_fmt)) != 0:
                 return
             wfx = ctypes.cast(p_fmt, ctypes.POINTER(_WAVEFORMATEX)).contents
-            ch, bits = int(wfx.nChannels), int(wfx.wBitsPerSample)
+            ch, bits, sr = int(wfx.nChannels), int(wfx.wBitsPerSample), int(wfx.nSamplesPerSec)
+            tag = int(wfx.wFormatTag)
+            if sr <= 0:
+                sr = 48000
+            if ch <= 0:
+                return
+            # Identify mix sample format explicitly (IEEE float32 vs PCM int16/int32)
+            sample_kind = ""
+            if tag == 3 and bits == 32:
+                sample_kind = "f32"
+            elif tag == 1 and bits == 16:
+                sample_kind = "i16"
+            elif tag == 1 and bits == 32:
+                sample_kind = "i32"
+            elif tag == 0xFFFE and int(wfx.cbSize) >= 22:
+                wfxe = ctypes.cast(p_fmt, ctypes.POINTER(_WAVEFORMATEXTENSIBLE)).contents
+                if _guid_eq(wfxe.SubFormat, _KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) and bits == 32:
+                    sample_kind = "f32"
+                elif _guid_eq(wfxe.SubFormat, _KSDATAFORMAT_SUBTYPE_PCM) and bits == 16:
+                    sample_kind = "i16"
+                elif _guid_eq(wfxe.SubFormat, _KSDATAFORMAT_SUBTYPE_PCM) and bits == 32:
+                    sample_kind = "i32"
+            if not sample_kind:
+                return
             if _vt(p_ac.value, 3, ctypes.c_long, [ctypes.c_uint, ctypes.c_uint, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_void_p, ctypes.c_void_p], 0, 0x00020000, 10_000_000, 0, p_fmt, None) != 0:
                 return
             p_cap = ctypes.c_void_p()
             if _vt(p_ac.value, 14, ctypes.c_long, [ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(iid_cap), ctypes.byref(p_cap)) != 0:
                 return
-            _vt(p_ac.value, 10, ctypes.c_long, [])
+            if _vt(p_ac.value, 10, ctypes.c_long, []) != 0:
+                return
             self.audio_ok = True
+            bytes_per_sample = bits // 8
             while not self.stop_evt.is_set():
                 pkt = ctypes.c_uint32(0)
-                _vt(p_cap.value, 5, ctypes.c_long, [ctypes.POINTER(ctypes.c_uint32)], ctypes.byref(pkt))
+                if _vt(p_cap.value, 5, ctypes.c_long, [ctypes.POINTER(ctypes.c_uint32)], ctypes.byref(pkt)) != 0:
+                    break
                 while pkt.value > 0:
                     p_data = ctypes.c_void_p()
                     nframes = ctypes.c_uint32(0)
                     flags = ctypes.c_uint32(0)
                     if _vt(p_cap.value, 3, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p, ctypes.c_void_p], ctypes.byref(p_data), ctypes.byref(nframes), ctypes.byref(flags), None, None) != 0:
                         break
-                    if nframes.value > 0 and p_data.value and not (flags.value & 0x2) and bits == 32:
-                        arr = np.frombuffer(ctypes.string_at(p_data.value, nframes.value * ch * 4), dtype=np.float32)
-                        rms = float(np.sqrt(np.mean(arr * arr)))
-                        with self._lock:
-                            self.audio_rms_recent = rms
-                            if rms > 0.004:
-                                self.audio_active_ts = time.monotonic()
+                    nf = int(nframes.value)
+                    if nf > 0:
+                        if (flags.value & 0x2) or not p_data.value:
+                            self.push_loopback_pcm(bytes(nf * 2), sample_rate=sr)
+                        else:
+                            raw = ctypes.string_at(p_data.value, nf * ch * bytes_per_sample)
+                            if sample_kind == "f32":
+                                arr = np.frombuffer(raw, dtype=np.float32)
+                            elif sample_kind == "i16":
+                                arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+                            else:
+                                arr = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+                            rms = float(np.sqrt(np.mean(arr * arr)))
+                            with self._lock:
+                                self.audio_rms_recent = rms
+                                if rms > 0.004:
+                                    self.audio_active_ts = time.monotonic()
+                            mono = arr.reshape(-1, ch).mean(axis=1) if ch > 1 else arr
+                            pcm16 = np.clip(np.rint(mono * 32767.0), -32768, 32767).astype("<i2").tobytes()
+                            self.push_loopback_pcm(pcm16, sample_rate=sr)
                     _vt(p_cap.value, 4, ctypes.c_long, [ctypes.c_uint32], nframes.value)
-                    _vt(p_cap.value, 5, ctypes.c_long, [ctypes.POINTER(ctypes.c_uint32)], ctypes.byref(pkt))
+                    if _vt(p_cap.value, 5, ctypes.c_long, [ctypes.POINTER(ctypes.c_uint32)], ctypes.byref(pkt)) != 0:
+                        pkt.value = 0
+                        break
                 time.sleep(0.08)
         except Exception:
             pass
+        finally:
+            self.audio_ok = False
+            if ole32 is not None and p_fmt.value:
+                try:
+                    ole32.CoTaskMemFree(p_fmt)
+                except Exception:
+                    pass
+
+    def push_loopback_pcm(
+        self,
+        pcm_int16_mono: bytes,
+        *,
+        sample_rate: int = 48000,
+        now: float | None = None,
+    ) -> None:
+        """Append mono 16-bit PCM chunk into the wall-clock-aligned 30s loopback ring."""
+        if not pcm_int16_mono:
+            return
+        sr = max(8000, min(96000, int(sample_rate)))
+        n_samples = len(pcm_int16_mono) // 2
+        if n_samples <= 0:
+            return
+        t_now = time.monotonic() if now is None else float(now)
+        chunk_bytes = pcm_int16_mono[: n_samples * 2]
+        chunk_dur = n_samples / float(sr)
+        max_samples = int(sr * self._audio_ring_max_sec)
+        with self._audio_ring_lock:
+            if sr != self._audio_ring_sr:
+                self._audio_pcm_ring.clear()
+                self._audio_ring_samples = 0
+                self._audio_ring_sr = sr
+                self._audio_ring_last_ts = 0.0
+            if self._audio_ring_last_ts > 0.0:
+                gap_sec = (t_now - chunk_dur) - self._audio_ring_last_ts
+                if gap_sec >= self._audio_ring_max_sec:
+                    self._audio_pcm_ring.clear()
+                    self._audio_ring_samples = 0
+                elif gap_sec > 0.25:
+                    gap_samples = min(max_samples, int(round(gap_sec * sr)))
+                    if gap_samples > 0:
+                        self._audio_pcm_ring.append((t_now - chunk_dur, bytes(gap_samples * 2)))
+                        self._audio_ring_samples += gap_samples
+            self._audio_pcm_ring.append((t_now, chunk_bytes))
+            self._audio_ring_samples += n_samples
+            self._audio_ring_last_ts = max(self._audio_ring_last_ts, t_now)
+            cutoff = self._audio_ring_last_ts - self._audio_ring_max_sec
+            while self._audio_pcm_ring and (
+                self._audio_ring_samples > max_samples or self._audio_pcm_ring[0][0] < cutoff
+            ):
+                _old_ts, old = self._audio_pcm_ring.popleft()
+                self._audio_ring_samples -= len(old) // 2
+
+    def get_recent_loopback_wav(
+        self,
+        seconds: float = 10.0,
+        *,
+        target_sr: int = 16000,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Extract the last `seconds` (0.5..30s) of natural wall-clock loopback audio as mono 16-bit WAV."""
+        sec = max(0.5, min(self._audio_ring_max_sec, float(seconds)))
+        t_now = time.monotonic() if now is None else float(now)
+        with self._audio_ring_lock:
+            if not self._audio_pcm_ring or self._audio_ring_samples <= 0 or self._audio_ring_last_ts <= 0.0:
+                return {
+                    "ok": False,
+                    "error": "No system loopback audio buffered yet (WASAPI loopback inactive or silent)",
+                }
+            sr = self._audio_ring_sr
+            last_ts = self._audio_ring_last_ts
+            chunks = [b for _ts, b in self._audio_pcm_ring]
+
+        staleness = max(0.0, t_now - last_ts)
+        if staleness >= sec:
+            return {
+                "ok": False,
+                "error": (
+                    f"No system loopback audio within the last {sec:.1f}s "
+                    f"(last audio packet was {staleness:.1f}s ago)"
+                ),
+                "stale_sec": round(staleness, 2),
+                "loopback_ready": bool(self.audio_ok),
+            }
+
+        need_samples = int(round(sec * sr))
+        raw = b"".join(chunks)
+        arr = np.frombuffer(raw, dtype="<i2")
+        if staleness > 0.05:
+            pad_samples = min(need_samples, int(round(staleness * sr)))
+            if pad_samples > 0:
+                arr = np.concatenate([arr, np.zeros(pad_samples, dtype="<i2")])
+        if arr.size > need_samples:
+            arr = arr[-need_samples:]
+        if arr.size == 0:
+            return {"ok": False, "error": "Empty loopback audio slice"}
+
+        rms = float(np.sqrt(np.mean((arr.astype(np.float32) / 32768.0) ** 2)))
+        req_sr = max(8000, min(48000, int(target_sr))) if int(target_sr or 0) > 0 else max(8000, min(48000, sr))
+        out_sr = sr
+        out_arr = arr
+        max_out_samples = int(48000 * self._audio_ring_max_sec)
+        if req_sr != sr and arr.size > 1:
+            n_out = max(1, min(max_out_samples, int(round(arr.size * (req_sr / float(sr))))))
+            xp = np.linspace(0.0, 1.0, num=arr.size, dtype=np.float32)
+            x_new = np.linspace(0.0, 1.0, num=n_out, dtype=np.float32)
+            resampled = np.interp(x_new, xp, arr.astype(np.float32))
+            out_arr = np.clip(np.rint(resampled), -32768, 32767).astype("<i2")
+            out_sr = req_sr
+
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(out_sr)
+            wf.writeframes(out_arr.tobytes())
+        wav_bytes = buf.getvalue()
+        return {
+            "ok": True,
+            "wav_bytes": wav_bytes,
+            "duration_sec": round(out_arr.size / float(out_sr), 3),
+            "sample_rate": out_sr,
+            "source_sample_rate": sr,
+            "channels": 1,
+            "rms": round(rms, 4),
+            "stale_sec": round(staleness, 2),
+            "bytes": len(wav_bytes),
+        }

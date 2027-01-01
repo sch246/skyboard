@@ -170,3 +170,46 @@ class SkyboardClient:
         if save_path:
             body["save_path"] = save_path
         return self._req("POST", "/api/speak", body)
+
+    def audio_inputs(self) -> dict[str, Any]:
+        return self.call("audio_inputs", {})
+
+    def listen(
+        self,
+        *,
+        source: str = "mic",
+        device: str = "",
+        seconds: float = 6.0,
+        vad_silence_sec: float = 1.2,
+        vad_threshold: float | None = None,
+        sample_rate: int | None = None,
+        transcribe: bool = True,
+        asr_backend: str = "",
+        language: str = "",
+        return_wav_b64: bool = False,
+        save_path: str = "",
+        stop: bool = False,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "source": source,
+            "seconds": seconds,
+            "vad_silence_sec": vad_silence_sec,
+            "transcribe": transcribe,
+            "return_wav_b64": return_wav_b64,
+            "stop": stop,
+        }
+        if device:
+            body["device"] = device
+        if vad_threshold is not None:
+            body["vad_threshold"] = vad_threshold
+        if sample_rate is not None:
+            body["sample_rate"] = sample_rate
+        if asr_backend:
+            body["asr_backend"] = asr_backend
+        if language:
+            body["language"] = language
+        if save_path:
+            body["save_path"] = save_path
+        eff_timeout = float(timeout) if timeout is not None else max(self.timeout, float(seconds) + 55.0)
+        return self._req("POST", "/api/listen", body, timeout=eff_timeout)

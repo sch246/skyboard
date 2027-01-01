@@ -40,8 +40,10 @@ DIRECT_DESKTOP_TOOLS: frozenset[str] = frozenset(
         "camera_snap",
         "camera_list",
         "audio_devices",
+        "audio_inputs",
         "speak",
         "play_audio",
+        "listen",
     }
 )
 
@@ -73,6 +75,8 @@ LOCK_FREE_MEDIA_TOOLS: frozenset[str] = frozenset(
         "speak",
         "play_audio",
         "audio_devices",
+        "audio_inputs",
+        "listen",
         "camera_snap",
         "camera_list",
     }
@@ -249,13 +253,13 @@ class DirectControlHub:
             }
         if (
             self.direct_tools_mode() == "desktop"
-            and tool_name == "speak"
+            and tool_name in ("speak", "listen")
             and str(call_args.get("save_path") or "").strip()
         ):
             return {
                 "ok": False,
                 "tool": tool_name,
-                "error": "speak.save_path writes arbitrary host files and requires peer_link.direct_tools='all'.",
+                "error": f"{tool_name}.save_path writes arbitrary host files and requires peer_link.direct_tools='all'.",
                 "_http_status": 403,
             }
 
