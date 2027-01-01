@@ -30,6 +30,7 @@ from skyboard.config_ui import OnDemandConfigServer
 from skyboard.direct_control import DirectControlHub
 from skyboard.drivers.av_ring import AVRingWatcher, DeltaBundle
 from skyboard.drivers.media import AsrDriver, AudioInputDriver, AudioOutputDriver, CameraDriver, TtsDriver
+from skyboard.drivers.voice_engine import AudioPassthroughRouter, VoiceDaemon, VoiceUtterance
 from skyboard.drivers.cua_bridge import (
     CuaBridge,
     send_key_combo,
@@ -105,6 +106,9 @@ class _Signals(QObject):
     mailbox_unread_changed = pyqtSignal(int)
     sessions_refreshed = pyqtSignal()
     peers_refreshed = pyqtSignal()
+    voice_state_changed = pyqtSignal(str, str)
+    voice_result_ready = pyqtSignal(dict)
+    voice_wake_rejected = pyqtSignal(str, str)
 
 
 class _ToolRuntimeContext:
@@ -549,11 +553,24 @@ class SkyboardController:
         self.audio_in = AudioInputDriver()
         self.tts = TtsDriver(root, self.cfg, self.audio_out)
         self.asr = AsrDriver(root, self.cfg)
+        self.voice = VoiceDaemon(
+            root,
+            self.cfg,
+            on_utterance=self._on_voice_utterance_bg,
+            on_state_changed=lambda st, d: self.sig.voice_state_changed.emit(st, d),
+            on_wake_rejected=lambda kw, reason: self.sig.voice_wake_rejected.emit(kw, reason),
+        )
+        self._voice_stop_on_release: bool = False
+        self._pending_palette_audios: list[dict[str, str]] = []
         self.script_rt = ScriptRuntime()
+        vc = self.cfg.get("voice") or {}
         self.overlay = ColorKeyOverlay(
-            summon_key=str(hk.get("summon") or "double_rctrl"),
+            summon_key=str(hk.get("summon") or "ctrl+space"),
+            voice_key=str(hk.get("voice") or "rctrl+space"),
             panic_key=str(hk.get("panic") or "double_rshift"),
             double_tap_ms=int(hk.get("double_tap_window_ms") or hk.get("double_rctrl_window_ms") or 420),
+            voice_hold_threshold_ms=int(hk.get("voice_hold_threshold_ms") or 320),
+            voice_mode=str(vc.get("hotkey_mode") or "hybrid"),
             default_fade_ms=int(gen.get("toast_fade_ms") or 1800),
             annotation_auto_fade_sec=float(ov_cfg.get("annotation_auto_fade_sec", 0) or 0),
             draw_animation_ms=int(ov_cfg.get("draw_animation_ms", 280)),
@@ -561,7 +578,12 @@ class SkyboardController:
         )
         self.catcher = SketchCatcher()
         self.palette = CommandPalette()
-        self.palette.set_hotkey_labels(self.overlay.summon_label)
+        self.palette.set_hotkey_labels(
+            self.overlay.summon_label,
+            voice_label=self.overlay.voice_label,
+            voice_mode=str(vc.get("hotkey_mode") or "hybrid"),
+            hold_threshold_ms=int(hk.get("voice_hold_threshold_ms") or 320),
+        )
         self._schema_fields: list[dict[str, Any]] = self._load_schema_fields()
         self._history_path: Path = self.state_dir / "input_history.jsonl"
         self._reply_history_path: Path = self.state_dir / "reply_history.jsonl"
@@ -599,6 +621,12 @@ class SkyboardController:
             config_path,
             on_applied=lambda new_cfg: self.sig.config_reloaded.emit(new_cfg),
             get_runtime_stats=self._runtime_stats,
+            voice_handlers={
+                "status": self.voice.status,
+                "enroll": self._ui_voiceprint_enroll,
+                "test": self._ui_voiceprint_test,
+                "clear": self._ui_voiceprint_clear,
+            },
         )
 
         # Direct-control facade (bypass fast-brain LLM when invoked over Peer-Link)
@@ -646,6 +674,10 @@ class SkyboardController:
         self.overlay.panic_cleared.connect(self.on_panic)
         self.overlay.human_action.connect(self.av.notify_human_action)
         self.overlay.alt_state_changed.connect(self.on_alt_changed)
+        self.overlay.voice_pressed.connect(self._on_voice_trigger_pressed)
+        self.overlay.voice_hold_engaged.connect(self._on_voice_trigger_hold_engaged)
+        self.overlay.voice_hold_released.connect(self._on_voice_trigger_hold_released)
+        self.overlay.voice_tapped.connect(self._on_voice_trigger_tapped)
 
         self.catcher.stroke_started.connect(self.overlay.add_stroke_start)
         self.catcher.stroke_started.connect(lambda _x, _y: self.mailbox.mark_human_active())
@@ -661,6 +693,10 @@ class SkyboardController:
         self.palette.cancelled.connect(self.cancel_summon)
         self.palette.sketch_toggled.connect(self.on_sketch_toggled)
         self.palette.clear_strokes_clicked.connect(self.overlay.clear_user_strokes)
+        self.palette.mic_pressed.connect(self._on_voice_trigger_pressed)
+        self.palette.mic_hold_engaged.connect(self._on_voice_trigger_hold_engaged)
+        self.palette.mic_hold_released.connect(self._on_voice_trigger_hold_released)
+        self.palette.mic_tapped.connect(self._on_voice_trigger_tapped)
         self.palette.reply_previewed.connect(self._on_reply_previewed)
         self.palette.reply_copied.connect(lambda txt: set_clipboard_text(txt))
         self.palette.banner_scroll_requested.connect(self.overlay.scroll_banner)
@@ -682,6 +718,9 @@ class SkyboardController:
         self.sig.mailbox_unread_changed.connect(self._on_mailbox_unread_changed)
         self.sig.sessions_refreshed.connect(self._on_sessions_refreshed)
         self.sig.peers_refreshed.connect(self._on_peers_refreshed)
+        self.sig.voice_state_changed.connect(self._on_voice_state_changed)
+        self.sig.voice_result_ready.connect(self._on_voice_result_ready)
+        self.sig.voice_wake_rejected.connect(self._on_voice_wake_rejected)
 
     def _load_input_history(self) -> list[dict[str, Any]]:
         """Load append-only JSONL rich command/prompt history (auto-migrating legacy JSON if present)."""
@@ -970,6 +1009,8 @@ class SkyboardController:
             ("/status", "查看模型、KV 缓存命中、感知流与 DSH 绑定状态", True),
             ("/set ", "热改任意配置键：/set <键> <值>", False),
             ("/probe ", "开关 L1 静默主动探针：on / off", False),
+            ("/wake ", "开关或查看语音唤醒词积木：on / off / status", False),
+            ("/voiceprint ", "iPad 同款声纹录入/测试/清空：enroll / test / status / clear", False),
             ("/provider ", "秒切模型服务商（无需重启）", False),
             ("/auto ", "开关收集流自动跟进：on / off", False),
             ("/toml", "打开 skyboard.toml（Ctrl+S 自动热更新）", True),
@@ -1004,14 +1045,22 @@ class SkyboardController:
         cmd_head, rest = text.split(" ", 1)
         cmd_low = cmd_head.lower()
 
-        # Level 2: /probe & /auto
-        if cmd_low in ("/probe", "/auto"):
+        # Level 2: /probe, /auto, /wake, /voiceprint
+        if cmd_low in ("/probe", "/auto", "/wake", "/voiceprint"):
             arg_q = rest.strip().lower()
-            opts = (
-                [("on", "开启 L1 静默主动探针"), ("off", "关闭 L1 静默主动探针")]
-                if cmd_low == "/probe"
-                else [("on", "开启收集流自动跟进"), ("off", "关闭自动跟进")]
-            )
+            if cmd_low == "/probe":
+                opts = [("on", "开启 L1 静默主动探针"), ("off", "关闭 L1 静默主动探针")]
+            elif cmd_low == "/auto":
+                opts = [("on", "开启收集流自动跟进"), ("off", "关闭自动跟进")]
+            elif cmd_low == "/wake":
+                opts = [("on", "开启唤醒词积木"), ("off", "关闭唤醒词积木（0% CPU）"), ("status", "查看语音与唤醒积木状态")]
+            else:
+                opts = [
+                    ("enroll", "录入一遍声纹（像 iPad 念 3 遍唤醒词）"),
+                    ("test", "现场测试声纹相似度"),
+                    ("status", "查看声纹录入状态"),
+                    ("clear", "清空已录声纹"),
+                ]
             return [
                 {"insert": f"{cmd_low} {o}", "label": f"{cmd_low} {o}", "desc": d, "submit": True}
                 for o, d in opts
@@ -1351,21 +1400,31 @@ class SkyboardController:
         self.camera.apply_config(new_cfg)
         self.tts.apply_config(new_cfg)
         self.asr.apply_config(new_cfg)
+        self.voice.apply_config(new_cfg)
         if self.host.memory is not None and hasattr(self.host.memory, "apply_config"):
             self.host.memory.apply_config(new_cfg)
         self.mailbox.apply_config(new_cfg)
         self.peer_link.apply_config(new_cfg)
         ov_cfg = new_cfg.get("overlay") or {}
+        vc = new_cfg.get("voice") or {}
         self.overlay.apply_hotkey_config(
-            summon_key=str(hk.get("summon") or "double_rctrl"),
+            summon_key=str(hk.get("summon") or "ctrl+space"),
+            voice_key=str(hk.get("voice") or "rctrl+space"),
             panic_key=str(hk.get("panic") or "double_rshift"),
             double_tap_ms=int(hk.get("double_tap_window_ms") or 420),
+            voice_hold_threshold_ms=int(hk.get("voice_hold_threshold_ms") or 320),
+            voice_mode=str(vc.get("hotkey_mode") or "hybrid"),
             default_fade_ms=int(gen.get("toast_fade_ms") or 1800),
             annotation_auto_fade_sec=float(ov_cfg.get("annotation_auto_fade_sec", 0) or 0),
             draw_animation_ms=int(ov_cfg.get("draw_animation_ms", 280)),
             default_arrow_color=str(ov_cfg.get("default_arrow_color") or "#FF453A"),
         )
-        self.palette.set_hotkey_labels(self.overlay.summon_label)
+        self.palette.set_hotkey_labels(
+            self.overlay.summon_label,
+            voice_label=self.overlay.voice_label,
+            voice_mode=str(vc.get("hotkey_mode") or "hybrid"),
+            hold_threshold_ms=int(hk.get("voice_hold_threshold_ms") or 320),
+        )
 
         want_prov = str(gen.get("default_provider") or self.agent.provider_name)
         if want_prov == "none" or want_prov in (new_cfg.get("providers") or {}):
@@ -1382,13 +1441,14 @@ class SkyboardController:
         if notify:
             self.overlay.show_transient_toast(
                 f"✓ 配置已热更新 · {self.agent.provider_name}({self.agent.provider.model})",
-                f"召唤:{self.overlay.summon_label} · 清屏:{self.overlay.panic_label} · 主动探针:{'开' if self.av.proactive_probe_enabled else '关'}",
+                f"召唤:{self.overlay.summon_label} · 语音:{self.overlay.voice_label} · 清屏:{self.overlay.panic_label}",
             )
 
     def boot(self) -> None:
         self.overlay.show_and_cloak()
         threading.Thread(target=self.cua.start, daemon=True).start()
         self.av.start()
+        self.voice.start()
         self.peer_link.start(self.cfg)
         self.mailbox.start()
         self._cfg_timer.start(1500)
@@ -1423,7 +1483,7 @@ class SkyboardController:
             return
 
         welcome_title = f"Skyboard 就绪 · {self.agent.provider_name} ({self.agent.provider.model})"
-        welcome_sub = f"{self.overlay.summon_label} 召唤/圈屏 · {self.overlay.panic_label} 清屏 · /ui 配置"
+        welcome_sub = f"{self.overlay.summon_label} 召唤/圈屏 · {self.overlay.voice_label} 语音 · {self.overlay.panic_label} 清屏 · /ui 配置"
         self._last_banner_title = welcome_title
         self._last_banner_detail = welcome_sub
         self.overlay.set_present([], welcome_title, welcome_sub, transient=False)
@@ -1553,6 +1613,9 @@ class SkyboardController:
             return
         self.summon_open = False
         self.av.set_summon_open(False)
+        if self.voice.is_capturing():
+            self.voice.cancel_capture()
+        self._pending_palette_audios = []
         self.catcher.deactivate_catcher()
         self.palette.hide()
         self.overlay.clear_user_strokes()
@@ -1592,13 +1655,179 @@ class SkyboardController:
         self.summon_open = False
         self.av.set_summon_open(False)
         self.av.set_reactor_busy(False)
+        self.voice.cancel_capture()
+        self._pending_palette_audios = []
         self.catcher.deactivate_catcher()
         self.palette.hide()
         self.overlay.set_summon_active(False)
+        self.overlay.show_transient_toast("已清屏 ✓", "", clear_annotations=True)
         self.av.disarm_watch()
         self.av.cancel_wait_sentinel()
         self.telemetry.record_panic_feedback()
         threading.Thread(target=self.cua.release_held_inputs, daemon=True).start()
+
+    # --- Voice Hotkey, Mic Button, Wake Word & Voiceprint Handlers ---
+
+    def _on_voice_trigger_pressed(self) -> None:
+        self.mailbox.mark_human_active()
+        if self.voice.is_capturing():
+            self._voice_stop_on_release = True
+            self.voice.stop_capture(reason="toggle_stop")
+            return
+        self._voice_stop_on_release = False
+        src = "palette" if self.summon_open else "hotkey"
+        vmode = str((self.cfg.get("voice") or {}).get("hotkey_mode") or "hybrid").strip().lower()
+        init_mode = "hold" if vmode == "hold" else "toggle"
+        self.voice.start_capture(source=src, mode=init_mode)
+
+    def _on_voice_trigger_hold_engaged(self) -> None:
+        if not self._voice_stop_on_release:
+            self.voice.switch_capture_to_hold()
+
+    def _on_voice_trigger_hold_released(self) -> None:
+        if not self._voice_stop_on_release:
+            self.voice.stop_capture(reason="hold_release")
+        self._voice_stop_on_release = False
+
+    def _on_voice_trigger_tapped(self) -> None:
+        if self._voice_stop_on_release:
+            self._voice_stop_on_release = False
+            return
+        # Stay in toggle/VAD mode until EOT silence debounce or second tap
+
+    def _on_voice_state_changed(self, state: str, detail: str) -> None:
+        self.palette.set_voice_state(state, detail)
+        if self.summon_open:
+            return
+        if state == "listening_hold":
+            self.overlay.show_corner_toast("🎤 按住说话中（松开发送）...")
+        elif state == "listening_toggle":
+            self.overlay.show_corner_toast(f"🎤 聆听中（说完自动停 / {self.overlay.voice_label} 结束）")
+        elif state == "listening_wake":
+            self.overlay.show_corner_toast(f"🎤 唤醒「{detail}」· 请说...")
+        elif state == "listening_followup":
+            self.overlay.show_corner_toast("🎤 连续对话聆听中...")
+        elif state == "debouncing":
+            self.overlay.show_corner_toast("🎤 停顿确认中...")
+        elif state == "transcribing":
+            self.overlay.show_corner_toast("⏳ 语音识别中...")
+
+    def _on_voice_wake_rejected(self, keyword: str, reason: str) -> None:
+        print(f"[Voice] wake '{keyword}' rejected by voiceprint gate: {reason}", flush=True)
+
+    def _on_voice_utterance_bg(self, utt: VoiceUtterance) -> None:
+        import base64 as _b64
+
+        asr_res = self.asr.transcribe_wav_bytes(utt.wav_bytes)
+        text = str(asr_res.get("text") or "").strip() if asr_res.get("ok") else ""
+        vc = self.cfg.get("voice") or {}
+        attach_audio, reason = AudioPassthroughRouter.should_attach_audio(
+            mode=str(vc.get("audio_passthrough") or "auto"),
+            provider_supports_audio=bool(getattr(self.agent.provider, "supports_audio", False)),
+            asr_text=text,
+            asr_ok=bool(asr_res.get("ok")),
+            duration_sec=utt.duration_sec,
+        )
+        audios: list[dict[str, str]] = []
+        if attach_audio:
+            audios.append({
+                "b64": _b64.b64encode(utt.wav_bytes).decode("ascii"),
+                "mime_type": "audio/wav",
+                "format": "wav",
+                "label": f"voice_input ({utt.duration_sec:.1f}s, {reason})",
+            })
+        self.voice.log_eot_commit(utt, len(text))
+        self.sig.voice_result_ready.emit({
+            "source": utt.source,
+            "text": text,
+            "asr_ok": bool(asr_res.get("ok")),
+            "asr_error": str(asr_res.get("error") or ""),
+            "audios": audios,
+            "audio_reason": reason,
+            "duration_sec": utt.duration_sec,
+            "wake_keyword": utt.wake_keyword,
+            "voiceprint_score": utt.voiceprint_score,
+        })
+
+    def _on_voice_result_ready(self, payload: dict[str, Any]) -> None:
+        source = str(payload.get("source") or "hotkey")
+        text = str(payload.get("text") or "").strip()
+        audios = list(payload.get("audios") or [])
+        vc = self.cfg.get("voice") or {}
+
+        if not text and not audios:
+            err = str(payload.get("asr_error") or "")
+            if err:
+                self.overlay.show_transient_toast("⚠ 语音识别失败", err[:72])
+            else:
+                self.overlay.show_corner_toast("🎤 未识别到有效语音")
+            return
+
+        if source == "palette" or self.summon_open:
+            if audios:
+                self._pending_palette_audios.extend(audios)
+            if text:
+                self.palette.append_voice_text(text)
+            if bool(vc.get("auto_submit_palette", False)):
+                self.palette.trigger_submit()
+            return
+
+        # Desktop direct voice trigger (wake_word / hotkey / followup)
+        if not bool(vc.get("auto_submit_desktop", True)):
+            self.open_summon()
+            if audios:
+                self._pending_palette_audios.extend(audios)
+            if text:
+                self.palette.append_voice_text(text)
+            return
+
+        # Default: direct auto-submit!
+        self._record_input_history(text or "[原生语音输入]", had_strokes=False)
+        cur_hwnd = win32gui.GetForegroundWindow() if hasattr(ctypes, "windll") else self.prev_hwnd
+        cur_title = win32gui.GetWindowText(cur_hwnd) if cur_hwnd else self.prev_title
+        bgr = grab_screen_bgr()
+        recent_bundle = self.av.drain_recent_bundle("voice_context", max_age_sec=0.0)
+        delta_tl = recent_bundle.timeline_text if recent_bundle else ""
+        sb_sheets = recent_bundle.storyboards if recent_bundle else []
+        ev = "steer" if self.agent.step_count > 0 else "prompt"
+        self._start_turn(
+            ev,
+            text or "（用户通过原生语音提问，请直接听取附带音频并回应）",
+            bgr,
+            cur_hwnd,
+            cur_title,
+            [],
+            delta_timeline=delta_tl,
+            storyboards=sb_sheets,
+            user_audios=audios,
+            voice_origin=True,
+        )
+
+    def _persist_audio_blocks(self, blocks: list[dict[str, Any]]) -> None:
+        try:
+            new_cfg = patch_config_key(self.cfg, "voice.attention_blocks", blocks)
+            save_config(self.config_path, new_cfg)
+            self.cfg = new_cfg
+        except Exception as e:
+            print(f"[Voice] failed to persist attention_blocks: {e}", flush=True)
+
+    def _ui_voiceprint_enroll(self, body: dict[str, Any]) -> dict[str, Any]:
+        res = self.voice.enroll_voiceprint_live(
+            max_sec=float(body.get("max_sec") or 4.0),
+            label=str(body.get("label") or ""),
+        )
+        if res.get("ok") and isinstance(res.get("blocks"), list):
+            self._persist_audio_blocks(res["blocks"])
+        return res
+
+    def _ui_voiceprint_test(self, body: dict[str, Any]) -> dict[str, Any]:
+        return self.voice.test_voiceprint_live(max_sec=float(body.get("max_sec") or 4.0))
+
+    def _ui_voiceprint_clear(self, _body: dict[str, Any]) -> dict[str, Any]:
+        res = self.voice.clear_voiceprint()
+        if res.get("ok") and isinstance(res.get("blocks"), list):
+            self._persist_audio_blocks(res["blocks"])
+        return res
 
     def on_busy_changed(self, gen: int, text: str) -> None:
         if gen == self.req_gen:
@@ -1613,6 +1842,9 @@ class SkyboardController:
         self.mailbox.mark_human_active()
         self.summon_open = False
         self.av.set_summon_open(False)
+        if self.voice.is_capturing():
+            self.voice.cancel_capture()
+        self._pending_palette_audios = []
         self.catcher.deactivate_catcher()
         strokes = [list(s) for s in self.overlay.user_strokes]
         self.overlay.set_summon_active(False)
@@ -1917,6 +2149,63 @@ class SkyboardController:
             else:
                 self.overlay.show_transient_toast(f"绑定失败: {str(res.get('error') or '')[:60]}", "")
             return
+        if low.startswith("/wake"):
+            arg = text[5:].strip().lower()
+            if arg in ("on", "true", "1"):
+                blocks = self.voice.set_wake_enabled(True)
+                self._persist_audio_blocks(blocks)
+                st = self.voice.status()
+                self.overlay.show_transient_toast(
+                    f"✓ 唤醒词积木已开启 ({', '.join(st.get('wake_phrases') or [])})",
+                    f"KWS:{'就绪' if st.get('kws_ready') else (st.get('kws_error') or '未加载')} · 声纹门:{'开' if st.get('voiceprint_gate_enabled') else '关'}",
+                )
+            elif arg in ("off", "false", "0"):
+                blocks = self.voice.set_wake_enabled(False)
+                self._persist_audio_blocks(blocks)
+                self.overlay.show_transient_toast("✓ 唤醒词积木已关闭", "后台麦克风已停止（0% CPU），仍可用快捷键和麦克风按钮")
+            else:
+                st = self.voice.status()
+                vp = st.get("voiceprint") or {}
+                self.overlay.show_transient_toast(
+                    f"语音积木 · 唤醒:{'开' if st.get('wake_enabled') else '关'} ({', '.join(st.get('wake_phrases') or [])})",
+                    f"防抖:{st.get('silence_debounce_sec')}s · 声纹:{vp.get('sample_count',0)}/{vp.get('recommended_samples',3)} · 快捷键:{self.overlay.voice_label}",
+                )
+            return
+        if low.startswith("/voiceprint"):
+            arg = text[len("/voiceprint"):].strip().lower()
+            if arg == "enroll":
+                self.overlay.set_busy("🎙 请在 4 秒内清晰念出唤醒词（录入声纹）...")
+                def _bg_enroll():
+                    r = self._ui_voiceprint_enroll({"max_sec": 4.0})
+                    if r.get("ok"):
+                        self.sig.transient_toast.emit(
+                            f"✓ 声纹录入 {r.get('sample_count')}/{r.get('recommended_samples')}（一致性 {int((r.get('consistency') or 1)*100)}%）",
+                            "录满 3 遍后声纹门自动开启" if not r.get("ready") else "声纹门已自动开启，可用 /voiceprint test 现场测试",
+                        )
+                    else:
+                        self.sig.transient_toast.emit("⚠ 声纹录入失败", str(r.get("error") or "")[:72])
+                threading.Thread(target=_bg_enroll, daemon=True).start()
+            elif arg == "test":
+                self.overlay.set_busy("🔍 请念一句唤醒词测试声纹...")
+                def _bg_test():
+                    r = self._ui_voiceprint_test({"max_sec": 4.0})
+                    if r.get("ok"):
+                        tag = "✓ 声纹通过" if r.get("passed") else "✕ 声纹未通过"
+                        self.sig.transient_toast.emit(f"{tag} ({r.get('score')} / 阈值 {r.get('threshold')})", f"时长 {r.get('duration_sec')}s")
+                    else:
+                        self.sig.transient_toast.emit("⚠ 声纹测试失败", str(r.get("error") or "")[:72])
+                threading.Thread(target=_bg_test, daemon=True).start()
+            elif arg == "clear":
+                self._ui_voiceprint_clear({})
+                self.overlay.show_transient_toast("✓ 已清空声纹模板", "声纹门已自动关闭")
+            else:
+                st = self.voice.status()
+                vp = st.get("voiceprint") or {}
+                self.overlay.show_transient_toast(
+                    f"声纹状态: 已录 {vp.get('sample_count',0)}/{vp.get('recommended_samples',3)} 遍 · 声纹门{'开' if st.get('voiceprint_gate_enabled') else '关'}",
+                    "用法: /voiceprint enroll | test | clear，或打开 /ui 在「语音积木与声纹」可视化录入",
+                )
+            return
         if low.startswith("/handoff"):
             note = text[len("/handoff"):].strip()
             if self.host.memory is None:
@@ -1945,11 +2234,24 @@ class SkyboardController:
         # Implicit supervision: manual summon shortly after a DROP/HOLD -> FALSE_NEGATIVE + user sketch bbox as spatial attention GT!
         self.telemetry.record_manual_summon_feedback(stroke_boxes=stroke_boxes, user_text=text)
 
-        if not text and not strokes:
+        pending_audios = list(self._pending_palette_audios)
+        self._pending_palette_audios = []
+        if not text and not strokes and not pending_audios:
             self._start_turn("manual_next", "", bgr, cur_hwnd, cur_title, [], delta_timeline=delta_tl, storyboards=sb_sheets)
         else:
             ev = "steer" if self.agent.step_count > 0 else "prompt"
-            self._start_turn(ev, text, bgr, cur_hwnd, cur_title, strokes, delta_timeline=delta_tl, storyboards=sb_sheets)
+            self._start_turn(
+                ev,
+                text,
+                bgr,
+                cur_hwnd,
+                cur_title,
+                strokes,
+                delta_timeline=delta_tl,
+                storyboards=sb_sheets,
+                user_audios=pending_audios,
+                voice_origin=bool(pending_audios),
+            )
 
     def _handle_slash_mail(self, arg: str) -> None:
         raw = (arg or "").strip()
@@ -2163,6 +2465,8 @@ class SkyboardController:
         storyboards: list[dict[str, str]] | None = None,
         silent_busy: bool = False,
         source_event_id: str = "",
+        user_audios: list[dict[str, str]] | None = None,
+        voice_origin: bool = False,
     ) -> None:
         self.req_gen += 1
         gen = self.req_gen
@@ -2204,6 +2508,7 @@ class SkyboardController:
                         delta_timeline=delta_timeline,
                         storyboard_b64=storyboard_b64,
                         storyboards=storyboards,
+                        user_audios=user_audios,
                         tool_ctx=self.tool_ctx,
                         on_status=None if silent_busy else (lambda s: self.sig.busy_changed.emit(gen, s)),
                         refresh_screen_cb=_refresh,
@@ -2211,6 +2516,7 @@ class SkyboardController:
                 res["_source_event_id"] = source_event_id
                 res["_event_type"] = event_type
                 res["_user_text"] = user_text
+                res["_voice_origin"] = bool(voice_origin)
                 self.sig.step_done.emit(gen, res)
             except Exception as e:
                 if not silent_busy:
@@ -2264,6 +2570,14 @@ class SkyboardController:
             f"st={ov.status} ann={len(ov.annotations)} toast={ov.top_toast!r}",
             flush=True,
         )
+        self.voice.note_reply_finished()
+        if res.get("_voice_origin") and bool((self.cfg.get("voice") or {}).get("speak_reply", False)) and ov.top_toast.strip():
+            say_txt = ov.top_toast.strip()
+            threading.Thread(
+                target=lambda: self.tts.speak(say_txt, wait=False),
+                name="skyboard-voice-reply-tts",
+                daemon=True,
+            ).start()
         linger_sec = float((self.cfg.get("general") or {}).get("reply_linger_sec", 0) or 0)
         if linger_sec > 0:
             self.overlay.set_present(ov.annotations, banner, sub, transient=True, fade_sec=linger_sec)
@@ -2637,7 +2951,9 @@ class SkyboardController:
 
     def shutdown(self) -> None:
         self._cfg_timer.stop()
+        self.overlay.stop_hooks()
         self.overlay.uninstall_wheel_hook()
+        self.voice.stop()
         self.mailbox.stop()
         self.peer_link.stop()
         self.config_ui.stop()

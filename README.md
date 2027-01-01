@@ -15,8 +15,9 @@ A desktop overlay agent runs into a few conflicting constraints:
 
 ## What Is Implemented
 
-- **Capture-cloaked bidirectional canvas (`skyboard/drivers/win_overlay.py`, `ink_engine.py`)**
-  - Double-tap Right `Ctrl` enters Summon/Sketch mode: type a prompt and/or draw cyan freehand circles and arrows directly on screen (right-click undoes a stroke; hold `Alt` or toggle passthrough to interact with windows underneath). Press `Enter` or double-tap Right `Ctrl` again to submit—even with no text typed.
+- **Capture-cloaked bidirectional canvas (`skyboard/drivers/win_overlay.py`, `ink_engine.py`, `hotkey_engine.py`)**
+  - Configurable global hotkeys via Win64 `WH_KEYBOARD_LL` (swallowing matched chords so IME/IDE shortcuts do not collide): default **`Ctrl + Space`** opens Summon/Sketch mode (automatically yielding Right `Ctrl` when voice uses **`Right Ctrl + Space`**), and **`Double-tap Right Shift`** clears the screen immediately.
+  - Summon bar includes an integrated **microphone button** (supports both press-and-hold and click-to-toggle; hover tooltip dynamically displays the configured voice hotkey), plus freehand cyan sketch strokes (right-click undoes; hold `Alt` for passthrough).
   - Model replies render in a wheel-scrollable top Markdown HUD banner with click-through hand-drawn ink arrows/polylines (default persistent; opt-in auto-fade via `overlay.annotation_auto_fade_sec`).
 - **In-process script runtime (`skyboard/script_runtime.py`)**
   - `sky_script` injects `canvas`, `screen`, `input`, `clipboard`, `uia`, and episode-scoped `mem` so the agent can inspect pixels/templates with NumPy/OpenCV, draw custom routes or layers, and run multi-step input flows in a single turn.
@@ -27,8 +28,10 @@ A desktop overlay agent runs into a few conflicting constraints:
   - Lazy-started warm PowerShell worker wrapping WinRT `Windows.Media.Ocr.OcrEngine` for offline `zh-Hans-CN` + `en-US` OCR and fuzzy text-wait matching.
 - **Fast-brain-free Direct Control (`skyboard/direct_control.py`, `direct_client.py`, `peer_link.py`)**
   - Set `general.default_provider = "none"` to run Skyboard with zero internal LLM calls as a pure desktop perception & media execution plane over bearer-authenticated Peer-Link (`/api/tools`, `/api/tool`, `/api/events`, `/api/camera`, `/api/speak`, `/api/listen`) via the zero-dep Python `SkyboardClient`.
-- **On-demand webcam & audio I/O (`skyboard/drivers/media.py`)**
+- **On-demand webcam, audio I/O & composable audio attention (`skyboard/drivers/media.py`, `voice_engine.py`)**
   - On-demand OpenCV camera snapshots (`CameraDriver`), zero-dep Windows `winmm.dll` multi-device WAV playback (`AudioOutputDriver`) and VAD microphone capture (`AudioInputDriver`).
+  - Composable audio attention blocks (`voice.attention_blocks`, mirroring visual `attention_blocks.py`): `audio_wake_word` (offline CPU `sherpa-onnx` KWS for any configured Chinese phrases, default `["哈基米"]`, or disable all continuous blocks for 0% idle CPU), `audio_voiceprint_gate` (iPad-style 3-sample 3D-Speaker offline CPU voiceprint verification in `/ui` or `/voiceprint`), `audio_end_of_turn` (configurable `0.5–1.0s` silence debounce + adaptive barge-in statistics), and optional `audio_attention_boost` follow-up window.
+  - Hybrid voice trigger (**`Right Ctrl + Space`** or palette mic button): hold to talk (release commits immediately) or quick-tap to toggle (EOT silence debounce commits automatically), plus scene/intent-aware native `audio/wav` pass-through (`voice.audio_passthrough`) for audio-capable models like Gemini.
   - Optional, configurable TTS/ASR backends (`[tts]` / `[asr]` in `skyboard.example.toml`): local [HachiMic](https://github.com/Hajimi0721owo/HachiMic) (Qwen3-TTS + SenseVoice), GPT-SoVITS v2, OpenAI-compatible `/v1/audio/speech` & `/v1/audio/transcriptions`, and offline Windows SAPI fallback.
 - **Multi-provider direct APIs & config UI (`skyboard/providers.py`, `config_ui.py`)**
   - `openai_compat` (DeepSeek native vision, OpenAI, OpenRouter, Ollama/vLLM) and `gemini` (including `thoughtSignature` preservation and optional per-provider HTTP proxy).
@@ -64,15 +67,18 @@ python supervisor.py
 
 ## Hotkeys
 
-- **Double-tap Right `Ctrl`** (fallback `Ctrl+Alt+Space`): Enter Summon/Sketch mode; press **`Enter`** or **Double-tap Right `Ctrl`** again to submit.
+- **`Ctrl + Space`** (default; yields Right `Ctrl` when voice uses `Right Ctrl + Space`, fallback `Ctrl+Alt+Space`): Enter Summon/Sketch mode; press **`Enter`** or trigger summon again to submit.
+- **`Right Ctrl + Space`** (configurable via `hotkey.voice`): Hybrid voice input — **hold** to push-to-talk (release sends immediately), or **quick-tap** to toggle listening (commits automatically after configurable silence debounce). Also available via the Summon bar **microphone button** (hover shows current shortcut).
 - **Left-drag in Sketch mode**: Draw cyan highlight strokes; **Right-click**: Undo last stroke; **Hold `Alt`**: Interact with windows underneath before submitting.
-- **`Esc`**: Cancel Summon/Sketch mode.
-- **Double-tap Right `Shift`**: Panic stop, release held inputs, and clear overlay (leaves no residue). Default avoids colliding with `Esc` or `Ctrl+Esc`; configurable under `[hotkey]` in `skyboard.toml`.
+- **`Esc`**: Cancel Summon/Sketch mode (and cancel in-progress voice capture).
+- **Double-tap Right `Shift`**: Panic stop, release held inputs, and clear overlay (leaves no residue). All hotkeys are configurable under `[hotkey]` in `skyboard.toml` or `/ui`.
 
 ## Slash Commands
 
 Core:
-- `/ui` — Open the on-demand localhost config page (saves and hot-reloads)
+- `/ui` — Open the on-demand localhost config page (including Hotkey Recorder, Audio Attention Blocks, and iPad-style Voiceprint Enrollment)
+- `/wake [on|off|status]` — Toggle or inspect the `audio_wake_word` attention block (disabling shuts down background mic capture)
+- `/voiceprint [enroll|test|clear|status]` — Enroll 3 voiceprint samples, test live cosine similarity, or clear voiceprint
 - `/provider <name>` — Switch model provider without restarting
 - `/set <key> <value>` — Hot-edit a config key
 - `/auto on|off` / `/probe on|off` — Toggle auto-watch or optional L1 proactive probe

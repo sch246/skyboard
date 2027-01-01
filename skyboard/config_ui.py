@@ -300,9 +300,15 @@ const HK_LABELS = {
   double_ralt: "双击右 Alt",
   double_lalt: "双击左 Alt",
   double_esc: "双击 Esc",
+  "ctrl+space": "Ctrl + Space",
+  "lctrl+space": "左 Ctrl + Space",
+  "rctrl+space": "右 Ctrl + Space",
+  "alt+space": "Alt + Space",
+  "lalt+space": "左 Alt + Space",
+  "ralt+space": "右 Alt + Space",
   "ctrl+alt+space": "Ctrl+Alt+Space",
   "ctrl+shift+space": "Ctrl+Shift+Space",
-  f8: "F8", f9: "F9", pause: "Pause",
+  f8: "F8", f9: "F9", pause: "Pause", none: "未设置",
 };
 
 const MOD_CODES = {
@@ -314,6 +320,18 @@ const MOD_CODES = {
   AltLeft: "double_lalt",
   Escape: "double_esc",
 };
+
+const MOD_SIDE_MAP = {
+  ControlLeft: "lctrl",
+  ControlRight: "rctrl",
+  AltLeft: "lalt",
+  AltRight: "ralt",
+  ShiftLeft: "lshift",
+  ShiftRight: "rshift",
+};
+const HELD_MODS = new Set();
+let VOICE_STATUS = null;
+let VP_BUSY = false;
 
 function toast(msg, isErr=false) {
   const el = document.getElementById("toast");
@@ -369,16 +387,24 @@ window.addEventListener("keydown", (e) => {
   if (!RECORDING_KEY) return;
   e.preventDefault();
   e.stopPropagation();
+  if (MOD_SIDE_MAP[e.code]) HELD_MODS.add(e.code);
   if (e.repeat) return;
 
-  // Modifier or Escape: watch for double-tap on keyup!
+  // Modifier or Escape alone: watch for double-tap on keyup!
   if (MOD_CODES[e.code]) return;
 
-  // Standard combo or single function key (F8/F9/Pause)
+  // Side-aware combo (e.g. rctrl+space / lctrl+space) or single function key (F8/F9/Pause)
   const mods = [];
-  if (e.ctrlKey) mods.push("ctrl");
-  if (e.altKey) mods.push("alt");
-  if (e.shiftKey) mods.push("shift");
+  if (HELD_MODS.has("ControlRight") && !HELD_MODS.has("ControlLeft")) mods.push("rctrl");
+  else if (HELD_MODS.has("ControlLeft") && !HELD_MODS.has("ControlRight")) mods.push("lctrl");
+  else if (e.ctrlKey) mods.push("ctrl");
+  if (HELD_MODS.has("AltRight") && !HELD_MODS.has("AltLeft")) mods.push("ralt");
+  else if (HELD_MODS.has("AltLeft") && !HELD_MODS.has("AltRight")) mods.push("lalt");
+  else if (e.altKey) mods.push("alt");
+  if (HELD_MODS.has("ShiftRight") && !HELD_MODS.has("ShiftLeft")) mods.push("rshift");
+  else if (HELD_MODS.has("ShiftLeft") && !HELD_MODS.has("ShiftRight")) mods.push("lshift");
+  else if (e.shiftKey) mods.push("shift");
+
   let k = e.code.toLowerCase();
   if (k.startsWith("key")) k = k.slice(3);
   else if (k.startsWith("digit")) k = k.slice(5);
@@ -387,10 +413,12 @@ window.addEventListener("keydown", (e) => {
   setPath(STATE.config, RECORDING_KEY, val);
   toast(`已录制: ${fmtHotkey(val)}`);
   RECORDING_KEY = null;
+  HELD_MODS.clear();
   render();
 }, true);
 
 window.addEventListener("keyup", (e) => {
+  HELD_MODS.delete(e.code);
   if (!RECORDING_KEY) return;
   const mapped = MOD_CODES[e.code];
   if (!mapped) return;
@@ -412,6 +440,7 @@ window.addEventListener("keyup", (e) => {
 function renderTabs() {
   const tabs = [
     { id: "schema", label: "结构化配置 (Schema)" },
+    { id: "voice", label: "语音积木与声纹" },
     { id: "providers", label: "模型服务商" },
     { id: "raw", label: "原始 TOML" },
   ];
@@ -426,6 +455,8 @@ async function switchTab(id) {
   if (id === "raw") {
     const r = await api("/api/raw");
     STATE.raw_toml = r.raw;
+  } else if (id === "voice") {
+    try { VOICE_STATUS = await api("/api/voiceprint/status"); } catch (e) { VOICE_STATUS = null; }
   }
   render();
 }
@@ -561,6 +592,102 @@ function escAttr(s) {
   return String(s ?? "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
 }
 
+function ensureAudioBlocks() {
+  if (!STATE.config.voice) STATE.config.voice = {};
+  if (!Array.isArray(STATE.config.voice.attention_blocks)) {
+    STATE.config.voice.attention_blocks = [];
+  }
+  return STATE.config.voice.attention_blocks;
+}
+
+function applyAudioPreset(preset) {
+  if (preset === "wake_default") {
+    STATE.config.voice.attention_blocks = [
+      { kind: "audio_wake_word", name: "wake_word", enabled: true, phrases: ["哈基米"], cooldown_s: 1.8, boost_score: 1.5, threshold: 0.25 },
+      { kind: "audio_voiceprint_gate", name: "voiceprint_gate", enabled: !!(VOICE_STATUS && VOICE_STATUS.voiceprint && VOICE_STATUS.voiceprint.ready), threshold: 0.58, require_enrolled: false },
+      { kind: "audio_end_of_turn", name: "end_of_turn", enabled: true, silence_debounce_sec: 0.8, min_speech_sec: 0.25, vad_threshold: 0.012, adaptive: true },
+      { kind: "audio_attention_boost", name: "audio_attention_boost", enabled: false, gain: 1.6, half_life_s: 10.0, allow_followup_without_wake: false },
+    ];
+  } else if (preset === "wake_with_followup") {
+    STATE.config.voice.attention_blocks = [
+      { kind: "audio_wake_word", name: "wake_word", enabled: true, phrases: ["哈基米"], cooldown_s: 1.8, boost_score: 1.5, threshold: 0.25 },
+      { kind: "audio_voiceprint_gate", name: "voiceprint_gate", enabled: !!(VOICE_STATUS && VOICE_STATUS.voiceprint && VOICE_STATUS.voiceprint.ready), threshold: 0.58, require_enrolled: false },
+      { kind: "audio_end_of_turn", name: "end_of_turn", enabled: true, silence_debounce_sec: 0.8, min_speech_sec: 0.25, vad_threshold: 0.012, adaptive: true },
+      { kind: "audio_attention_boost", name: "audio_attention_boost", enabled: true, gain: 1.6, half_life_s: 10.0, allow_followup_without_wake: true },
+    ];
+  } else if (preset === "manual_only") {
+    STATE.config.voice.attention_blocks = [
+      { kind: "audio_wake_word", name: "wake_word", enabled: false, phrases: ["哈基米"], cooldown_s: 1.8, boost_score: 1.5, threshold: 0.25 },
+      { kind: "audio_voiceprint_gate", name: "voiceprint_gate", enabled: false, threshold: 0.58, require_enrolled: false },
+      { kind: "audio_end_of_turn", name: "end_of_turn", enabled: true, silence_debounce_sec: 0.8, min_speech_sec: 0.25, vad_threshold: 0.012, adaptive: true },
+    ];
+  }
+  toast("已切换音频积木预设，点右上角「保存并热生效」应用");
+  render();
+}
+
+function updateAudioBlock(idx, key, val) {
+  const blocks = ensureAudioBlocks();
+  if (!blocks[idx]) return;
+  if (typeof val === "number" && Number.isNaN(val)) return;
+  blocks[idx][key] = val;
+  render();
+}
+
+function updateAudioBlockPhrases(idx, text) {
+  const blocks = ensureAudioBlocks();
+  if (!blocks[idx]) return;
+  blocks[idx].phrases = String(text || "").split(/[,，;\n]+/).map(s => s.trim()).filter(Boolean);
+}
+
+async function enrollVoiceprintStep() {
+  if (VP_BUSY) return;
+  VP_BUSY = true;
+  render();
+  toast("🎙 请在 4 秒内清晰念出你的唤醒词（如“哈基米”）...");
+  try {
+    const r = await api("/api/voiceprint/enroll", { method: "POST", body: JSON.stringify({ max_sec: 4.0 }) });
+    VOICE_STATUS = await api("/api/voiceprint/status");
+    if (Array.isArray(r.blocks)) STATE.config.voice.attention_blocks = r.blocks;
+    toast(`✓ 录入成功 (${r.sample_count}/${r.recommended_samples}) · 一致性 ${Math.round((r.consistency||1)*100)}%`);
+  } catch (e) {
+    toast("录入失败: " + e.message, true);
+  } finally {
+    VP_BUSY = false;
+    render();
+  }
+}
+
+async function testVoiceprintLive() {
+  if (VP_BUSY) return;
+  VP_BUSY = true;
+  render();
+  toast("🔍 请念一句唤醒词进行现场声纹比对...");
+  try {
+    const r = await api("/api/voiceprint/test", { method: "POST", body: JSON.stringify({ max_sec: 4.0 }) });
+    toast(r.passed
+      ? `✓ 声纹通过！相似度 ${r.score} >= 阈值 ${r.threshold}`
+      : `✕ 未通过：相似度 ${r.score} < 阈值 ${r.threshold}`, !r.passed);
+  } catch (e) {
+    toast("测试失败: " + e.message, true);
+  } finally {
+    VP_BUSY = false;
+    render();
+  }
+}
+
+async function clearVoiceprintAll() {
+  try {
+    const r = await api("/api/voiceprint/clear", { method: "POST", body: "{}" });
+    VOICE_STATUS = await api("/api/voiceprint/status");
+    if (Array.isArray(r.blocks)) STATE.config.voice.attention_blocks = r.blocks;
+    toast("已清空声纹模板");
+    render();
+  } catch (e) {
+    toast("清空失败: " + e.message, true);
+  }
+}
+
 function render() {
   renderTabs();
   const s = STATE.runtime || {};
@@ -575,6 +702,92 @@ function render() {
       <textarea class="toml" id="rawToml"></textarea>
     </div>`;
     document.getElementById("rawToml").value = STATE.raw_toml || "";
+    return;
+  }
+
+  if (ACTIVE_TAB === "voice") {
+    const blocks = ensureAudioBlocks();
+    const vs = VOICE_STATUS || {};
+    const vp = vs.voiceprint || { sample_count: 0, recommended_samples: 3, ready: false };
+    const dots = [0, 1, 2].map(i => {
+      const done = i < (vp.sample_count || 0);
+      return `<span style="display:inline-block;width:12px;height:12px;border-radius:50%;margin-right:6px;background:${done?'#34d399':'#334155'};border:1px solid ${done?'#6ee7b7':'#475569'};"></span>`;
+    }).join("");
+    const blkHtml = blocks.map((b, idx) => {
+      const kind = b.kind || "";
+      let body = "";
+      if (kind === "audio_wake_word") {
+        body = `<div class="prov-grid">
+          <div><label>触发词列表（逗号分隔，任意中文词自动转拼音）</label>
+            <input type="text" value="${escAttr((b.phrases||[]).join(', '))}" onchange="updateAudioBlockPhrases(${idx}, this.value)" /></div>
+          <div><label>灵敏度阈值 (0.1~0.8，越低越容易唤醒)</label>
+            <input type="number" step="0.05" min="0.05" max="0.95" value="${b.threshold ?? 0.25}" onchange="updateAudioBlock(${idx}, 'threshold', parseFloat(this.value))" /></div>
+        </div>`;
+      } else if (kind === "audio_voiceprint_gate") {
+        body = `<div class="prov-grid">
+          <div><label>声纹通过阈值 (默认 0.58，越高越严格)</label>
+            <input type="number" step="0.02" min="0.2" max="0.95" value="${b.threshold ?? 0.58}" onchange="updateAudioBlock(${idx}, 'threshold', parseFloat(this.value))" /></div>
+          <div><label>未录入声纹时策略</label>
+            <label class="toggle" style="margin-top:6px;"><input type="checkbox" ${b.require_enrolled?'checked':''} onchange="updateAudioBlock(${idx}, 'require_enrolled', this.checked)" /><span>${b.require_enrolled?'未录入时拦截':'未录入时放行'}</span></label></div>
+        </div>`;
+      } else if (kind === "audio_end_of_turn") {
+        body = `<div class="prov-grid">
+          <div><label>话毕静默防抖时长 (秒，推荐 0.5~1.0)</label>
+            <input type="number" step="0.1" min="0.3" max="3.0" value="${b.silence_debounce_sec ?? 0.8}" onchange="updateAudioBlock(${idx}, 'silence_debounce_sec', parseFloat(this.value))" /></div>
+          <div><label>自适应统计微调 (随插话习惯动态调整)</label>
+            <label class="toggle" style="margin-top:6px;"><input type="checkbox" ${b.adaptive!==false?'checked':''} onchange="updateAudioBlock(${idx}, 'adaptive', this.checked)" /><span>${b.adaptive!==false?'已开启':'固定防抖'}</span></label></div>
+        </div>`;
+      } else if (kind === "audio_attention_boost") {
+        body = `<div class="prov-grid">
+          <div><label>回复后注视增敏半衰期 (秒)</label>
+            <input type="number" step="1" min="2" max="60" value="${b.half_life_s ?? 10}" onchange="updateAudioBlock(${idx}, 'half_life_s', parseFloat(this.value))" /></div>
+          <div><label>窗口内免喊唤醒词直接续说</label>
+            <label class="toggle" style="margin-top:6px;"><input type="checkbox" ${b.allow_followup_without_wake?'checked':''} onchange="updateAudioBlock(${idx}, 'allow_followup_without_wake', this.checked)" /><span>${b.allow_followup_without_wake?'允许免喊续说':'仅提升声纹宽容度'}</span></label></div>
+        </div>`;
+      }
+      return `<div class="prov-card">
+        <div class="prov-head">
+          <div class="prov-actions"><strong>${escAttr(b.name || kind)}</strong><span class="badge">${escAttr(kind)}</span></div>
+          <label class="toggle"><input type="checkbox" ${b.enabled!==false?'checked':''} onchange="updateAudioBlock(${idx}, 'enabled', this.checked)" /><span>${b.enabled!==false?'启用':'关闭'}</span></label>
+        </div>
+        ${body}
+      </div>`;
+    }).join("");
+
+    main.innerHTML = `<div class="section">
+      <div class="section-head">
+        <div class="section-title">iPad 同款声纹录入与验证 (3D-Speaker 离线 CPU · 0 显存)</div>
+        <div class="section-desc">像设置「嘿 Siri」一样念 3 遍唤醒词，命中唤醒词时 20ms 本地校验是不是你本人说话，防腾讯会议/视频外放误触发。</div>
+      </div>
+      <div class="prov-card">
+        <div class="prov-head">
+          <div class="prov-actions">${dots}<strong>已录入 ${vp.sample_count||0} / ${vp.recommended_samples||3} 遍</strong>
+            <span class="badge ${vp.ready?'ok':'miss'}">${vp.ready?'声纹已就绪':'待录入'}</span>
+            <span class="badge ${vs.kws_ready?'ok':'miss'}">${vs.kws_ready?'KWS 模型就绪':'KWS 未下载'}</span>
+            <span class="badge ${vs.speaker_ready?'ok':'miss'}">${vs.speaker_ready?'声纹模型就绪':'声纹模型未下载'}</span>
+          </div>
+        </div>
+        <div class="toolbar" style="margin-top:10px;">
+          <button type="button" class="primary" ${VP_BUSY?'disabled':''} onclick="enrollVoiceprintStep()">${VP_BUSY?'🎙 录音中...':`🎙 录入第 ${Math.min((vp.sample_count||0)+1, 5)} 遍`}</button>
+          <button type="button" ${VP_BUSY||!vp.sample_count?'disabled':''} onclick="testVoiceprintLive()">🔍 现场测试声纹</button>
+          <button type="button" class="btn-danger" ${VP_BUSY||!vp.sample_count?'disabled':''} onclick="clearVoiceprintAll()">清空声纹</button>
+        </div>
+        ${vs.kws_error ? `<div class="field-desc" style="color:#fbbf24;margin-top:8px;">KWS 提示: ${escAttr(vs.kws_error)}</div>` : ''}
+        ${vs.speaker_error ? `<div class="field-desc" style="color:#fbbf24;margin-top:4px;">声纹提示: ${escAttr(vs.speaker_error)}</div>` : ''}
+      </div>
+    </div>
+    <div class="section">
+      <div class="section-head">
+        <div class="section-title">音频注意力积木 (voice.attention_blocks)</div>
+        <div class="section-desc">与视觉注意力积木同构：唤醒词（默认「哈基米」）、声纹门、话毕防抖和回复后增敏都是可自由编排/开关的积木；关掉所有持续监听积木后后台麦克风自动关闭（0% CPU）。</div>
+      </div>
+      <div class="toolbar" style="margin-bottom:14px;">
+        <button type="button" onclick="applyAudioPreset('wake_default')">预设：默认唤醒 (哈基米)</button>
+        <button type="button" onclick="applyAudioPreset('wake_with_followup')">预设：唤醒 + 连续对话</button>
+        <button type="button" onclick="applyAudioPreset('manual_only')">预设：仅手动按键 (关闭唤醒词)</button>
+      </div>
+      ${blkHtml}
+    </div>`;
     return;
   }
 
@@ -634,6 +847,7 @@ function render() {
             ${thinkingRow}
             <div><label>Max Tokens</label><input type="number" value="${p.max_tokens||1400}" onchange="onProvChange('${name}','max_tokens',parseInt(this.value,10))" /></div>
             <div><label>视觉多模态 (supports_vision)</label><label class="toggle" style="margin-top:6px;"><input type="checkbox" ${p.supports_vision!==false?'checked':''} onchange="onProvChange('${name}','supports_vision',this.checked)" /><span>${p.supports_vision!==false?'支持看图':'仅文本'}</span></label></div>
+            <div><label>原生音频输入 (supports_audio)</label><label class="toggle" style="margin-top:6px;"><input type="checkbox" ${(p.supports_audio ?? (p.kind==='gemini'))?'checked':''} onchange="onProvChange('${name}','supports_audio',this.checked)" /><span>${(p.supports_audio ?? (p.kind==='gemini'))?'支持原生音频':'仅文字'}</span></label></div>
           </div>
         </div>`;
       }).join("") + `</div>`;
@@ -742,12 +956,14 @@ class OnDemandConfigServer:
         *,
         on_applied: Callable[[dict[str, Any]], None],
         get_runtime_stats: Callable[[], dict[str, Any]],
+        voice_handlers: dict[str, Callable[..., dict[str, Any]]] | None = None,
         idle_timeout_sec: float = 600.0,
     ):
         self.root = root
         self.config_path = config_path
         self.on_applied = on_applied
         self.get_runtime_stats = get_runtime_stats
+        self.voice_handlers = voice_handlers or {}
         self.idle_timeout_sec = idle_timeout_sec
         self._lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
@@ -831,6 +1047,13 @@ class OnDemandConfigServer:
                         raw = parent.config_path.read_text(encoding="utf-8-sig") if parent.config_path.exists() else ""
                         self._send_json(200, {"ok": True, "raw": raw})
                         return
+                    if parsed.path == "/api/voiceprint/status":
+                        fn = parent.voice_handlers.get("status")
+                        if fn is None:
+                            self._send_json(200, {"ok": True, "voiceprint": {"enrolled": False, "ready": False, "sample_count": 0, "recommended_samples": 3}})
+                        else:
+                            self._send_json(200, {"ok": True, **fn()})
+                        return
                     self._send_json(404, {"ok": False, "error": "Not found"})
 
                 def do_POST(self):
@@ -893,6 +1116,19 @@ class OnDemandConfigServer:
                             tmp.replace(parent.config_path)
                             parent.on_applied(load_config(parent.config_path))
                             self._send_json(200, {"ok": True})
+                        except Exception as e:
+                            self._send_json(400, {"ok": False, "error": str(e)})
+                        return
+
+                    if parsed.path in ("/api/voiceprint/enroll", "/api/voiceprint/test", "/api/voiceprint/clear"):
+                        act = parsed.path.rsplit("/", 1)[-1]
+                        fn = parent.voice_handlers.get(act)
+                        if fn is None:
+                            self._send_json(400, {"ok": False, "error": "Voice engine unavailable"})
+                            return
+                        try:
+                            res = fn(body)
+                            self._send_json(200 if res.get("ok") else 400, res)
                         except Exception as e:
                             self._send_json(400, {"ok": False, "error": str(e)})
                         return

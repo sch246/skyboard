@@ -1,7 +1,8 @@
 {
   "version": 1,
   "groups": [
-    { "id": "hotkey", "title": "快捷键", "description": "支持双击修饰键（右 Ctrl / 右 Shift / 右 Alt）与标准组合键，不与 uTools/DSH 冲突。" },
+    { "id": "hotkey", "title": "快捷键", "description": "支持左右区分组合键（Ctrl+Space / 右Ctrl+Space）与双击修饰键，自动吞键防冲突。" },
+    { "id": "voice", "title": "语音唤起与原生音频", "description": "快捷键按住/轻点混合收音、音频注意力积木（唤醒词/声纹门/话毕防抖）与原生音频直传路由。" },
     { "id": "overlay", "title": "手画画布与标注", "description": "手画箭头/自由曲线笔触动效与标注停留策略（默认常驻不自动消失）。" },
     { "id": "general", "title": "核心与上下文", "description": "默认模型、权限边界、64K KV-Cache 软上限与渐隐时长。" },
     { "id": "perception", "title": "收集流与反应流感知", "description": "Collector + 高斯波注意力场 + DeltaBuffer + Gate (DROP/HOLD/FIRE) 与可选 L1 影子语义探测。" },
@@ -15,15 +16,42 @@
       "group": "hotkey",
       "type": "hotkey",
       "label": "召唤 / 双向画笔 / 二次提交",
-      "description": "空态触发打开召唤栏并进入画笔态；召唤态下再次触发直接提交。",
-      "default": "double_rctrl",
+      "description": "空态触发打开召唤栏并进入画笔态；召唤态下再次触发直接提交。若语音键占用了右 Ctrl+Space，Ctrl+Space 自动只响应左 Ctrl。",
+      "default": "ctrl+space",
       "presets": [
+        { "value": "ctrl+space", "label": "Ctrl + Space" },
+        { "value": "lctrl+space", "label": "左 Ctrl + Space" },
+        { "value": "alt+space", "label": "Alt + Space" },
         { "value": "double_rctrl", "label": "双击右 Ctrl" },
         { "value": "double_ralt", "label": "双击右 Alt" },
-        { "value": "double_rshift", "label": "双击右 Shift" },
-        { "value": "f8", "label": "F8" },
-        { "value": "ctrl+alt+space", "label": "Ctrl+Alt+Space" }
+        { "value": "f8", "label": "F8" }
       ]
+    },
+    {
+      "key": "hotkey.voice",
+      "group": "hotkey",
+      "type": "hotkey",
+      "label": "语音唤起 / 按住或切换收音",
+      "description": "默认右 Ctrl+Space；支持按住说话（松开即发）与轻点切换（说完自动停），会话栏麦克风按钮悬浮同步显示此键。",
+      "default": "rctrl+space",
+      "presets": [
+        { "value": "rctrl+space", "label": "右 Ctrl + Space" },
+        { "value": "ralt+space", "label": "右 Alt + Space" },
+        { "value": "double_ralt", "label": "双击右 Alt" },
+        { "value": "f8", "label": "F8" },
+        { "value": "none", "label": "关闭快捷键" }
+      ]
+    },
+    {
+      "key": "hotkey.voice_hold_threshold_ms",
+      "group": "hotkey",
+      "type": "int",
+      "label": "语音按住/轻点分界时长 (ms)",
+      "description": "混合模式下按住超过此时长松开即立刻发送，短于此时长则进入切换收音态。",
+      "default": 320,
+      "min": 150,
+      "max": 900,
+      "step": 20
     },
     {
       "key": "hotkey.panic",
@@ -63,6 +91,83 @@
       "min": 200,
       "max": 850,
       "step": 20
+    },
+    {
+      "key": "voice.enabled",
+      "group": "voice",
+      "type": "bool",
+      "label": "启用语音输入子系统",
+      "description": "总开关。具体唤醒词/声纹门/防抖时长作为音频注意力积木在「语音与声纹」页签自由编排。",
+      "default": true
+    },
+    {
+      "key": "voice.hotkey_mode",
+      "group": "voice",
+      "type": "enum",
+      "label": "语音快捷键 / 麦克风按钮手感",
+      "description": "hybrid 同时支持按住说话（松开即发）和轻点切换（VAD 自动停）；也可锁定为纯 hold 或纯 toggle。",
+      "default": "hybrid",
+      "options": [
+        { "value": "hybrid", "label": "hybrid（按住说话 + 轻点切换）" },
+        { "value": "hold", "label": "hold（仅按住说话）" },
+        { "value": "toggle", "label": "toggle（仅轻点切换）" }
+      ]
+    },
+    {
+      "key": "voice.auto_submit_desktop",
+      "group": "voice",
+      "type": "bool",
+      "label": "桌面直接语音唤起后自动提交",
+      "description": "会话栏未打开时，喊唤醒词或按语音键说完并防抖确认后直接提交给 Skyboard（关掉则先填入输入框等你按回车）。",
+      "default": true
+    },
+    {
+      "key": "voice.auto_submit_palette",
+      "group": "voice",
+      "type": "bool",
+      "label": "会话栏内录音结束后自动提交",
+      "description": "默认关闭：打开召唤栏后点击麦克风或按语音键，文字先追加进输入框方便配合圈画再回车。",
+      "default": false
+    },
+    {
+      "key": "voice.audio_passthrough",
+      "group": "voice",
+      "type": "enum",
+      "label": "原生音频直传策略 (支持音频的模型)",
+      "description": "当当前模型支持原生音频（如 Gemini）时：auto 按意图/语气/音乐/低置信自动附带原始 WAV，always 始终附带，off 仅发转写文字。",
+      "default": "auto",
+      "options": [
+        { "value": "auto", "label": "auto（按意图/场景自动决定）" },
+        { "value": "always", "label": "always（支持音频的模型始终附带 WAV）" },
+        { "value": "off", "label": "off（仅发送 ASR 文本）" }
+      ]
+    },
+    {
+      "key": "voice.speak_reply",
+      "group": "voice",
+      "type": "bool",
+      "label": "语音提问后自动 TTS 播报简短回复",
+      "description": "开启后，通过语音发起的轮次会自动调用 [tts] 后端朗读回复摘要。",
+      "default": false
+    },
+    {
+      "key": "voice.utterance_merge_sec",
+      "group": "voice",
+      "type": "number",
+      "label": "异步续说合并窗口 (秒，0=直接提交)",
+      "description": "话毕防抖结束后额外等待的续说合并缓冲；设为 0 则仅使用音频积木里的话毕防抖时长。",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 3.0,
+      "step": 0.1
+    },
+    {
+      "key": "voice.eot_stats_log",
+      "group": "voice",
+      "type": "bool",
+      "label": "记录话毕预测与插话统计",
+      "description": "轻量记录停顿/插话特征到 state/voice_eot_stats.jsonl，用于自适应微调防抖和后续小模型 EOT 训练。",
+      "default": true
     },
     {
       "key": "overlay.annotation_auto_fade_sec",

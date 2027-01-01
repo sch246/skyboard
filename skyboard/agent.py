@@ -147,13 +147,18 @@ class SkyboardAgent:
         return "\n".join(lines)
 
     def _strip_older_images(self) -> None:
-        """Keep prefix text intact while stripping images from earlier turns so latency never explodes."""
+        """Keep prefix text intact while stripping older media (images/audios) so latency never explodes."""
         for m in self.messages:
             if m.get("images"):
                 n = len(m["images"])
                 m["images"] = []
                 if m["role"] == "user":
                     m["text"] = (m.get("text") or "") + f"\n[已省略旧截图 x{n}]"
+            if m.get("audios"):
+                na = len(m["audios"])
+                m["audios"] = []
+                if m["role"] == "user":
+                    m["text"] = (m.get("text") or "") + f"\n[已省略旧音频 x{na}]"
 
     def _estimate_message_tokens(self, m: dict[str, Any]) -> int:
         txt = str(m.get("text") or m.get("content") or "")
@@ -232,6 +237,7 @@ class SkyboardAgent:
         delta_timeline: str = "",
         storyboard_b64: str = "",
         storyboards: list[dict[str, str]] | None = None,
+        user_audios: list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
         ephemeral = event_type == "proactive_probe"
         saved_step_count = self.step_count
@@ -308,6 +314,10 @@ class SkyboardAgent:
             imgs.append({"label": "current_screen (full-res 0..1000 coordinate frame)", "b64": image_b64})
         if imgs:
             user_msg["images"] = imgs
+        if user_audios:
+            clean_auds = [a for a in user_audios if isinstance(a, dict) and a.get("b64")]
+            if clean_auds:
+                user_msg["audios"] = clean_auds
 
         # Ephemeral probe runs against a shallow copy of self.messages so NOOP leaves main KV-cache 100% untouched!
         working_msgs = [*self.messages, user_msg] if ephemeral else self.messages

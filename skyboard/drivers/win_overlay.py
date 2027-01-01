@@ -49,6 +49,11 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from skyboard.drivers.hotkey_engine import (
+    HotkeyStateMachine,
+    WinKeyboardHook,
+    hotkey_display_name as _engine_hotkey_display_name,
+)
 from skyboard.drivers.ink_engine import build_annotation_geometry
 
 if hasattr(ctypes, "windll"):
@@ -146,10 +151,7 @@ _HOTKEY_META: dict[str, tuple[str, int, str]] = {
 
 
 def hotkey_display_name(spec: str) -> str:
-    s = (spec or "").strip().lower()
-    if s in _HOTKEY_META:
-        return _HOTKEY_META[s][2]
-    return spec or "未设置"
+    return _engine_hotkey_display_name(spec)
 
 
 class _TapDetector:
@@ -401,14 +403,21 @@ class ColorKeyOverlay(QWidget):
     panic_cleared = pyqtSignal()
     human_action = pyqtSignal()
     alt_state_changed = pyqtSignal(bool)
+    voice_pressed = pyqtSignal()
+    voice_hold_engaged = pyqtSignal()
+    voice_hold_released = pyqtSignal()
+    voice_tapped = pyqtSignal()
 
     def __init__(
         self,
         *,
-        summon_key: str = "double_rctrl",
+        summon_key: str = "ctrl+space",
+        voice_key: str = "rctrl+space",
         panic_key: str = "double_rshift",
         double_tap_ms: int | None = None,
         double_rctrl_ms: int = 420,
+        voice_hold_threshold_ms: int = 320,
+        voice_mode: str = "hybrid",
         default_fade_ms: int = 1800,
         annotation_auto_fade_sec: float = 0.0,
         draw_animation_ms: int = 280,
@@ -465,11 +474,21 @@ class ColorKeyOverlay(QWidget):
         self._corner_toast_text: str = ""
         self._corner_toast_deadline: float = 0.0
 
-        # Configurable zero-hook key detectors
+        # Configurable key detectors + Win64 WH_KEYBOARD_LL chord hook
         self._summon_det = _TapDetector(summon_key, self.double_tap_sec)
         self._panic_det = _TapDetector(panic_key, self.double_tap_sec)
         self.summon_label: str = hotkey_display_name(summon_key)
+        self.voice_label: str = hotkey_display_name(voice_key)
         self.panic_label: str = hotkey_display_name(panic_key)
+        self._hk_machine = HotkeyStateMachine(
+            summon=summon_key,
+            voice=voice_key,
+            panic=panic_key,
+            double_tap_ms=int(tap_ms),
+            voice_hold_threshold_ms=int(voice_hold_threshold_ms),
+            voice_mode=str(voice_mode or "hybrid"),
+        )
+        self._kbd_hook = WinKeyboardHook(self._hk_machine, self._on_kbd_hook_event)
         self._last_esc = False
         self._last_lbtn = False
         self._last_enter = False
@@ -479,12 +498,32 @@ class ColorKeyOverlay(QWidget):
         self.timer.timeout.connect(self._on_tick)
         self.timer.start(28)
 
+    def _on_kbd_hook_event(self, ev_name: str, payload: dict[str, Any]) -> None:
+        if ev_name == "summon":
+            print(f"[Hotkey] Summon ({payload.get('spec', '')})!", flush=True)
+            self.double_rctrl.emit()
+        elif ev_name == "panic":
+            if not (self._summon_active and self._hk_machine.panic_spec.raw == "double_esc"):
+                print(f"[Panic] {payload.get('spec', '')} -> clear & auto-fade!", flush=True)
+                self.panic_cleared.emit()
+        elif ev_name == "voice_down":
+            self.voice_pressed.emit()
+        elif ev_name == "voice_hold_engaged":
+            self.voice_hold_engaged.emit()
+        elif ev_name == "voice_hold_up":
+            self.voice_hold_released.emit()
+        elif ev_name == "voice_tap_up":
+            self.voice_tapped.emit()
+
     def apply_hotkey_config(
         self,
         *,
         summon_key: str,
         panic_key: str,
+        voice_key: str = "rctrl+space",
         double_tap_ms: int = 420,
+        voice_hold_threshold_ms: int = 320,
+        voice_mode: str = "hybrid",
         default_fade_ms: int | None = None,
         annotation_auto_fade_sec: float | None = None,
         draw_animation_ms: int | None = None,
@@ -503,7 +542,16 @@ class ColorKeyOverlay(QWidget):
             self.default_arrow_color = str(default_arrow_color)
         self._summon_det.configure(summon_key, self.double_tap_sec)
         self._panic_det.configure(panic_key, self.double_tap_sec)
+        self._hk_machine.configure(
+            summon=summon_key,
+            voice=voice_key,
+            panic=panic_key,
+            double_tap_ms=int(double_tap_ms),
+            voice_hold_threshold_ms=int(voice_hold_threshold_ms),
+            voice_mode=str(voice_mode or "hybrid"),
+        )
         self.summon_label = hotkey_display_name(summon_key)
+        self.voice_label = hotkey_display_name(voice_key)
         self.panic_label = hotkey_display_name(panic_key)
 
     def show_and_cloak(self):
@@ -518,7 +566,14 @@ class ColorKeyOverlay(QWidget):
             user32.SetLayeredWindowAttributes(hwnd, CK_COLORREF, 255, LWA_COLORKEY | LWA_ALPHA)
             cloak_window(self, "ColorKeyOverlay(post-layered)")
             self._install_wheel_hook()
+            self._kbd_hook.start()
         self.update()
+
+    def stop_hooks(self) -> None:
+        try:
+            self._kbd_hook.stop()
+        except Exception:
+            pass
 
     def set_wheel_ignore_rects_provider(self, fn: Callable[[], list[QRect]]) -> None:
         self._wheel_ignore_rects_fn = fn
@@ -903,23 +958,25 @@ class ColorKeyOverlay(QWidget):
         if user32 is None:
             return
 
-        # 1. Configurable Summon / Submit hotkey (default: Double Right-Ctrl)
-        if self._summon_det.poll(now):
-            print(f"[Hotkey] Summon ({self._summon_det.spec})!", flush=True)
-            self.double_rctrl.emit()
+        # 1. Configurable Summon / Voice / Panic hotkeys (WH_KEYBOARD_LL handles all when active;
+        #    polling fallback stays alive if hook couldn't install)
+        if self._kbd_hook.active:
+            for ev_name, payload in self._hk_machine.poll_hold_timer(now):
+                self._on_kbd_hook_event(ev_name, payload)
+        else:
+            if self._summon_det.poll(now):
+                print(f"[Hotkey] Summon ({self._summon_det.spec})!", flush=True)
+                self.double_rctrl.emit()
+            if not (self._summon_active and self._panic_det.spec == "double_esc"):
+                if self._panic_det.poll(now):
+                    print(f"[Panic] {self._panic_det.spec} -> clear & auto-fade!", flush=True)
+                    self.panic_cleared.emit()
 
         # 2. Esc ONLY cancels while Summon palette is open (never collides with Web/IDE Esc globally!)
         esc = bool(user32.GetAsyncKeyState(VK_ESCAPE) & 0x8000)
         if esc and not self._last_esc and self._summon_active:
             self.single_esc.emit()
         self._last_esc = esc
-
-        # 3. Configurable Global Panic / Clear hotkey (default: Double Right-Shift)
-        if not (self._summon_active and self._panic_det.spec == "double_esc"):
-            if self._panic_det.poll(now):
-                print(f"[Panic] {self._panic_det.spec} -> clear & auto-fade!", flush=True)
-                self.show_transient_toast("已清屏 ✓", "", clear_annotations=True)
-                self.panic_cleared.emit()
 
         # 4. Alt hold toggles temporary desktop passthrough while sketching
         alt = bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
@@ -1191,6 +1248,107 @@ class ColorKeyOverlay(QWidget):
         p.drawText(QRectF(x + 10, y, w - 20, h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
 
 
+class _MicButton(QPushButton):
+    """Push-to-Talk + Click-to-Toggle microphone button with dynamic hotkey tooltip."""
+
+    mic_pressed = pyqtSignal()
+    mic_hold_engaged = pyqtSignal()
+    mic_hold_released = pyqtSignal()
+    mic_tapped = pyqtSignal()
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__("🎤", parent)
+        self.hold_threshold_ms: int = 320
+        self.voice_mode: str = "hybrid"
+        self._voice_state: str = "idle"
+        self._down_ts: float = 0.0
+        self._holding: bool = False
+        self._mouse_down: bool = False
+        self._hold_timer = QTimer(self)
+        self._hold_timer.setSingleShot(True)
+        self._hold_timer.timeout.connect(self._on_hold_timeout)
+        self.setFont(QFont("Microsoft YaHei UI", 9, QFont.Weight.Bold))
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.set_voice_state("idle")
+
+    def configure_tooltip(self, voice_label: str, voice_mode: str = "hybrid", hold_threshold_ms: int = 320) -> None:
+        self.voice_mode = (voice_mode or "hybrid").strip().lower()
+        self.hold_threshold_ms = max(150, int(hold_threshold_ms))
+        hk_txt = voice_label or "未设置"
+        if self.voice_mode == "hold":
+            hint = "按住说话，松开结束"
+        elif self.voice_mode == "toggle":
+            hint = "点击开始/停止收音（说完自动停）"
+        else:
+            hint = "轻点切换收音 / 按住说话松开结束"
+        self.setToolTip(f"语音输入（快捷键: {hk_txt}）\n{hint}")
+
+    def set_voice_state(self, state: str, detail: str = "") -> None:
+        self._voice_state = state or "idle"
+        if self._voice_state == "listening_hold":
+            self.setText("● 松开发送")
+            self.setStyleSheet(
+                "QPushButton { background: #BE123C; color: #FFF1F2; border: 1px solid #FB7185; padding: 5px 10px; }"
+            )
+        elif self._voice_state in ("listening_toggle", "listening_wake", "listening_followup"):
+            self.setText("● 聆听中")
+            self.setStyleSheet(
+                "QPushButton { background: #DC2626; color: #FEF2F2; border: 1px solid #F87171; padding: 5px 10px; }"
+                "QPushButton:hover { background: #B91C1C; }"
+            )
+        elif self._voice_state == "debouncing":
+            self.setText("… 停顿确认")
+            self.setStyleSheet(
+                "QPushButton { background: #B45309; color: #FEF3C7; border: 1px solid #FBBF24; padding: 5px 10px; }"
+            )
+        elif self._voice_state == "transcribing":
+            self.setText("⏳ 识别中")
+            self.setStyleSheet(
+                "QPushButton { background: #0369A1; color: #E0F2FE; border: 1px solid #38BDF8; padding: 5px 10px; }"
+            )
+        else:
+            self.setText("🎤 语音")
+            self.setStyleSheet(
+                "QPushButton { background: #1E293B; color: #E2E8F0; border: 1px solid #38BDF8; padding: 5px 10px; }"
+                "QPushButton:hover { background: #334155; border-color: #7DD3FC; }"
+            )
+
+    def _on_hold_timeout(self) -> None:
+        if self._mouse_down and self.voice_mode in ("hybrid", "hold"):
+            self._holding = True
+            self.mic_hold_engaged.emit()
+
+    def mousePressEvent(self, ev) -> None:
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self._mouse_down = True
+            self._holding = self.voice_mode == "hold"
+            self._down_ts = time.monotonic()
+            self.mic_pressed.emit()
+            if self.voice_mode in ("hybrid", "hold"):
+                self._hold_timer.start(self.hold_threshold_ms)
+            ev.accept()
+            return
+        super().mousePressEvent(ev)
+
+    def mouseReleaseEvent(self, ev) -> None:
+        if ev.button() == Qt.MouseButton.LeftButton and self._mouse_down:
+            self._mouse_down = False
+            self._hold_timer.stop()
+            held_ms = (time.monotonic() - self._down_ts) * 1000.0
+            was_hold = self._holding or (self.voice_mode == "hold") or (
+                self.voice_mode == "hybrid" and held_ms >= self.hold_threshold_ms
+            )
+            self._holding = False
+            if was_hold:
+                self.mic_hold_released.emit()
+            else:
+                self.mic_tapped.emit()
+            ev.accept()
+            return
+        super().mouseReleaseEvent(ev)
+
+
 class CommandPalette(QWidget):
     """Sleek cloaked summon bar docked right beneath the top HUD banner: auto-wrap input + slash completion + ↓ reply history + ↑ input recall."""
 
@@ -1198,6 +1356,10 @@ class CommandPalette(QWidget):
     cancelled = pyqtSignal()
     sketch_toggled = pyqtSignal(bool)
     clear_strokes_clicked = pyqtSignal()
+    mic_pressed = pyqtSignal()
+    mic_hold_engaged = pyqtSignal()
+    mic_hold_released = pyqtSignal()
+    mic_tapped = pyqtSignal()
     reply_previewed = pyqtSignal(str, str)   # (title, detail) while browsing ↓ reply history; ("","") restores latest
     reply_copied = pyqtSignal(str)           # full reply text copied on Enter in reply history
     banner_scroll_requested = pyqtSignal(int)  # PageUp/PageDown scrolls long top HUD reply
@@ -1254,6 +1416,13 @@ class CommandPalette(QWidget):
         self.input.textChanged.connect(self._on_text_changed)
         self.input.document().documentLayout().documentSizeChanged.connect(lambda _sz: self._sync_height())
         top_row.addWidget(self.input, 1)
+
+        self.btn_mic = _MicButton(self)
+        self.btn_mic.mic_pressed.connect(self.mic_pressed.emit)
+        self.btn_mic.mic_hold_engaged.connect(self.mic_hold_engaged.emit)
+        self.btn_mic.mic_hold_released.connect(self.mic_hold_released.emit)
+        self.btn_mic.mic_tapped.connect(self.mic_tapped.emit)
+        top_row.addWidget(self.btn_mic, 0, Qt.AlignmentFlag.AlignTop)
 
         self.btn_mode = QPushButton("✏ 画笔中", self)
         self.btn_mode.setFont(QFont("Microsoft YaHei UI", 9, QFont.Weight.Bold))
@@ -1688,10 +1857,29 @@ class CommandPalette(QWidget):
         self._refresh_mode_btn()
         self.sketch_toggled.emit(self.sketch_enabled)
 
-    def set_hotkey_labels(self, summon_label: str) -> None:
+    def set_hotkey_labels(
+        self,
+        summon_label: str,
+        voice_label: str = "右 Ctrl + Space",
+        voice_mode: str = "hybrid",
+        hold_threshold_ms: int = 320,
+    ) -> None:
         self.input.setPlaceholderText(
-            "输入回复（Shift+Enter 或 \\+Enter 换行）、/ 命令补全、↓ 回答历史、↑ 输入历史，或圈画"
+            f"输入回复（Shift+Enter 换行）、语音（{voice_label}）、/ 命令补全、↓ 回答历史、↑ 输入历史，或圈画"
         )
+        self.btn_mic.configure_tooltip(voice_label, voice_mode=voice_mode, hold_threshold_ms=hold_threshold_ms)
+
+    def set_voice_state(self, state: str, detail: str = "") -> None:
+        self.btn_mic.set_voice_state(state, detail)
+
+    def append_voice_text(self, text: str) -> None:
+        clean = (text or "").strip()
+        if not clean:
+            return
+        cur = self._get_input_text().strip()
+        merged = f"{cur} {clean}".strip() if cur else clean
+        self._set_input_text(merged)
+        self.ensure_focus()
 
     def update_base_status(self, status_text: str) -> None:
         """Quietly refresh status bar text (e.g. unread mail badge) without disturbing input or open popups."""

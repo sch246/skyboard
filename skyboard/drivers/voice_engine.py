@@ -1,0 +1,2078 @@
+# -*- coding: utf-8 -*-
+"""
+Unified Audio Attention Blocks, Pluggable End-of-Turn (EOT) Predictor,
+Offline Wake Word (sherpa-onnx KWS), iPad-Style Voiceprint Verification,
+and Native Audio Pass-Through Routing for Skyboard.
+
+Architecture parallel with visual `attention_blocks.py`:
+  - Reinforcers: `AudioWakeWordBlock` (e.g. default "哈基米" or any custom phrases),
+                 `AudioEnergySpikeBlock` (ambient / speech onset trigger)
+  - Suppressors: `AudioVoiceprintGateBlock` (suppresses wake triggers from non-enrolled speakers)
+  - Modulators:  `AudioEndOfTurnBlock` (configurable silence debounce + statistical/pluggable EOT),
+                 `AudioAttentionBoostBlock` (post-reply follow-up sensitivity window)
+
+Wake words are NOT a special-case config: they are ordinary composable blocks in
+`voice.attention_blocks`. Removing or disabling all continuous blocks shuts down the
+background microphone stream completely (0% idle CPU).
+"""
+
+from __future__ import annotations
+
+import base64
+import copy
+import ctypes
+import io
+import json
+import math
+import os
+import re
+import threading
+import time
+import wave
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+
+from skyboard.drivers.media import (
+    WAVE_FORMAT_PCM,
+    WAVE_MAPPER,
+    WHDR_DONE,
+    _WAVEFORMATEX,
+    _WAVEHDR,
+    _get_winmm,
+)
+
+
+def _pcm16_rms(pcm16: bytes) -> float:
+    if not pcm16:
+        return 0.0
+    samples = np.frombuffer(pcm16, dtype="<i2").astype(np.float32) / 32768.0
+    if samples.size == 0:
+        return 0.0
+    return float(math.sqrt(float(np.mean(samples * samples))))
+
+# ---------------------------------------------------------------------------
+# Pinyin -> sherpa-onnx KWS token helpers (supports arbitrary Chinese phrases)
+# ---------------------------------------------------------------------------
+
+# Built-in fallback table for common wake words when `pypinyin` is not installed.
+_BUILTIN_PINYIN_TOKENS: dict[str, str] = {
+    "哈": "h ā",
+    "基": "j ī",
+    "米": "m ǐ",
+    "天": "t iān",
+    "空": "k ōng",
+    "板": "b ǎn",
+    "小": "x iǎo",
+    "猫": "m āo",
+    "喵": "m iāo",
+    "柚": "y òu",
+    "子": "z ǐ",
+    "你": "n ǐ",
+    "好": "h ǎo",
+    "嘿": "h ēi",
+    "助": "zh ù",
+    "手": "sh ǒu",
+    "宝": "b ǎo",
+    "贝": "b èi",
+    "星": "x īng",
+    "辰": "ch én",
+    "醒": "x ǐng",
+    "来": "l ái",
+    "起": "q ǐ",
+    "床": "ch uáng",
+    "开": "k āi",
+    "始": "sh ǐ",
+}
+
+_INITIALS = (
+    "zh", "ch", "sh",
+    "b", "p", "m", "f", "d", "t", "n", "l",
+    "g", "k", "h", "j", "q", "x",
+    "r", "z", "c", "s", "y", "w",
+)
+
+
+def _split_pinyin_syllable(syllable: str) -> list[str]:
+    """Split a tone-marked pinyin syllable like 'hā' or 'zhuāng' into sherpa-onnx wenetspeech tokens."""
+    s = syllable.strip().lower()
+    if not s:
+        return []
+    for ini in _INITIALS:
+        if s.startswith(ini) and len(s) > len(ini):
+            return [ini, s[len(ini):]]
+    return [s]
+
+
+def _load_valid_tokens(tokens_path: Path | None) -> set[str]:
+    if tokens_path is None or not tokens_path.exists():
+        return set()
+    valid: set[str] = set()
+    try:
+        for ln in tokens_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = ln.strip().split()
+            if parts:
+                valid.add(parts[0])
+    except Exception:
+        pass
+    return valid
+
+
+def phrase_to_kws_line(
+    phrase: str,
+    *,
+    boost_score: float | None = None,
+    threshold: float | None = None,
+    tokens_path: Path | None = None,
+) -> str:
+    """
+    Convert a user-configured wake phrase (plain Chinese like '哈基米', or explicit
+    sherpa-onnx token line like 'h ā j ī m ǐ @哈基米') into a valid `keywords.txt` line.
+    """
+    raw = str(phrase or "").strip()
+    if not raw:
+        return ""
+
+    # Already formatted with explicit @label or space-separated tokens (no CJK outside @label)
+    if "@" in raw:
+        return raw
+
+    has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in raw)
+    if not has_cjk:
+        # User provided raw token sequence directly (e.g. "h ā j ī m ǐ")
+        line = " ".join(raw.split())
+        meta: list[str] = []
+        if boost_score is not None:
+            meta.append(f":{boost_score:.2f}")
+        if threshold is not None:
+            meta.append(f"#{threshold:.2f}")
+        return f"{line} {' '.join(meta)} @{raw}".replace("  ", " ").strip()
+
+    valid_tokens = _load_valid_tokens(tokens_path)
+    tokens: list[str] = []
+
+    py_list: list[str] | None = None
+    try:
+        from pypinyin import Style, pinyin  # type: ignore
+
+        py_list = [item[0] for item in pinyin(raw, style=Style.TONE, errors="ignore") if item and item[0]]
+    except Exception:
+        py_list = None
+
+    if py_list:
+        for syl in py_list:
+            parts = _split_pinyin_syllable(syl)
+            if valid_tokens and len(parts) == 2 and parts[1] not in valid_tokens and syl in valid_tokens:
+                tokens.append(syl)
+            else:
+                tokens.extend(parts)
+    else:
+        for ch in raw:
+            if ch.isspace():
+                continue
+            if ch in _BUILTIN_PINYIN_TOKENS:
+                tokens.extend(_BUILTIN_PINYIN_TOKENS[ch].split())
+            else:
+                # Preserve unknown char so caller can see unresolved token rather than silently matching everything
+                tokens.append(ch)
+
+    if not tokens:
+        return ""
+    extras: list[str] = []
+    if boost_score is not None:
+        extras.append(f":{boost_score:.2f}")
+    if threshold is not None:
+        extras.append(f"#{threshold:.2f}")
+    extras.append(f"@{raw}")
+    return " ".join(tokens + extras)
+
+
+# ---------------------------------------------------------------------------
+# Audio Attention Blocks (parallel to skyboard/drivers/attention_blocks.py)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class AudioChunkInfo:
+    ts: float
+    pcm16: bytes
+    sample_rate: int
+    rms: float
+    peak: float
+    zcr: float
+    duration_sec: float
+
+
+@dataclass
+class AudioBlockTrigger:
+    ts: float
+    block: str
+    kind: str
+    detail: dict[str, Any] = field(default_factory=dict)
+
+
+class AudioAttentionBlock:
+    kind: str = "audio_block"
+    polarity: str = "reinforce"  # "modulate" | "suppress" | "reinforce"
+
+    def __init__(
+        self,
+        *,
+        name: str = "",
+        enabled: bool = True,
+        ttl_s: float | None = None,
+        once: bool = False,
+    ):
+        self.name = name or self.kind
+        self.enabled = bool(enabled)
+        self.ttl_s = float(ttl_s) if ttl_s is not None else None
+        self.once = bool(once)
+        self._armed_at: float | None = None
+        self.fired_count: int = 0
+        self.active: bool = True
+
+    def expired(self, now: float) -> bool:
+        if not self.active:
+            return True
+        if self.ttl_s is None:
+            return False
+        if self._armed_at is None:
+            self._armed_at = now
+        return (now - self._armed_at) >= self.ttl_s
+
+    def to_spec(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "kind": self.kind,
+            "name": self.name,
+            "enabled": self.enabled,
+        }
+        if self.ttl_s is not None:
+            d["ttl_s"] = self.ttl_s
+        if self.once:
+            d["once"] = True
+        return d
+
+    def describe(self, now: float) -> dict[str, Any]:
+        d = self.to_spec()
+        d["polarity"] = self.polarity
+        d["fired"] = self.fired_count
+        if self.ttl_s is not None:
+            rem = self.ttl_s if self._armed_at is None else max(0.0, self.ttl_s - (now - self._armed_at))
+            d["ttl_rem_s"] = round(rem, 1)
+        return d
+
+
+class AudioWakeWordBlock(AudioAttentionBlock):
+    """Keyword-spotting reinforcer block (e.g. phrases=['哈基米'] or any user phrases)."""
+
+    kind = "audio_wake_word"
+    polarity = "reinforce"
+
+    def __init__(
+        self,
+        phrases: list[str] | None = None,
+        *,
+        enabled: bool = True,
+        cooldown_s: float = 1.8,
+        boost_score: float = 1.5,
+        threshold: float = 0.25,
+        ttl_s: float | None = None,
+        once: bool = False,
+        name: str = "wake_word",
+    ):
+        super().__init__(name=name, enabled=enabled, ttl_s=ttl_s, once=once)
+        clean = [str(p).strip() for p in (phrases if phrases is not None else ["哈基米"]) if str(p).strip()]
+        self.phrases: list[str] = clean
+        self.cooldown_s = max(0.2, float(cooldown_s))
+        self.boost_score = float(boost_score)
+        self.threshold = max(0.05, min(0.99, float(threshold)))
+        self._last_fire: float = 0.0
+
+    def can_fire(self, now: float) -> bool:
+        return self.enabled and self.active and bool(self.phrases) and (now - self._last_fire) >= self.cooldown_s
+
+    def record_fire(self, now: float, keyword: str, extra: dict[str, Any] | None = None) -> AudioBlockTrigger:
+        self._last_fire = now
+        self.fired_count += 1
+        if self.once:
+            self.active = False
+        detail = {"keyword": keyword, "phrases": list(self.phrases)}
+        if extra:
+            detail.update(extra)
+        return AudioBlockTrigger(ts=now, block=self.name, kind=self.kind, detail=detail)
+
+    def to_spec(self) -> dict[str, Any]:
+        d = super().to_spec()
+        d.update(
+            {
+                "phrases": list(self.phrases),
+                "cooldown_s": self.cooldown_s,
+                "boost_score": self.boost_score,
+                "threshold": self.threshold,
+            }
+        )
+        return d
+
+
+class AudioVoiceprintGateBlock(AudioAttentionBlock):
+    """Inhibitory gate block: suppresses wake-word triggers from non-enrolled speakers (iPad-style)."""
+
+    kind = "audio_voiceprint_gate"
+    polarity = "suppress"
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = False,
+        threshold: float = 0.58,
+        require_enrolled: bool = False,
+        name: str = "voiceprint_gate",
+    ):
+        super().__init__(name=name, enabled=enabled)
+        self.threshold = max(0.10, min(0.98, float(threshold)))
+        self.require_enrolled = bool(require_enrolled)
+        self.last_score: float | None = None
+        self.last_passed: bool | None = None
+        self.rejected_count: int = 0
+
+    def evaluate_score(self, score: float | None, *, has_enrolled: bool, sensitivity: float = 1.0) -> tuple[bool, str]:
+        if not self.enabled:
+            self.last_passed = True
+            return True, "gate_disabled"
+        if not has_enrolled:
+            if self.require_enrolled:
+                self.last_passed = False
+                self.rejected_count += 1
+                return False, "no_voiceprint_enrolled"
+            self.last_passed = True
+            return True, "no_voiceprint_passthrough"
+        if score is None:
+            # Extractor unavailable -> fail open unless strict
+            if self.require_enrolled:
+                self.last_passed = False
+                self.rejected_count += 1
+                return False, "extractor_unavailable"
+            self.last_passed = True
+            return True, "extractor_unavailable_passthrough"
+        # Post-attention boost gently relaxes threshold by up to 0.05
+        eff_thresh = max(0.25, self.threshold - min(0.05, max(0.0, (sensitivity - 1.0) * 0.04)))
+        self.last_score = float(score)
+        passed = float(score) >= eff_thresh
+        self.last_passed = passed
+        if not passed:
+            self.rejected_count += 1
+            return False, f"voiceprint_mismatch({score:.2f}<{eff_thresh:.2f})"
+        return True, f"voiceprint_ok({score:.2f}>={eff_thresh:.2f})"
+
+    def to_spec(self) -> dict[str, Any]:
+        d = super().to_spec()
+        d.update(
+            {
+                "threshold": self.threshold,
+                "require_enrolled": self.require_enrolled,
+            }
+        )
+        return d
+
+    def describe(self, now: float) -> dict[str, Any]:
+        d = super().describe(now)
+        d.update(
+            {
+                "last_score": round(self.last_score, 3) if self.last_score is not None else None,
+                "last_passed": self.last_passed,
+                "rejected": self.rejected_count,
+            }
+        )
+        return d
+
+
+class AudioEndOfTurnBlock(AudioAttentionBlock):
+    """Modulator block controlling utterance silence debounce & pluggable EOT prediction."""
+
+    kind = "audio_end_of_turn"
+    polarity = "modulate"
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = True,
+        silence_debounce_sec: float = 0.8,
+        min_speech_sec: float = 0.25,
+        vad_threshold: float = 0.012,
+        adaptive: bool = True,
+        name: str = "end_of_turn",
+    ):
+        super().__init__(name=name, enabled=enabled)
+        self.silence_debounce_sec = max(0.25, min(4.0, float(silence_debounce_sec)))
+        self.min_speech_sec = max(0.08, min(3.0, float(min_speech_sec)))
+        self.vad_threshold = max(0.001, min(0.5, float(vad_threshold)))
+        self.adaptive = bool(adaptive)
+
+    def to_spec(self) -> dict[str, Any]:
+        d = super().to_spec()
+        d.update(
+            {
+                "silence_debounce_sec": self.silence_debounce_sec,
+                "min_speech_sec": self.min_speech_sec,
+                "vad_threshold": self.vad_threshold,
+                "adaptive": self.adaptive,
+            }
+        )
+        return d
+
+
+class AudioAttentionBoostBlock(AudioAttentionBlock):
+    """Post-reply attention sensitivity boost with exponential decay (audio sibling of AttentionBoost)."""
+
+    kind = "audio_attention_boost"
+    polarity = "modulate"
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = False,
+        gain: float = 1.6,
+        half_life_s: float = 12.0,
+        allow_followup_without_wake: bool = False,
+        name: str = "audio_attention_boost",
+    ):
+        super().__init__(name=name, enabled=enabled)
+        self.gain = max(1.0, float(gain))
+        self.half_life_s = max(0.5, float(half_life_s))
+        self.allow_followup_without_wake = bool(allow_followup_without_wake)
+
+    def multiplier(self, now: float, last_attention_ts: float) -> float:
+        if not self.enabled or last_attention_ts <= 0.0:
+            return 1.0
+        age = max(0.0, now - last_attention_ts)
+        return 1.0 + (self.gain - 1.0) * (0.5 ** (age / self.half_life_s))
+
+    def in_followup_window(self, now: float, last_attention_ts: float) -> bool:
+        if not self.enabled or not self.allow_followup_without_wake or last_attention_ts <= 0.0:
+            return False
+        return (now - last_attention_ts) <= self.half_life_s
+
+    def to_spec(self) -> dict[str, Any]:
+        d = super().to_spec()
+        d.update(
+            {
+                "gain": self.gain,
+                "half_life_s": self.half_life_s,
+                "allow_followup_without_wake": self.allow_followup_without_wake,
+            }
+        )
+        return d
+
+
+class AudioEnergySpikeBlock(AudioAttentionBlock):
+    """Audio RMS onset reinforcer (audio sibling of visual ChangeRate)."""
+
+    kind = "audio_energy_spike"
+    polarity = "reinforce"
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = True,
+        min_rms: float = 0.025,
+        sustain_s: float = 0.25,
+        cooldown_s: float = 3.0,
+        ttl_s: float | None = None,
+        once: bool = False,
+        name: str = "audio_energy_spike",
+    ):
+        super().__init__(name=name, enabled=enabled, ttl_s=ttl_s, once=once)
+        self.min_rms = max(0.002, min(0.8, float(min_rms)))
+        self.sustain_s = max(0.0, float(sustain_s))
+        self.cooldown_s = max(0.2, float(cooldown_s))
+        self._above_since: float | None = None
+        self._last_fire: float = 0.0
+
+    def check(self, chunk: AudioChunkInfo, sensitivity: float = 1.0) -> AudioBlockTrigger | None:
+        if not self.enabled or not self.active:
+            return None
+        eff = self.min_rms / max(1.0, sensitivity)
+        if chunk.rms < eff:
+            self._above_since = None
+            return None
+        if self._above_since is None:
+            self._above_since = chunk.ts
+        if (chunk.ts - self._above_since) < self.sustain_s:
+            return None
+        if (chunk.ts - self._last_fire) < self.cooldown_s:
+            return None
+        self._last_fire = chunk.ts
+        self._above_since = None
+        self.fired_count += 1
+        if self.once:
+            self.active = False
+        return AudioBlockTrigger(
+            ts=chunk.ts,
+            block=self.name,
+            kind=self.kind,
+            detail={"rms": round(chunk.rms, 4), "eff_min_rms": round(eff, 4)},
+        )
+
+    def to_spec(self) -> dict[str, Any]:
+        d = super().to_spec()
+        d.update({"min_rms": self.min_rms, "sustain_s": self.sustain_s, "cooldown_s": self.cooldown_s})
+        return d
+
+
+def build_audio_attention_block(spec: dict[str, Any]) -> AudioAttentionBlock:
+    kind = str(spec.get("kind") or spec.get("type") or "").strip().lower()
+    name = str(spec.get("name") or "")
+    enabled = bool(spec.get("enabled", True))
+    ttl_s = float(spec["ttl_s"]) if spec.get("ttl_s") is not None else None
+    once = bool(spec.get("once", False))
+
+    if kind in ("audio_wake_word", "wake_word"):
+        phrases = spec.get("phrases")
+        if isinstance(phrases, str):
+            phrases = [x.strip() for x in re.split(r"[,，;\n]+", phrases) if x.strip()]
+        return AudioWakeWordBlock(
+            phrases=list(phrases) if isinstance(phrases, list) else ["哈基米"],
+            enabled=enabled,
+            cooldown_s=float(spec.get("cooldown_s", 1.8)),
+            boost_score=float(spec.get("boost_score", 1.5)),
+            threshold=float(spec.get("threshold", 0.25)),
+            ttl_s=ttl_s,
+            once=once,
+            name=name or "wake_word",
+        )
+    if kind in ("audio_voiceprint_gate", "voiceprint_gate"):
+        return AudioVoiceprintGateBlock(
+            enabled=enabled,
+            threshold=float(spec.get("threshold", 0.58)),
+            require_enrolled=bool(spec.get("require_enrolled", False)),
+            name=name or "voiceprint_gate",
+        )
+    if kind in ("audio_end_of_turn", "end_of_turn"):
+        return AudioEndOfTurnBlock(
+            enabled=enabled,
+            silence_debounce_sec=float(spec.get("silence_debounce_sec", 0.8)),
+            min_speech_sec=float(spec.get("min_speech_sec", 0.25)),
+            vad_threshold=float(spec.get("vad_threshold", 0.012)),
+            adaptive=bool(spec.get("adaptive", True)),
+            name=name or "end_of_turn",
+        )
+    if kind in ("audio_attention_boost",):
+        return AudioAttentionBoostBlock(
+            enabled=enabled,
+            gain=float(spec.get("gain", 1.6)),
+            half_life_s=float(spec.get("half_life_s", spec.get("half_life_sec", 12.0))),
+            allow_followup_without_wake=bool(spec.get("allow_followup_without_wake", False)),
+            name=name or "audio_attention_boost",
+        )
+    if kind in ("audio_energy_spike", "energy_spike"):
+        return AudioEnergySpikeBlock(
+            enabled=enabled,
+            min_rms=float(spec.get("min_rms", 0.025)),
+            sustain_s=float(spec.get("sustain_s", 0.25)),
+            cooldown_s=float(spec.get("cooldown_s", 3.0)),
+            ttl_s=ttl_s,
+            once=once,
+            name=name or "audio_energy_spike",
+        )
+    raise ValueError(f"unknown audio attention block kind {kind!r}")
+
+
+def make_audio_attention_preset(name: str = "wake_default") -> list[AudioAttentionBlock]:
+    key = (name or "wake_default").strip().lower()
+    if key == "wake_default":
+        return [
+            AudioWakeWordBlock(phrases=["哈基米"], enabled=True, name="wake_word"),
+            AudioVoiceprintGateBlock(enabled=False, threshold=0.58, name="voiceprint_gate"),
+            AudioEndOfTurnBlock(enabled=True, silence_debounce_sec=0.8, min_speech_sec=0.25, vad_threshold=0.012),
+            AudioAttentionBoostBlock(enabled=False, gain=1.6, half_life_s=10.0, allow_followup_without_wake=False),
+        ]
+    if key == "wake_with_followup":
+        return [
+            AudioWakeWordBlock(phrases=["哈基米"], enabled=True, name="wake_word"),
+            AudioVoiceprintGateBlock(enabled=False, threshold=0.58, name="voiceprint_gate"),
+            AudioEndOfTurnBlock(enabled=True, silence_debounce_sec=0.8, min_speech_sec=0.25, vad_threshold=0.012),
+            AudioAttentionBoostBlock(enabled=True, gain=1.6, half_life_s=10.0, allow_followup_without_wake=True),
+        ]
+    if key == "manual_only":
+        return [
+            AudioWakeWordBlock(phrases=["哈基米"], enabled=False, name="wake_word"),
+            AudioVoiceprintGateBlock(enabled=False, threshold=0.58, name="voiceprint_gate"),
+            AudioEndOfTurnBlock(enabled=True, silence_debounce_sec=0.8, min_speech_sec=0.25, vad_threshold=0.012),
+        ]
+    raise ValueError(f"unknown audio attention preset {name!r} (expected wake_default/wake_with_followup/manual_only)")
+
+
+def default_audio_attention_specs() -> list[dict[str, Any]]:
+    return [b.to_spec() for b in make_audio_attention_preset("wake_default")]
+
+
+# ---------------------------------------------------------------------------
+# Pluggable End-of-Turn (EOT) Predictor + Barge-in Telemetry
+# ---------------------------------------------------------------------------
+
+@dataclass
+class EotDecision:
+    should_commit: bool
+    effective_debounce_sec: float
+    trailing_silence_sec: float
+    speech_sec: float
+    reason: str
+    features: dict[str, float] = field(default_factory=dict)
+
+
+class StatisticalEotPredictor:
+    """
+    Lightweight statistical End-of-Turn predictor with clean plug-in interface so a tiny
+    neural EOT model (e.g. 0.6B/ONNX Smart-Turn) can drop in later without changing callers.
+
+    Tracks trailing silence, utterance length, RMS decay slope, and learns an optional gentle
+    personal bias from logged user barge-in events (`record_barge_in`).
+    """
+
+    def __init__(self, stats_path: Path | None = None, *, log_enabled: bool = True):
+        self.stats_path = stats_path
+        self.log_enabled = bool(log_enabled)
+        self._lock = threading.Lock()
+        self._barge_in_bias_sec: float = 0.0  # nudges debounce slightly up if user often continues right after commit
+        self._commits_logged: int = 0
+        self._barge_ins_logged: int = 0
+        self._load_recent_bias()
+
+    def _load_recent_bias(self) -> None:
+        if not self.stats_path or not self.stats_path.exists():
+            return
+        try:
+            lines = self.stats_path.read_text(encoding="utf-8", errors="ignore").splitlines()[-80:]
+            commits = 0
+            barges = 0
+            for ln in lines:
+                obj = json.loads(ln)
+                ev = obj.get("event")
+                if ev == "eot_commit":
+                    commits += 1
+                elif ev == "barge_in":
+                    barges += 1
+            self._commits_logged = commits
+            self._barge_ins_logged = barges
+            if commits >= 5:
+                rate = barges / max(1, commits)
+                # Gentle bounded adjustment: +0.0s .. +0.35s if frequent premature cutoffs
+                self._barge_in_bias_sec = round(min(0.35, max(0.0, (rate - 0.15) * 0.8)), 3)
+        except Exception:
+            pass
+
+    def evaluate(
+        self,
+        *,
+        speech_sec: float,
+        trailing_silence_sec: float,
+        total_sec: float,
+        recent_rms: list[float],
+        block: AudioEndOfTurnBlock,
+        max_record_sec: float = 30.0,
+    ) -> EotDecision:
+        base = block.silence_debounce_sec
+        eff = base
+        slope = 0.0
+        if len(recent_rms) >= 4:
+            first_half = sum(recent_rms[-4:-2]) / 2.0
+            second_half = sum(recent_rms[-2:]) / 2.0
+            slope = second_half - first_half
+
+        if block.adaptive:
+            # Very short utterances ("打开", "停") settle slightly faster; longer multi-clause
+            # thoughts get a small breathing cushion + learned personal barge-in bias.
+            if speech_sec < 0.9:
+                eff = max(0.35, base * 0.88)
+            elif speech_sec > 3.5:
+                eff = min(3.0, base * 1.15)
+            eff = min(3.5, eff + self._barge_in_bias_sec)
+
+        feats = {
+            "speech_sec": round(speech_sec, 3),
+            "trailing_silence_sec": round(trailing_silence_sec, 3),
+            "total_sec": round(total_sec, 3),
+            "rms_slope": round(slope, 5),
+            "barge_in_bias_sec": round(self._barge_in_bias_sec, 3),
+        }
+
+        if total_sec >= max_record_sec:
+            return EotDecision(True, eff, trailing_silence_sec, speech_sec, "max_duration", feats)
+        if speech_sec >= block.min_speech_sec and trailing_silence_sec >= eff:
+            return EotDecision(True, eff, trailing_silence_sec, speech_sec, "silence_debounce", feats)
+        if speech_sec <= 0.0 and total_sec >= max(3.5, eff * 4.0):
+            return EotDecision(True, eff, trailing_silence_sec, speech_sec, "no_speech_timeout", feats)
+        return EotDecision(False, eff, trailing_silence_sec, speech_sec, "listening", feats)
+
+    def _append_log(self, row: dict[str, Any]) -> None:
+        if not self.log_enabled or not self.stats_path:
+            return
+        try:
+            self.stats_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._lock:
+                with self.stats_path.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
+    def record_commit(self, decision: EotDecision, *, trigger_source: str, text_len: int) -> None:
+        with self._lock:
+            self._commits_logged += 1
+        self._append_log(
+            {
+                "ts": round(time.time(), 3),
+                "event": "eot_commit",
+                "source": trigger_source,
+                "reason": decision.reason,
+                "text_len": int(text_len),
+                **decision.features,
+            }
+        )
+
+    def record_barge_in(self, gap_sec: float, *, trigger_source: str) -> None:
+        with self._lock:
+            self._barge_ins_logged += 1
+            if self._commits_logged >= 3:
+                rate = self._barge_ins_logged / max(1, self._commits_logged)
+                self._barge_in_bias_sec = round(min(0.35, max(0.0, (rate - 0.15) * 0.8)), 3)
+        self._append_log(
+            {
+                "ts": round(time.time(), 3),
+                "event": "barge_in",
+                "source": trigger_source,
+                "gap_sec": round(gap_sec, 3),
+                "barge_in_bias_sec": self._barge_in_bias_sec,
+            }
+        )
+
+    def summary(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "commits": self._commits_logged,
+                "barge_ins": self._barge_ins_logged,
+                "barge_in_bias_sec": self._barge_in_bias_sec,
+            }
+
+
+# ---------------------------------------------------------------------------
+# iPad-Style Voiceprint Store (multi-sample L2-normalized embeddings)
+# ---------------------------------------------------------------------------
+
+def _l2_normalize(vec: list[float] | np.ndarray) -> np.ndarray:
+    arr = np.asarray(vec, dtype=np.float32).reshape(-1)
+    norm = float(np.linalg.norm(arr))
+    if norm <= 1e-12:
+        return arr
+    return arr / norm
+
+
+def cosine_similarity(a: list[float] | np.ndarray, b: list[float] | np.ndarray) -> float:
+    va = _l2_normalize(a)
+    vb = _l2_normalize(b)
+    if va.size == 0 or va.size != vb.size:
+        return 0.0
+    return float(np.clip(np.dot(va, vb), -1.0, 1.0))
+
+
+class VoiceprintStore:
+    """Persists multi-sample owner voiceprint embeddings (`state/voiceprint.json`)."""
+
+    RECOMMENDED_SAMPLES = 3
+    MAX_SAMPLES = 8
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._lock = threading.Lock()
+        self._samples: list[dict[str, Any]] = []
+        self._load()
+
+    def _load(self) -> None:
+        if not self.path.exists():
+            self._samples = []
+            return
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            raw = data.get("samples") if isinstance(data, dict) else []
+            valid: list[dict[str, Any]] = []
+            if isinstance(raw, list):
+                for item in raw:
+                    if isinstance(item, dict) and isinstance(item.get("embedding"), list) and item["embedding"]:
+                        valid.append(item)
+            self._samples = valid[: self.MAX_SAMPLES]
+        except Exception:
+            self._samples = []
+
+    def _save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "version": 1,
+            "updated_at": round(time.time(), 3),
+            "samples": self._samples,
+        }
+        tmp = self.path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self.path)
+
+    @property
+    def sample_count(self) -> int:
+        with self._lock:
+            return len(self._samples)
+
+    @property
+    def is_enrolled(self) -> bool:
+        with self._lock:
+            return len(self._samples) > 0
+
+    def add_sample(
+        self,
+        embedding: list[float] | np.ndarray,
+        *,
+        duration_sec: float = 0.0,
+        rms: float = 0.0,
+        label: str = "",
+    ) -> dict[str, Any]:
+        vec = _l2_normalize(embedding)
+        if vec.size < 8:
+            raise ValueError("Invalid speaker embedding dimension")
+        with self._lock:
+            consistency = 1.0
+            if self._samples:
+                sims = [cosine_similarity(vec, s["embedding"]) for s in self._samples]
+                consistency = float(sum(sims) / len(sims))
+            self._samples.append(
+                {
+                    "ts": round(time.time(), 3),
+                    "duration_sec": round(float(duration_sec), 3),
+                    "rms": round(float(rms), 4),
+                    "label": str(label or ""),
+                    "embedding": [round(float(x), 6) for x in vec.tolist()],
+                }
+            )
+            if len(self._samples) > self.MAX_SAMPLES:
+                self._samples = self._samples[-self.MAX_SAMPLES :]
+            self._save()
+            cnt = len(self._samples)
+        return {
+            "sample_count": cnt,
+            "recommended_samples": self.RECOMMENDED_SAMPLES,
+            "ready": cnt >= self.RECOMMENDED_SAMPLES,
+            "consistency": round(consistency, 3),
+        }
+
+    def score(self, embedding: list[float] | np.ndarray) -> float | None:
+        vec = _l2_normalize(embedding)
+        with self._lock:
+            if not self._samples:
+                return None
+            embs = [_l2_normalize(s["embedding"]) for s in self._samples if len(s.get("embedding") or []) == vec.size]
+            if not embs:
+                return None
+            centroid = _l2_normalize(np.mean(np.stack(embs, axis=0), axis=0))
+            c_sim = cosine_similarity(vec, centroid)
+            max_sim = max(cosine_similarity(vec, e) for e in embs)
+            # Blend centroid + best sample (mirrors iPad multi-utterance speaker verification)
+            return float(0.65 * c_sim + 0.35 * max_sim)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._samples = []
+            if self.path.exists():
+                try:
+                    self.path.unlink()
+                except Exception:
+                    self._save()
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            cnt = len(self._samples)
+            dim = len(self._samples[0]["embedding"]) if cnt else 0
+            return {
+                "enrolled": cnt > 0,
+                "ready": cnt >= self.RECOMMENDED_SAMPLES,
+                "sample_count": cnt,
+                "recommended_samples": self.RECOMMENDED_SAMPLES,
+                "embedding_dim": dim,
+                "path": str(self.path),
+            }
+
+
+# ---------------------------------------------------------------------------
+# Native Audio Pass-Through Router (scene/intent-aware)
+# ---------------------------------------------------------------------------
+
+_AUDIO_INTENT_HINTS = (
+    "听听", "听一下", "语气", "情绪", "唱", "歌", "旋律", "音效", "背景音", "口音",
+    "发音", "读音", "节奏", "鼓点", "笑声", "杂音", "噪音", "声音", "什么声",
+    "listen to my tone", "pronunciation", "accent", "singing", "music", "audio",
+)
+
+
+class AudioPassthroughRouter:
+    """
+    Decides whether to attach raw `audio/wav` inline alongside ASR text when the active
+    LLM provider supports native audio input (`provider.supports_audio == True`).
+    """
+
+    @staticmethod
+    def should_attach_audio(
+        *,
+        mode: str,
+        provider_supports_audio: bool,
+        asr_text: str,
+        asr_ok: bool,
+        duration_sec: float,
+    ) -> tuple[bool, str]:
+        if not provider_supports_audio:
+            return False, "provider_no_audio"
+        m = (mode or "auto").strip().lower()
+        if m == "off":
+            return False, "mode_off"
+        if m == "always":
+            return True, "mode_always"
+        # "auto": intent / scene / ASR-uncertainty driven
+        txt = (asr_text or "").strip()
+        low = txt.lower()
+        if not asr_ok or not txt:
+            return (duration_sec >= 0.35), "asr_failed_or_empty"
+        for kw in _AUDIO_INTENT_HINTS:
+            if kw in low:
+                return True, f"audio_intent:{kw}"
+        # Very short unclear ASR relative to long speech -> likely non-speech/music/accent
+        if duration_sec >= 2.5 and len(txt) <= 3:
+            return True, "low_asr_density"
+        return False, "text_sufficient"
+
+
+# ---------------------------------------------------------------------------
+# Optional sherpa-onnx Backends (lazy-loaded, pure CPU, 0 VRAM)
+# ---------------------------------------------------------------------------
+
+def _pcm16_to_float32(pcm16: bytes) -> np.ndarray:
+    if not pcm16:
+        return np.zeros((0,), dtype=np.float32)
+    return np.frombuffer(pcm16, dtype="<i2").astype(np.float32) / 32768.0
+
+
+def _pcm16_to_wav_bytes(pcm16: bytes, sample_rate: int = 16000, channels: int = 1) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm16)
+    return buf.getvalue()
+
+
+def _discover_kws_model_dir(root: Path, configured: str = "") -> Path | None:
+    cands: list[Path] = []
+    if configured:
+        p = Path(os.path.expandvars(configured)).expanduser()
+        cands.append(p if p.is_absolute() else root / p)
+    models_root = root / "state" / "models" / "kws"
+    cands.append(models_root)
+    if models_root.is_dir():
+        for sub in sorted(models_root.iterdir()):
+            if sub.is_dir():
+                cands.append(sub)
+    for d in cands:
+        if not d.is_dir():
+            continue
+        has_tokens = (d / "tokens.txt").exists()
+        has_enc = any(d.glob("encoder*.onnx"))
+        has_dec = any(d.glob("decoder*.onnx"))
+        has_join = any(d.glob("joiner*.onnx"))
+        if has_tokens and has_enc and has_dec and has_join:
+            return d
+    return None
+
+
+def _discover_speaker_model_path(root: Path, configured: str = "") -> Path | None:
+    cands: list[Path] = []
+    if configured:
+        p = Path(os.path.expandvars(configured)).expanduser()
+        cands.append(p if p.is_absolute() else root / p)
+    sp_dir = root / "state" / "models" / "speaker"
+    if sp_dir.is_dir():
+        for f in sorted(sp_dir.glob("*.onnx")):
+            cands.append(f)
+    for p in cands:
+        if p.is_file() and p.suffix.lower() == ".onnx":
+            return p
+    return None
+
+
+def _pick_onnx(d: Path, prefix: str) -> Path:
+    # Prefer int8 for smallest CPU footprint, fallback to fp32
+    int8 = sorted(d.glob(f"{prefix}*int8*.onnx"))
+    if int8:
+        return int8[0]
+    all_m = sorted(d.glob(f"{prefix}*.onnx"))
+    return all_m[0]
+
+
+class SherpaKwsBackend:
+    """Offline streaming keyword spotter powered by `sherpa-onnx` (pure CPU)."""
+
+    def __init__(self, root: Path, model_dir: Path, sample_rate: int = 16000):
+        self.root = root
+        self.model_dir = model_dir
+        self.sample_rate = int(sample_rate)
+        self._kws: Any = None
+        self._stream: Any = None
+        self._keywords_key: str = ""
+        self._keywords_file = root / "state" / "kws_keywords.txt"
+
+    def configure(self, phrases: list[str], *, boost_score: float = 1.5, threshold: float = 0.25) -> None:
+        tokens_path = self.model_dir / "tokens.txt"
+        lines = [
+            phrase_to_kws_line(p, boost_score=boost_score, threshold=threshold, tokens_path=tokens_path)
+            for p in phrases
+        ]
+        lines = [ln for ln in lines if ln]
+        key = "\n".join(lines)
+        if key == self._keywords_key and self._kws is not None:
+            return
+        self._keywords_key = key
+        if not lines:
+            self._kws = None
+            self._stream = None
+            return
+
+        import sherpa_onnx  # type: ignore
+
+        self._keywords_file.parent.mkdir(parents=True, exist_ok=True)
+        self._keywords_file.write_text(key + "\n", encoding="utf-8")
+        self._kws = sherpa_onnx.KeywordSpotter(
+            tokens=str(tokens_path),
+            encoder=str(_pick_onnx(self.model_dir, "encoder")),
+            decoder=str(_pick_onnx(self.model_dir, "decoder")),
+            joiner=str(_pick_onnx(self.model_dir, "joiner")),
+            num_threads=2,
+            keywords_file=str(self._keywords_file),
+            keywords_score=float(boost_score),
+            keywords_threshold=float(threshold),
+            provider="cpu",
+        )
+        self._stream = self._kws.create_stream()
+
+    def feed(self, pcm16: bytes) -> str:
+        if self._kws is None or self._stream is None or not pcm16:
+            return ""
+        samples = _pcm16_to_float32(pcm16)
+        self._stream.accept_waveform(self.sample_rate, samples.tolist())
+        hit = ""
+        while self._kws.is_ready(self._stream):
+            self._kws.decode_stream(self._stream)
+            res = str(self._kws.get_result(self._stream) or "").strip()
+            if res:
+                hit = res
+                self._kws.reset_stream(self._stream)
+                break
+        return hit
+
+    def reset(self) -> None:
+        if self._kws is not None and self._stream is not None:
+            try:
+                self._kws.reset_stream(self._stream)
+            except Exception:
+                pass
+
+
+class SherpaSpeakerBackend:
+    """Offline speaker embedding extractor powered by `sherpa-onnx` (pure CPU, ~20ms/call)."""
+
+    def __init__(self, model_path: Path, sample_rate: int = 16000):
+        import sherpa_onnx  # type: ignore
+
+        self.model_path = model_path
+        self.sample_rate = int(sample_rate)
+        cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+            model=str(model_path),
+            num_threads=2,
+            debug=False,
+            provider="cpu",
+        )
+        if not cfg.validate():
+            raise RuntimeError(f"Invalid speaker embedding model config: {model_path}")
+        self._extractor = sherpa_onnx.SpeakerEmbeddingExtractor(cfg)
+
+    def extract(self, pcm16: bytes) -> np.ndarray | None:
+        if not pcm16:
+            return None
+        samples = _pcm16_to_float32(pcm16)
+        if samples.size < int(self.sample_rate * 0.25):
+            return None
+        stream = self._extractor.create_stream()
+        stream.accept_waveform(self.sample_rate, samples.tolist())
+        stream.input_finished()
+        if not self._extractor.is_ready(stream):
+            return None
+        emb = self._extractor.compute(stream)
+        return _l2_normalize(np.asarray(emb, dtype=np.float32))
+
+
+# ---------------------------------------------------------------------------
+# Voice Utterance Payload & VoiceDaemon (Async Stream + Capture Coordinator)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class VoiceUtterance:
+    source: str  # "hotkey" | "palette" | "wake_word" | "followup" | "energy_spike"
+    wav_bytes: bytes
+    duration_sec: float
+    speech_sec: float
+    rms: float
+    stop_reason: str
+    wake_keyword: str = ""
+    voiceprint_score: float | None = None
+    eot_decision: EotDecision | None = None
+
+
+class VoiceDaemon:
+    """
+    Unified real-time microphone stream + Audio Attention Engine + PTT/Toggle/Wake coordinator.
+
+    Design invariants:
+    - If NO continuous audio block (`audio_wake_word` / `audio_energy_spike`) is enabled,
+      the microphone is NEVER held open in background (0% idle CPU).
+    - When continuous audio blocks ARE enabled, one clean `winmm` stream feeds a pre-roll
+      ring + KWS + active capture buffer (no competing `waveInOpen` handles).
+    - Supports hybrid Hold-to-Talk + Tap-to-Toggle + Wake-word + Async utterance merge.
+    """
+
+    SAMPLE_RATE = 16000
+    CHANNELS = 1
+    CHUNK_SEC = 0.10  # 100ms chunks -> crisp PTT release & KWS latency
+
+    def __init__(
+        self,
+        root: Path,
+        cfg: dict[str, Any],
+        *,
+        on_utterance: Callable[[VoiceUtterance], None] | None = None,
+        on_state_changed: Callable[[str, str], None] | None = None,
+        on_wake_rejected: Callable[[str, str], None] | None = None,
+        kws_backend: Any = None,
+        speaker_backend: Any = None,
+        winmm_override: Any = None,
+    ):
+        self.root = root
+        self.cfg = cfg
+        self.on_utterance = on_utterance
+        self.on_state_changed = on_state_changed
+        self.on_wake_rejected = on_wake_rejected
+        self._kws_override = kws_backend
+        self._speaker_override = speaker_backend
+        self._winmm_override = winmm_override
+
+        self._lock = threading.RLock()
+        self._blocks: list[AudioAttentionBlock] = []
+        self._kws: Any = None
+        self._kws_error: str = ""
+        self._speaker: Any = None
+        self._speaker_error: str = ""
+        self._voiceprint: VoiceprintStore = VoiceprintStore(root / "state" / "voiceprint.json")
+        self._eot = StatisticalEotPredictor(root / "state" / "voice_eot_stats.jsonl", log_enabled=True)
+
+        # Continuous/on-demand winmm thread management
+        self._running = False
+        self._stream_stop = threading.Event()
+        self._stream_thread: threading.Thread | None = None
+        self._leaked_refs: list[Any] = []
+
+        # Pre-roll ring (~1.8s of 16kHz PCM16 for wake-word voiceprint verification & smooth onset)
+        self._preroll: list[bytes] = []
+        self._preroll_max_chunks = 18
+
+        # Active capture state
+        self._capturing: bool = False
+        self._capture_source: str = ""
+        self._capture_mode: str = "toggle"  # "hold" | "toggle" | "wake"
+        self._capture_chunks: list[bytes] = []
+        self._capture_recent_rms: list[float] = []
+        self._capture_speech_sec: float = 0.0
+        self._capture_trailing_silence_sec: float = 0.0
+        self._capture_total_sec: float = 0.0
+        self._capture_wake_keyword: str = ""
+        self._capture_vp_score: float | None = None
+        self._capture_stop_now: bool = False
+        self._capture_cancel_now: bool = False
+
+        # Async utterance merge & barge-in tracking
+        self._last_attention_ts: float = 0.0
+        self._last_commit_ts: float = 0.0
+        self._last_commit_source: str = ""
+        self._pending_merge_timer: threading.Timer | None = None
+        self._pending_merge_utt: VoiceUtterance | None = None
+        self._enrolling: bool = False
+        self._enroll_event = threading.Event()
+        self._enroll_chunks: list[bytes] = []
+        self._enroll_max_sec: float = 4.0
+
+        self.apply_config(cfg)
+
+    def _voice_cfg(self) -> dict[str, Any]:
+        return self.cfg.get("voice") or {}
+
+    def _asr_cfg(self) -> dict[str, Any]:
+        return self.cfg.get("asr") or {}
+
+    def _winmm(self) -> Any:
+        if self._winmm_override is not None:
+            return self._winmm_override
+        return _get_winmm()
+
+    def apply_config(self, cfg: dict[str, Any]) -> None:
+        with self._lock:
+            self.cfg = cfg
+            vc = self._voice_cfg()
+            vp_rel = str(vc.get("voiceprint_file") or "state/voiceprint.json")
+            vp_path = Path(vp_rel) if Path(vp_rel).is_absolute() else (self.root / vp_rel)
+            if vp_path != self._voiceprint.path:
+                self._voiceprint = VoiceprintStore(vp_path)
+            self._eot.log_enabled = bool(vc.get("eot_stats_log", True))
+
+            raw_blocks = vc.get("attention_blocks")
+            if isinstance(raw_blocks, list) and raw_blocks:
+                built: list[AudioAttentionBlock] = []
+                for spec in raw_blocks:
+                    if isinstance(spec, dict):
+                        try:
+                            built.append(build_audio_attention_block(spec))
+                        except Exception:
+                            continue
+                self._blocks = built or make_audio_attention_preset("wake_default")
+            else:
+                self._blocks = make_audio_attention_preset("wake_default")
+
+            self._sync_backends_locked()
+            if self._running:
+                self._sync_stream_lifecycle_locked()
+
+    def _sync_backends_locked(self) -> None:
+        vc = self._voice_cfg()
+        wake_blk = self._get_wake_block_locked()
+        vp_blk = self._get_voiceprint_block_locked()
+
+        # Sync KWS backend
+        if wake_blk is not None and wake_blk.enabled and wake_blk.phrases:
+            if self._kws_override is not None:
+                self._kws = self._kws_override
+                self._kws_error = ""
+                if hasattr(self._kws, "configure"):
+                    self._kws.configure(
+                        wake_blk.phrases,
+                        boost_score=wake_blk.boost_score,
+                        threshold=wake_blk.threshold,
+                    )
+            else:
+                mdir = _discover_kws_model_dir(self.root, str(vc.get("kws_model_dir") or ""))
+                if mdir is None:
+                    self._kws = None
+                    self._kws_error = "KWS model not found under state/models/kws/"
+                else:
+                    try:
+                        if not isinstance(self._kws, SherpaKwsBackend) or self._kws.model_dir != mdir:
+                            self._kws = SherpaKwsBackend(self.root, mdir, sample_rate=self.SAMPLE_RATE)
+                        self._kws.configure(
+                            wake_blk.phrases,
+                            boost_score=wake_blk.boost_score,
+                            threshold=wake_blk.threshold,
+                        )
+                        self._kws_error = ""
+                    except Exception as e:
+                        self._kws = None
+                        self._kws_error = str(e)
+        else:
+            self._kws = None
+            self._kws_error = ""
+
+        # Sync Speaker Embedding backend (needed if voiceprint gate enabled OR user is enrolling/testing)
+        if self._speaker_override is not None:
+            self._speaker = self._speaker_override
+            self._speaker_error = ""
+        elif vp_blk is not None and (vp_blk.enabled or self._voiceprint.is_enrolled):
+            self._ensure_speaker_backend_locked()
+
+    def _ensure_speaker_backend_locked(self) -> Any:
+        if self._speaker_override is not None:
+            self._speaker = self._speaker_override
+            self._speaker_error = ""
+            return self._speaker
+        if self._speaker is not None:
+            return self._speaker
+        vc = self._voice_cfg()
+        mpath = _discover_speaker_model_path(self.root, str(vc.get("voiceprint_model_path") or ""))
+        if mpath is None:
+            self._speaker_error = "Speaker model (.onnx) not found under state/models/speaker/"
+            return None
+        try:
+            self._speaker = SherpaSpeakerBackend(mpath, sample_rate=self.SAMPLE_RATE)
+            self._speaker_error = ""
+            return self._speaker
+        except Exception as e:
+            self._speaker_error = str(e)
+            return None
+
+    def _get_wake_block_locked(self) -> AudioWakeWordBlock | None:
+        for b in self._blocks:
+            if isinstance(b, AudioWakeWordBlock):
+                return b
+        return None
+
+    def _get_voiceprint_block_locked(self) -> AudioVoiceprintGateBlock | None:
+        for b in self._blocks:
+            if isinstance(b, AudioVoiceprintGateBlock):
+                return b
+        return None
+
+    def _get_eot_block_locked(self) -> AudioEndOfTurnBlock:
+        for b in self._blocks:
+            if isinstance(b, AudioEndOfTurnBlock) and b.enabled:
+                return b
+        return AudioEndOfTurnBlock()
+
+    def _get_boost_block_locked(self) -> AudioAttentionBoostBlock | None:
+        for b in self._blocks:
+            if isinstance(b, AudioAttentionBoostBlock) and b.enabled:
+                return b
+        return None
+
+    def _needs_continuous_stream_locked(self) -> bool:
+        if not bool(self._voice_cfg().get("enabled", True)):
+            return False
+        if self._capturing or self._enrolling:
+            return True
+        for b in self._blocks:
+            if not b.enabled or not b.active:
+                continue
+            if isinstance(b, AudioWakeWordBlock) and b.phrases and self._kws is not None:
+                return True
+            if isinstance(b, AudioEnergySpikeBlock):
+                return True
+        return False
+
+    def start(self) -> None:
+        with self._lock:
+            self._running = True
+            self._sync_stream_lifecycle_locked()
+
+    def stop(self) -> None:
+        with self._lock:
+            self._running = False
+            self._capturing = False
+            self._enrolling = False
+            self._cancel_merge_timer_locked()
+            self._stop_stream_locked()
+
+    def _sync_stream_lifecycle_locked(self) -> None:
+        if self._needs_continuous_stream_locked():
+            self._ensure_stream_running_locked()
+        else:
+            self._stop_stream_locked()
+
+    def _ensure_stream_running_locked(self) -> None:
+        if self._stream_thread is not None and self._stream_thread.is_alive():
+            return
+        if self._winmm_override is None and os.name != "nt":
+            return
+        if self._winmm() is None:
+            return
+        self._stream_stop.clear()
+        self._stream_thread = threading.Thread(
+            target=self._winmm_stream_loop,
+            name="skyboard-voice-stream",
+            daemon=True,
+        )
+        self._stream_thread.start()
+
+    def _stop_stream_locked(self) -> None:
+        self._stream_stop.set()
+        t = self._stream_thread
+        if t is not None and t is not threading.current_thread() and t.is_alive():
+            # Let thread unwind gracefully; do not block UI thread long
+            t.join(timeout=0.45)
+        if t is None or not t.is_alive():
+            self._stream_thread = None
+
+    def _emit_state(self, state: str, detail: str = "") -> None:
+        cb = self.on_state_changed
+        if cb is not None:
+            try:
+                cb(state, detail)
+            except Exception:
+                pass
+
+    # --- Public control API (hotkey / palette mic button / slash commands) ---
+
+    def is_capturing(self) -> bool:
+        with self._lock:
+            return self._capturing
+
+    def capture_mode(self) -> str:
+        with self._lock:
+            return self._capture_mode if self._capturing else ""
+
+    def start_capture(self, *, source: str = "hotkey", mode: str = "toggle") -> bool:
+        """Start capturing a voice utterance (from hotkey or palette mic button)."""
+        with self._lock:
+            if not bool(self._voice_cfg().get("enabled", True)):
+                return False
+            if self._enrolling:
+                return False
+
+            now = time.monotonic()
+            # Track barge-in if user starts speaking shortly after an automatic EOT commit
+            if self._last_commit_ts > 0 and (now - self._last_commit_ts) <= 2.5 and not self._capturing:
+                self._eot.record_barge_in(now - self._last_commit_ts, trigger_source=source)
+
+            # Cancel pending merge timer and preserve previously buffered audio for seamless continuation
+            merge_prefix: list[bytes] = []
+            if self._pending_merge_utt is not None:
+                self._cancel_merge_timer_locked()
+                # Extract raw PCM frames from previous wav to stitch cleanly
+                try:
+                    with wave.open(io.BytesIO(self._pending_merge_utt.wav_bytes), "rb") as wf:
+                        merge_prefix = [wf.readframes(wf.getnframes())]
+                except Exception:
+                    merge_prefix = []
+                self._pending_merge_utt = None
+
+            if self._capturing:
+                # Already capturing: allow upgrading hold->toggle or vice-versa
+                self._capture_mode = mode
+                return True
+
+            self._capturing = True
+            self._capture_source = source
+            self._capture_mode = mode
+            self._capture_chunks = merge_prefix + list(self._preroll[-3:])  # ~300ms pre-roll if stream active
+            self._capture_recent_rms = []
+            self._capture_speech_sec = 0.0
+            self._capture_trailing_silence_sec = 0.0
+            self._capture_total_sec = 0.0
+            self._capture_wake_keyword = ""
+            self._capture_vp_score = None
+            self._capture_stop_now = False
+            self._capture_cancel_now = False
+            self._ensure_stream_running_locked()
+
+        self._emit_state("listening_hold" if mode == "hold" else "listening_toggle", source)
+        return True
+
+    def switch_capture_to_hold(self) -> None:
+        with self._lock:
+            if self._capturing:
+                self._capture_mode = "hold"
+                src = self._capture_source
+            else:
+                return
+        self._emit_state("listening_hold", src)
+
+    def stop_capture(self, *, reason: str = "manual_stop") -> bool:
+        """Finish current capture and emit utterance (e.g. hold released or second toggle press)."""
+        utt: VoiceUtterance | None = None
+        with self._lock:
+            if not self._capturing:
+                return False
+            utt = self._finalize_capture_locked(reason=reason, decision=None)
+            self._sync_stream_lifecycle_locked()
+        if utt is not None:
+            self._dispatch_utterance(utt)
+        else:
+            self._emit_state("idle", "empty")
+        return True
+
+    def cancel_capture(self) -> None:
+        with self._lock:
+            self._cancel_merge_timer_locked()
+            self._pending_merge_utt = None
+            if not self._capturing:
+                return
+            self._capturing = False
+            self._capture_chunks = []
+            self._capture_cancel_now = True
+            self._sync_stream_lifecycle_locked()
+        self._emit_state("idle", "cancelled")
+
+    def note_reply_finished(self) -> None:
+        with self._lock:
+            self._last_attention_ts = time.monotonic()
+
+    def set_wake_enabled(self, enabled: bool) -> list[dict[str, Any]]:
+        with self._lock:
+            blk = self._get_wake_block_locked()
+            if blk is None:
+                blk = AudioWakeWordBlock(phrases=["哈基米"], enabled=enabled)
+                self._blocks.insert(0, blk)
+            else:
+                blk.enabled = bool(enabled)
+            self._sync_backends_locked()
+            if self._running:
+                self._sync_stream_lifecycle_locked()
+            return [b.to_spec() for b in self._blocks]
+
+    def set_attention_blocks(self, specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        built = [build_audio_attention_block(s) for s in specs if isinstance(s, dict)]
+        with self._lock:
+            self._blocks = built
+            self._sync_backends_locked()
+            if self._running:
+                self._sync_stream_lifecycle_locked()
+            return [b.to_spec() for b in self._blocks]
+
+    def export_block_specs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [b.to_spec() for b in self._blocks]
+
+    def status(self) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            wake_blk = self._get_wake_block_locked()
+            vp_blk = self._get_voiceprint_block_locked()
+            eot_blk = self._get_eot_block_locked()
+            return {
+                "enabled": bool(self._voice_cfg().get("enabled", True)),
+                "stream_running": bool(self._stream_thread and self._stream_thread.is_alive()),
+                "capturing": self._capturing,
+                "capture_mode": self._capture_mode if self._capturing else "",
+                "kws_ready": self._kws is not None,
+                "kws_error": self._kws_error,
+                "wake_enabled": bool(wake_blk and wake_blk.enabled and wake_blk.phrases),
+                "wake_phrases": list(wake_blk.phrases) if wake_blk else [],
+                "speaker_ready": self._speaker is not None or (
+                    _discover_speaker_model_path(self.root, str(self._voice_cfg().get("voiceprint_model_path") or "")) is not None
+                ),
+                "speaker_error": self._speaker_error,
+                "voiceprint_gate_enabled": bool(vp_blk and vp_blk.enabled),
+                "voiceprint_threshold": vp_blk.threshold if vp_blk else 0.58,
+                "voiceprint": self._voiceprint.status(),
+                "silence_debounce_sec": eot_blk.silence_debounce_sec,
+                "eot_stats": self._eot.summary(),
+                "blocks": [b.describe(now) for b in self._blocks],
+            }
+
+    # --- iPad-style Voiceprint Enrollment & Live Verification ---
+
+    def _capture_short_clip_sync(self, max_sec: float = 4.0) -> tuple[bytes, float, float]:
+        """Record one spoken utterance synchronously for voiceprint enrollment/testing."""
+        with self._lock:
+            if self._capturing:
+                raise RuntimeError("Voice capture already in progress")
+            self._enrolling = True
+            self._enroll_chunks = []
+            self._enroll_max_sec = max(1.5, min(8.0, float(max_sec)))
+            self._enroll_event.clear()
+            self._ensure_stream_running_locked()
+        try:
+            self._enroll_event.wait(timeout=self._enroll_max_sec + 2.5)
+            with self._lock:
+                pcm = b"".join(self._enroll_chunks)
+                self._enroll_chunks = []
+        finally:
+            with self._lock:
+                self._enrolling = False
+                self._sync_stream_lifecycle_locked()
+        dur = len(pcm) / float(self.SAMPLE_RATE * self.CHANNELS * 2) if pcm else 0.0
+        rms = _pcm16_rms(pcm) if pcm else 0.0
+        return pcm, dur, rms
+
+    def enroll_voiceprint_from_pcm(self, pcm16: bytes, *, label: str = "") -> dict[str, Any]:
+        dur = len(pcm16) / float(self.SAMPLE_RATE * self.CHANNELS * 2) if pcm16 else 0.0
+        rms = _pcm16_rms(pcm16) if pcm16 else 0.0
+        if dur < 0.35 or rms < 0.005:
+            return {
+                "ok": False,
+                "error": "未检测到清晰人声，请靠近麦克风清晰说出唤醒词",
+                "duration_sec": round(dur, 2),
+                "rms": round(rms, 4),
+            }
+        with self._lock:
+            sp = self._ensure_speaker_backend_locked()
+            sp_err = self._speaker_error
+        if sp is None:
+            return {"ok": False, "error": sp_err or "声纹模型未就绪"}
+        emb = sp.extract(pcm16)
+        if emb is None:
+            return {"ok": False, "error": "音频过短，无法提取声纹特征"}
+        res = self._voiceprint.add_sample(emb, duration_sec=dur, rms=rms, label=label)
+        # Auto-enable voiceprint gate once recommended samples are enrolled
+        if res["ready"]:
+            with self._lock:
+                vp_blk = self._get_voiceprint_block_locked()
+                if vp_blk is not None:
+                    vp_blk.enabled = True
+        return {
+            "ok": True,
+            **res,
+            "duration_sec": round(dur, 2),
+            "rms": round(rms, 4),
+            "blocks": self.export_block_specs(),
+        }
+
+    def enroll_voiceprint_live(self, *, max_sec: float = 4.0, label: str = "") -> dict[str, Any]:
+        try:
+            pcm, _dur, _rms = self._capture_short_clip_sync(max_sec=max_sec)
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+        return self.enroll_voiceprint_from_pcm(pcm, label=label)
+
+    def test_voiceprint_from_pcm(self, pcm16: bytes) -> dict[str, Any]:
+        dur = len(pcm16) / float(self.SAMPLE_RATE * self.CHANNELS * 2) if pcm16 else 0.0
+        rms = _pcm16_rms(pcm16) if pcm16 else 0.0
+        if not self._voiceprint.is_enrolled:
+            return {"ok": False, "error": "尚未录入声纹，请先完成 3 遍录入"}
+        if dur < 0.30 or rms < 0.004:
+            return {"ok": False, "error": "未检测到清晰人声"}
+        with self._lock:
+            sp = self._ensure_speaker_backend_locked()
+            sp_err = self._speaker_error
+            vp_blk = self._get_voiceprint_block_locked()
+            thresh = vp_blk.threshold if vp_blk else 0.58
+        if sp is None:
+            return {"ok": False, "error": sp_err or "声纹模型未就绪"}
+        emb = sp.extract(pcm16)
+        if emb is None:
+            return {"ok": False, "error": "声纹提取失败"}
+        score = self._voiceprint.score(emb)
+        passed = bool(score is not None and score >= thresh)
+        return {
+            "ok": True,
+            "score": round(float(score or 0.0), 3),
+            "threshold": thresh,
+            "passed": passed,
+            "duration_sec": round(dur, 2),
+            "rms": round(rms, 4),
+        }
+
+    def test_voiceprint_live(self, *, max_sec: float = 4.0) -> dict[str, Any]:
+        try:
+            pcm, _dur, _rms = self._capture_short_clip_sync(max_sec=max_sec)
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+        return self.test_voiceprint_from_pcm(pcm)
+
+    def clear_voiceprint(self) -> dict[str, Any]:
+        self._voiceprint.clear()
+        with self._lock:
+            vp_blk = self._get_voiceprint_block_locked()
+            if vp_blk is not None:
+                vp_blk.enabled = False
+            blocks = [b.to_spec() for b in self._blocks]
+        return {"ok": True, "voiceprint": self._voiceprint.status(), "blocks": blocks}
+
+    # --- Core chunk processor (pure Python -> 100% unit-testable on Linux!) ---
+
+    def process_pcm_chunk(self, pcm16: bytes, *, now: float | None = None) -> dict[str, Any]:
+        """Feed one 16kHz mono PCM16 chunk through the audio attention blocks & capture FSM."""
+        if not pcm16:
+            return {"state": "noop"}
+        ts = time.monotonic() if now is None else float(now)
+        samples = np.frombuffer(pcm16, dtype="<i2")
+        if samples.size == 0:
+            return {"state": "noop"}
+        dur = samples.size / float(self.SAMPLE_RATE * self.CHANNELS)
+        f32 = samples.astype(np.float32) / 32768.0
+        rms = float(math.sqrt(float(np.mean(f32 * f32))))
+        peak = float(np.max(np.abs(f32)))
+        zcr = float(np.mean(np.abs(np.diff(np.signbit(f32))))) if f32.size > 1 else 0.0
+        chunk = AudioChunkInfo(ts=ts, pcm16=pcm16, sample_rate=self.SAMPLE_RATE, rms=rms, peak=peak, zcr=zcr, duration_sec=dur)
+
+        utterance_to_emit: VoiceUtterance | None = None
+        rejected_notice: tuple[str, str] | None = None
+        state_event: tuple[str, str] | None = None
+        result_tag = "idle"
+
+        with self._lock:
+            # 1. Enrollment mode takes exclusive priority over KWS/capture
+            if self._enrolling:
+                eot_blk = self._get_eot_block_locked()
+                self._enroll_chunks.append(pcm16)
+                tot = sum(len(c) for c in self._enroll_chunks) / float(self.SAMPLE_RATE * 2)
+                # Detect speech then 0.65s trailing silence, or max_sec
+                if tot >= self._enroll_max_sec:
+                    self._enroll_event.set()
+                else:
+                    # Simple inline VAD for snappy enrollment stop
+                    speech_chunks = [c for c in self._enroll_chunks if _pcm16_rms(c) >= eot_blk.vad_threshold]
+                    if len(speech_chunks) >= 3:
+                        tail = self._enroll_chunks[-6:]
+                        if len(tail) >= 6 and all(_pcm16_rms(c) < eot_blk.vad_threshold for c in tail):
+                            self._enroll_event.set()
+                return {"state": "enrolling", "rms": rms}
+
+            # Maintain pre-roll ring
+            self._preroll.append(pcm16)
+            if len(self._preroll) > self._preroll_max_chunks:
+                self._preroll = self._preroll[-self._preroll_max_chunks :]
+
+            # Compute audio attention sensitivity multiplier
+            sensitivity = 1.0
+            boost_blk = self._get_boost_block_locked()
+            if boost_blk is not None:
+                sensitivity = boost_blk.multiplier(ts, self._last_attention_ts)
+
+            # 2. Active utterance capture mode
+            if self._capturing:
+                eot_blk = self._get_eot_block_locked()
+                self._capture_chunks.append(pcm16)
+                self._capture_recent_rms.append(rms)
+                if len(self._capture_recent_rms) > 12:
+                    self._capture_recent_rms = self._capture_recent_rms[-12:]
+                self._capture_total_sec += dur
+                if rms >= eot_blk.vad_threshold:
+                    self._capture_speech_sec += dur
+                    self._capture_trailing_silence_sec = 0.0
+                elif self._capture_speech_sec > 0.0:
+                    self._capture_trailing_silence_sec += dur
+
+                max_rec = float(self._voice_cfg().get("max_record_sec", 30.0) or 30.0)
+                if self._capture_mode == "hold":
+                    # Hold mode NEVER stops on silence; only caps at max_record_sec
+                    if self._capture_total_sec >= max_rec:
+                        utterance_to_emit = self._finalize_capture_locked(reason="max_duration", decision=None)
+                        result_tag = "committed"
+                    else:
+                        result_tag = "capturing_hold"
+                else:
+                    dec = self._eot.evaluate(
+                        speech_sec=self._capture_speech_sec,
+                        trailing_silence_sec=self._capture_trailing_silence_sec,
+                        total_sec=self._capture_total_sec,
+                        recent_rms=self._capture_recent_rms,
+                        block=eot_blk,
+                        max_record_sec=max_rec,
+                    )
+                    if dec.should_commit:
+                        utterance_to_emit = self._finalize_capture_locked(reason=dec.reason, decision=dec)
+                        result_tag = "committed"
+                    else:
+                        result_tag = "capturing_vad"
+
+            else:
+                # 3. Idle continuous monitoring: run audio attention blocks (WakeWord / EnergySpike / FollowUp)
+                self._blocks = [b for b in self._blocks if not b.expired(ts)]
+                wake_blk = self._get_wake_block_locked()
+                vp_blk = self._get_voiceprint_block_locked()
+                kws_hit = ""
+                if wake_blk is not None and wake_blk.can_fire(ts) and self._kws is not None:
+                    try:
+                        kws_hit = str(self._kws.feed(pcm16) or "").strip()
+                    except Exception:
+                        kws_hit = ""
+
+                if kws_hit and wake_blk is not None:
+                    # Run iPad-style voiceprint gate on the ~1.4s wake-word audio segment
+                    vp_score: float | None = None
+                    passed = True
+                    vp_reason = "gate_disabled"
+                    if vp_blk is not None and vp_blk.enabled:
+                        wake_pcm = b"".join(self._preroll[-14:])
+                        sp = self._ensure_speaker_backend_locked()
+                        if sp is not None and self._voiceprint.is_enrolled:
+                            try:
+                                emb = sp.extract(wake_pcm)
+                                if emb is not None:
+                                    vp_score = self._voiceprint.score(emb)
+                            except Exception:
+                                vp_score = None
+                        passed, vp_reason = vp_blk.evaluate_score(
+                            vp_score,
+                            has_enrolled=self._voiceprint.is_enrolled,
+                            sensitivity=sensitivity,
+                        )
+
+                    if passed:
+                        wake_blk.record_fire(ts, kws_hit, {"voiceprint_score": vp_score, "vp_reason": vp_reason})
+                        self._capturing = True
+                        self._capture_source = "wake_word"
+                        self._capture_mode = "wake"
+                        self._capture_chunks = []
+                        self._capture_recent_rms = []
+                        self._capture_speech_sec = 0.0
+                        self._capture_trailing_silence_sec = 0.0
+                        self._capture_total_sec = 0.0
+                        self._capture_wake_keyword = kws_hit
+                        self._capture_vp_score = vp_score
+                        state_event = ("listening_wake", kws_hit)
+                        result_tag = "wake_triggered"
+                    else:
+                        rejected_notice = (kws_hit, vp_reason)
+                        result_tag = "wake_rejected"
+
+                elif boost_blk is not None and boost_blk.in_followup_window(ts, self._last_attention_ts):
+                    eot_blk = self._get_eot_block_locked()
+                    if rms >= eot_blk.vad_threshold * 1.4:
+                        self._capturing = True
+                        self._capture_source = "followup"
+                        self._capture_mode = "wake"
+                        self._capture_chunks = list(self._preroll[-4:])
+                        self._capture_recent_rms = [rms]
+                        self._capture_speech_sec = dur
+                        self._capture_trailing_silence_sec = 0.0
+                        self._capture_total_sec = dur
+                        self._capture_wake_keyword = ""
+                        self._capture_vp_score = None
+                        state_event = ("listening_followup", "followup_boost")
+                        result_tag = "followup_triggered"
+
+                else:
+                    for b in self._blocks:
+                        if isinstance(b, AudioEnergySpikeBlock):
+                            trig = b.check(chunk, sensitivity=sensitivity)
+                            if trig is not None:
+                                self._capturing = True
+                                self._capture_source = "energy_spike"
+                                self._capture_mode = "wake"
+                                self._capture_chunks = list(self._preroll[-4:])
+                                self._capture_recent_rms = [rms]
+                                self._capture_speech_sec = dur
+                                self._capture_trailing_silence_sec = 0.0
+                                self._capture_total_sec = dur
+                                self._capture_wake_keyword = ""
+                                self._capture_vp_score = None
+                                state_event = ("listening_wake", b.name)
+                                result_tag = "energy_triggered"
+                                break
+
+        if state_event is not None:
+            self._emit_state(state_event[0], state_event[1])
+        if rejected_notice is not None and self.on_wake_rejected is not None:
+            try:
+                self.on_wake_rejected(rejected_notice[0], rejected_notice[1])
+            except Exception:
+                pass
+        if utterance_to_emit is not None:
+            self._dispatch_utterance(utterance_to_emit)
+            with self._lock:
+                self._sync_stream_lifecycle_locked()
+
+        return {"state": result_tag, "rms": round(rms, 4)}
+
+    def _finalize_capture_locked(self, *, reason: str, decision: EotDecision | None) -> VoiceUtterance | None:
+        self._capturing = False
+        pcm = b"".join(self._capture_chunks)
+        src = self._capture_source
+        speech_s = self._capture_speech_sec
+        wake_kw = self._capture_wake_keyword
+        vp_score = self._capture_vp_score
+        self._capture_chunks = []
+        self._capture_recent_rms = []
+        self._capture_speech_sec = 0.0
+        self._capture_trailing_silence_sec = 0.0
+        self._capture_total_sec = 0.0
+        self._capture_wake_keyword = ""
+        self._capture_vp_score = None
+        if self._kws is not None and hasattr(self._kws, "reset"):
+            self._kws.reset()
+
+        if not pcm or reason == "no_speech_timeout":
+            return None
+        dur = len(pcm) / float(self.SAMPLE_RATE * self.CHANNELS * 2)
+        rms = _pcm16_rms(pcm)
+        if dur < 0.15 or (speech_s <= 0.0 and rms < 0.004):
+            return None
+        wav_bytes = _pcm16_to_wav_bytes(pcm, sample_rate=self.SAMPLE_RATE, channels=self.CHANNELS)
+        self._last_commit_ts = time.monotonic()
+        self._last_commit_source = src
+        return VoiceUtterance(
+            source=src,
+            wav_bytes=wav_bytes,
+            duration_sec=round(dur, 3),
+            speech_sec=round(speech_s, 3),
+            rms=round(rms, 4),
+            stop_reason=reason,
+            wake_keyword=wake_kw,
+            voiceprint_score=vp_score,
+            eot_decision=decision,
+        )
+
+    def _cancel_merge_timer_locked(self) -> None:
+        t = self._pending_merge_timer
+        self._pending_merge_timer = None
+        if t is not None:
+            try:
+                t.cancel()
+            except Exception:
+                pass
+
+    def _dispatch_utterance(self, utt: VoiceUtterance) -> None:
+        # Optional brief merge window on VAD commits so user can immediately continue speaking
+        merge_sec = float(self._voice_cfg().get("utterance_merge_sec", 0.0) or 0.0)
+        if utt.stop_reason == "silence_debounce" and merge_sec > 0.05 and utt.source != "palette":
+            with self._lock:
+                self._cancel_merge_timer_locked()
+                self._pending_merge_utt = utt
+                tmr = threading.Timer(merge_sec, self._flush_pending_merge)
+                tmr.daemon = True
+                self._pending_merge_timer = tmr
+                tmr.start()
+            self._emit_state("debouncing", f"{merge_sec:.1f}s")
+            return
+        self._emit_utterance_now(utt)
+
+    def _flush_pending_merge(self) -> None:
+        with self._lock:
+            utt = self._pending_merge_utt
+            self._pending_merge_utt = None
+            self._pending_merge_timer = None
+        if utt is not None:
+            self._emit_utterance_now(utt)
+
+    def _emit_utterance_now(self, utt: VoiceUtterance) -> None:
+        self._emit_state("transcribing", utt.source)
+        cb = self.on_utterance
+        if cb is not None:
+            threading.Thread(
+                target=self._safe_emit_cb,
+                args=(cb, utt),
+                name="skyboard-voice-dispatch",
+                daemon=True,
+            ).start()
+
+    def _safe_emit_cb(self, cb: Callable[[VoiceUtterance], None], utt: VoiceUtterance) -> None:
+        try:
+            cb(utt)
+        except Exception as e:
+            print(f"[VoiceDaemon] on_utterance error: {e}", flush=True)
+        finally:
+            if not self.is_capturing():
+                self._emit_state("idle", "done")
+
+    def log_eot_commit(self, utt: VoiceUtterance, text_len: int) -> None:
+        if utt.eot_decision is not None:
+            self._eot.record_commit(utt.eot_decision, trigger_source=utt.source, text_len=text_len)
+
+    # --- Real Windows winmm continuous capture loop (safe buffer ownership) ---
+
+    def _resolve_winmm_device_id(self) -> int:
+        req = str(self._asr_cfg().get("default_input_device") or "").strip()
+        if not req or req.lower() == "default":
+            return WAVE_MAPPER
+        if req.isdigit():
+            return int(req)
+        winmm = self._winmm()
+        if winmm is None:
+            return WAVE_MAPPER
+        from skyboard.drivers.media import _WAVEINCAPSW
+
+        count = int(winmm.waveInGetNumDevs())
+        low = req.lower()
+        for i in range(count):
+            caps = _WAVEINCAPSW()
+            if int(winmm.waveInGetDevCapsW(i, ctypes.byref(caps), ctypes.sizeof(caps))) == 0:
+                if low in str(caps.szPname).lower():
+                    return i
+        return WAVE_MAPPER
+
+    def _winmm_stream_loop(self) -> None:
+        winmm = self._winmm()
+        if winmm is None:
+            return
+        sr = self.SAMPLE_RATE
+        ch = self.CHANNELS
+        dev_id = self._resolve_winmm_device_id()
+
+        fmt = _WAVEFORMATEX(
+            wFormatTag=WAVE_FORMAT_PCM,
+            nChannels=ch,
+            nSamplesPerSec=sr,
+            nAvgBytesPerSec=sr * ch * 2,
+            nBlockAlign=ch * 2,
+            wBitsPerSample=16,
+            cbSize=0,
+        )
+        h_in = ctypes.c_void_p()
+        rc = int(winmm.waveInOpen(ctypes.byref(h_in), ctypes.c_uint32(dev_id), ctypes.byref(fmt), 0, 0, 0))
+        if rc != 0:
+            print(f"[VoiceStream] waveInOpen failed rc={rc} dev={dev_id}", flush=True)
+            return
+
+        chunk_frames = max(160, int(sr * self.CHUNK_SEC))
+        chunk_bytes = chunk_frames * ch * 2
+        n_bufs = 6
+        bufs: list[Any] = []
+        hdrs: list[_WAVEHDR] = []
+        prepared = [False] * n_bufs
+        queued = [False] * n_bufs
+        started = False
+        try:
+            bufs = [ctypes.create_string_buffer(chunk_bytes) for _ in range(n_bufs)]
+            hdrs = [
+                _WAVEHDR(
+                    lpData=ctypes.cast(b, ctypes.c_void_p),
+                    dwBufferLength=chunk_bytes,
+                    dwBytesRecorded=0,
+                    dwUser=0,
+                    dwFlags=0,
+                    dwLoops=0,
+                    lpNext=None,
+                    reserved=0,
+                )
+                for b in bufs
+            ]
+            init_ok = True
+            for i in range(n_bufs):
+                if int(winmm.waveInPrepareHeader(h_in, ctypes.byref(hdrs[i]), ctypes.sizeof(hdrs[i]))) != 0:
+                    init_ok = False
+                    break
+                prepared[i] = True
+                if int(winmm.waveInAddBuffer(h_in, ctypes.byref(hdrs[i]), ctypes.sizeof(hdrs[i]))) != 0:
+                    init_ok = False
+                    break
+                queued[i] = True
+
+            if init_ok and int(winmm.waveInStart(h_in)) == 0:
+                started = True
+
+            next_idx = 0
+            while started and not self._stream_stop.is_set():
+                hdr = hdrs[next_idx]
+                if hdr.dwFlags & WHDR_DONE:
+                    queued[next_idx] = False
+                    n_rec = int(hdr.dwBytesRecorded)
+                    if n_rec > 0:
+                        raw = ctypes.string_at(hdr.lpData, min(n_rec, chunk_bytes))
+                        try:
+                            self.process_pcm_chunk(raw)
+                        except Exception as e:
+                            print(f"[VoiceStream] chunk error: {e}", flush=True)
+                    if not self._stream_stop.is_set():
+                        hdr.dwBytesRecorded = 0
+                        hdr.dwFlags &= ~WHDR_DONE
+                        if int(winmm.waveInAddBuffer(h_in, ctypes.byref(hdr), ctypes.sizeof(hdr))) != 0:
+                            break
+                        queued[next_idx] = True
+                    next_idx = (next_idx + 1) % n_bufs
+                else:
+                    time.sleep(0.012)
+        finally:
+            if started or any(queued):
+                winmm.waveInReset(h_in)
+                t_end = time.monotonic() + 0.5
+                while time.monotonic() < t_end:
+                    for i in range(len(hdrs)):
+                        if queued[i] and bool(hdrs[i].dwFlags & WHDR_DONE):
+                            queued[i] = False
+                    if not any(queued):
+                        break
+                    time.sleep(0.01)
+            still_in_driver = False
+            for i in range(len(hdrs)):
+                if not prepared[i]:
+                    continue
+                if queued[i] and not bool(hdrs[i].dwFlags & WHDR_DONE):
+                    still_in_driver = True
+                    if len(self._leaked_refs) < 32:
+                        self._leaked_refs.append((h_in, hdrs[i], bufs[i]))
+                    continue
+                if int(winmm.waveInUnprepareHeader(h_in, ctypes.byref(hdrs[i]), ctypes.sizeof(hdrs[i]))) != 0:
+                    still_in_driver = True
+                    if len(self._leaked_refs) < 32:
+                        self._leaked_refs.append((h_in, hdrs[i], bufs[i]))
+                else:
+                    prepared[i] = False
+            if not still_in_driver:
+                if int(winmm.waveInClose(h_in)) != 0 and len(self._leaked_refs) < 32:
+                    self._leaked_refs.append((h_in, hdrs, bufs))

@@ -83,6 +83,8 @@ class BaseProvider:
         self.model = str(cfg.get("model") or "")
         self.base_url = str(cfg.get("base_url") or "").rstrip("/")
         self.supports_vision = bool(cfg.get("supports_vision", True))
+        default_audio = str(cfg.get("kind") or "").strip().lower() == "gemini"
+        self.supports_audio = bool(cfg.get("supports_audio", default_audio))
         self.temperature = float(cfg.get("temperature", 0.1))
         self.max_tokens = int(cfg.get("max_tokens", 1400))
         self.proxy = str(cfg.get("proxy") or "").strip()
@@ -163,8 +165,20 @@ class OpenAICompatProvider(BaseProvider):
 
             if role == "user":
                 imgs = [im for im in (m.get("images") or []) if im.get("b64")]
-                if imgs and self.supports_vision:
-                    parts = _build_image_parts(str(m.get("text") or ""), imgs)
+                auds = [au for au in (m.get("audios") or []) if au.get("b64")]
+                if (imgs and self.supports_vision) or (auds and self.supports_audio):
+                    parts = _build_image_parts(str(m.get("text") or ""), imgs if self.supports_vision else [])
+                    if self.supports_audio:
+                        for au in auds:
+                            if au.get("label"):
+                                parts.append({"type": "text", "text": f"[audio: {au['label']}]"})
+                            parts.append({
+                                "type": "input_audio",
+                                "input_audio": {
+                                    "data": au["b64"],
+                                    "format": str(au.get("format") or "wav"),
+                                },
+                            })
                     _append_user_msg(parts if parts else "")
                 else:
                     _append_user_msg(str(m.get("text") or ""))
@@ -370,6 +384,18 @@ class GeminiProvider(BaseProvider):
                         if im.get("label"):
                             parts.append({"text": f"[image: {im['label']}]"})
                         parts.append({"inline_data": {"mime_type": "image/jpeg", "data": im["b64"]}})
+                if self.supports_audio:
+                    for au in m.get("audios") or []:
+                        if not au.get("b64"):
+                            continue
+                        if au.get("label"):
+                            parts.append({"text": f"[audio: {au['label']}]"})
+                        parts.append({
+                            "inline_data": {
+                                "mime_type": str(au.get("mime_type") or "audio/wav"),
+                                "data": au["b64"],
+                            }
+                        })
                 _append_gemini_user(parts)
             elif role == "assistant":
                 if m.get("_gemini_parts"):

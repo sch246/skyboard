@@ -33,9 +33,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "default_arrow_color": "#FF453A",
     },
     "hotkey": {
-        "summon": "double_rctrl",
+        "summon": "ctrl+space",
+        "voice": "rctrl+space",
         "panic": "double_rshift",
         "double_tap_window_ms": 420,
+        "voice_hold_threshold_ms": 320,
         "fallback_combo": "ctrl+alt+space",
     },
     "perception": {
@@ -141,6 +143,55 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "default_input_device": "",
         "timeout_sec": 45.0,
     },
+    "voice": {
+        "enabled": True,
+        "hotkey_mode": "hybrid",
+        "auto_submit_desktop": True,
+        "auto_submit_palette": False,
+        "max_record_sec": 30.0,
+        "utterance_merge_sec": 0.0,
+        "speak_reply": False,
+        "audio_passthrough": "auto",
+        "kws_model_dir": "",
+        "voiceprint_model_path": "",
+        "voiceprint_file": "state/voiceprint.json",
+        "eot_stats_log": True,
+        "attention_blocks": [
+            {
+                "kind": "audio_wake_word",
+                "name": "wake_word",
+                "enabled": True,
+                "phrases": ["哈基米"],
+                "cooldown_s": 1.8,
+                "boost_score": 1.5,
+                "threshold": 0.25,
+            },
+            {
+                "kind": "audio_voiceprint_gate",
+                "name": "voiceprint_gate",
+                "enabled": False,
+                "threshold": 0.58,
+                "require_enrolled": False,
+            },
+            {
+                "kind": "audio_end_of_turn",
+                "name": "end_of_turn",
+                "enabled": True,
+                "silence_debounce_sec": 0.8,
+                "min_speech_sec": 0.25,
+                "vad_threshold": 0.012,
+                "adaptive": True,
+            },
+            {
+                "kind": "audio_attention_boost",
+                "name": "audio_attention_boost",
+                "enabled": False,
+                "gain": 1.6,
+                "half_life_s": 10.0,
+                "allow_followup_without_wake": False,
+            },
+        ],
+    },
     "plugins": {
         "enabled": ["memory_intent", "desktop_tools", "self_ops"],
         "user_plugins_dir": "user_plugins",
@@ -224,6 +275,21 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
         poll = dsh.get("mailbox_poll_sec")
         if isinstance(poll, bool) or not isinstance(poll, (int, float)) or poll < 0 or poll > 600:
             errs.append("dsh_bridge.mailbox_poll_sec must be between 0 and 600")
+
+    vc = cfg.get("voice")
+    if isinstance(vc, dict):
+        hm = str(vc.get("hotkey_mode") or "hybrid").strip().lower()
+        if hm not in ("hybrid", "hold", "toggle"):
+            errs.append("voice.hotkey_mode must be 'hybrid', 'hold', or 'toggle'")
+        ap = str(vc.get("audio_passthrough") or "auto").strip().lower()
+        if ap not in ("off", "auto", "always"):
+            errs.append("voice.audio_passthrough must be 'off', 'auto', or 'always'")
+        mrec = vc.get("max_record_sec", 30.0)
+        if isinstance(mrec, bool) or not isinstance(mrec, (int, float)) or mrec < 1.0 or mrec > 120.0:
+            errs.append("voice.max_record_sec must be between 1 and 120")
+        um = vc.get("utterance_merge_sec", 0.0)
+        if isinstance(um, bool) or not isinstance(um, (int, float)) or um < 0.0 or um > 5.0:
+            errs.append("voice.utterance_merge_sec must be between 0 and 5")
     return errs
 
 
@@ -251,7 +317,17 @@ def dumps_toml(data: dict[str, Any]) -> str:
     lines: list[str] = []
 
     def emit_table(prefix: str, tbl: dict[str, Any]):
-        scalars = [(k, v) for k, v in tbl.items() if not isinstance(v, dict)]
+        scalars = [
+            (k, v)
+            for k, v in tbl.items()
+            if not isinstance(v, dict)
+            and not (isinstance(v, list) and v and all(isinstance(x, dict) for x in v))
+        ]
+        table_arrays = [
+            (k, v)
+            for k, v in tbl.items()
+            if isinstance(v, list) and v and all(isinstance(x, dict) for x in v)
+        ]
         subtables = [(k, v) for k, v in tbl.items() if isinstance(v, dict)]
         if prefix and scalars:
             lines.append(f"[{prefix}]")
@@ -259,6 +335,13 @@ def dumps_toml(data: dict[str, Any]) -> str:
             lines.append(f"{k} = {_toml_val(v)}")
         if prefix and scalars:
             lines.append("")
+        for k, items in table_arrays:
+            arr_hdr = f"{prefix}.{k}" if prefix else k
+            for item in items:
+                lines.append(f"[[{arr_hdr}]]")
+                for ik, iv in item.items():
+                    lines.append(f"{ik} = {_toml_val(iv)}")
+                lines.append("")
         for k, v in subtables:
             sub = f"{prefix}.{k}" if prefix else k
             emit_table(sub, v)

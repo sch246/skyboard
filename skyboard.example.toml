@@ -18,9 +18,11 @@ draw_animation_ms = 280             # 0 = instant; >0 = smooth hand-drawn stroke
 default_arrow_color = "#FF453A"     # default hand-drawn marker ink color
 
 [hotkey]
-summon = "double_rctrl"             # double-tap Right Ctrl triggers Summon/Sketch mode & 2nd double-tap submits
+summon = "ctrl+space"               # Ctrl+Space opens Summon/Sketch mode (automatically yields Right Ctrl when voice uses rctrl+space)
+voice = "rctrl+space"               # Right Ctrl+Space: hold to talk (release sends) OR quick-tap to toggle (VAD auto-stop)
 panic = "double_rshift"             # double-tap Right Shift clears overlay (never collides with DSH Esc or Win Ctrl+Esc!)
 double_tap_window_ms = 420
+voice_hold_threshold_ms = 320
 fallback_combo = "ctrl+alt+space"
 
 [perception]
@@ -126,6 +128,55 @@ openai_model = "whisper-1"
 language = "zh"
 default_input_device = ""      # "" = Windows default mic; or substring match e.g. "Blue Snowball" / "Voicemeeter Out"
 timeout_sec = 45.0
+
+[voice]
+enabled = true
+hotkey_mode = "hybrid"         # "hybrid" (hold-to-talk + tap-to-toggle) | "hold" | "toggle"
+auto_submit_desktop = true     # direct desktop voice wake/hotkey submits immediately after debounce
+auto_submit_palette = false    # inside open palette, append to input box so you can sketch before Enter
+max_record_sec = 30.0
+utterance_merge_sec = 0.0      # optional extra async continuation merge window after EOT debounce
+speak_reply = false            # speak concise replies via [tts] for voice-initiated turns
+audio_passthrough = "auto"     # "off" | "auto" (scene/intent-aware) | "always" when provider supports_audio=true
+kws_model_dir = ""             # auto-discovers state/models/kws/ (sherpa-onnx zipformer KWS)
+voiceprint_model_path = ""     # auto-discovers state/models/speaker/*.onnx (3D-Speaker CPU embedding)
+voiceprint_file = "state/voiceprint.json"
+eot_stats_log = true           # lightweight EOT/barge-in feature log for adaptive debounce & future small-model EOT
+
+# Composable audio attention blocks (same architecture as visual attention_blocks;
+# wake words are normal blocks — edit phrases or disable all continuous blocks for 0% idle CPU)
+[[voice.attention_blocks]]
+kind = "audio_wake_word"
+name = "wake_word"
+enabled = true
+phrases = ["哈基米"]
+cooldown_s = 1.8
+boost_score = 1.5
+threshold = 0.25
+
+[[voice.attention_blocks]]
+kind = "audio_voiceprint_gate"
+name = "voiceprint_gate"
+enabled = false                # auto-enables once you enroll 3 samples in /ui or /voiceprint enroll
+threshold = 0.58
+require_enrolled = false
+
+[[voice.attention_blocks]]
+kind = "audio_end_of_turn"
+name = "end_of_turn"
+enabled = true
+silence_debounce_sec = 0.8     # 0.5~1.0s configurable end-of-turn silence debounce
+min_speech_sec = 0.25
+vad_threshold = 0.012
+adaptive = true
+
+[[voice.attention_blocks]]
+kind = "audio_attention_boost"
+name = "audio_attention_boost"
+enabled = false
+gain = 1.6
+half_life_s = 10.0
+allow_followup_without_wake = false
 
 [plugins]
 enabled = ["memory_intent", "desktop_tools", "self_ops"]
