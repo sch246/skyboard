@@ -1030,7 +1030,7 @@ class TestVoiceAttentionAndVoiceprint(unittest.TestCase):
                     calls.append(("watch_blocks", kw))
                     return {"ok": True}
 
-            host = PluginHost(Path("/root/skyboard"), cfg, _FakeCtx())
+            host = PluginHost(Path(__file__).resolve().parent.parent, cfg, _FakeCtx())
             load_enabled_plugins(host)
             visible_names = {s["name"] for s in host.tool_schemas()}
             all_names = set(host.tools.keys())
@@ -1275,7 +1275,7 @@ class TestVoiceAttentionAndVoiceprint(unittest.TestCase):
             attn_calls = []
             audio_calls = []
             srv = OnDemandConfigServer(
-                root=Path("/root/skyboard"),
+                root=Path(__file__).resolve().parent.parent,
                 config_path=cfg_path,
                 on_applied=lambda _c: None,
                 get_runtime_stats=lambda: {"last_prompt_tokens": 12000, "soft_limit_tokens": 65536, "cache_hit_pct": 85},
